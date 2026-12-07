@@ -12,6 +12,16 @@ Entries arrive as fragments — one `changelog.d/<issue>.md` per PR, never
 an edit to this file — and the release PR assembles them into the next
 section here (`bin/changelog-assemble`, #112).
 
+## 0.7.14 — 2026-12-07
+
+### Added
+
+- One `housekeeping.yml` caller for labels, sweep, rerun servicing and the refs guard, routed by event with per-PR concurrency; the same check names. `ceremony-upgrade` performs the move from the four old callers. Every workflow starts with a `# category:` line (#644).
+
+### Changed
+
+- The sweep grades the checks `pr_workflow_graded` names (default `refs-not-closing`) toward `blocker:ci-red` although they run in its own PR-facing workflow; a red `ci-rerun / service` there no longer counts (#644).
+
 ## 0.7.13 — 2026-11-24
 
 ### Added
