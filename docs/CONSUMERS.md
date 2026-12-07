@@ -1038,9 +1038,12 @@ by the new job. The labels jobs are unaffected: the base branch's
 admin merges it past the rule, after the hand check. On a PR open across
 the move, a red verdict of the old guard workflow stays in that
 workflow's own context, which the new guard never replaces: it clears on
-a push, or on a rerun of the old run from the Actions tab. And the old `labels` workflow's runs on such a PR's head are graded
-again, since the sweep now excludes `housekeeping` instead; a red one
-among them clears the same way.
+a push, or on a rerun of the old run from the Actions tab. And the old
+`labels` workflow's runs on such a PR's head are graded again, since the
+sweep now excludes `housekeeping` instead; a red one among them clears
+the same way, and a cancelled one only by a push, since GitHub refuses
+to rerun a queue-displaced run.
+
 **[`ceremony-upgrade`](#ceremony-upgrade--the-bump-run-for-you) performs
 this migration for you**: it writes `housekeeping.yml` from the stub above
 at the crossed tag, carries over your runner routing (each reusable call's
