@@ -1299,6 +1299,9 @@ if command -v actionlint >/dev/null 2>&1; then
   # shellcheck disable=SC2016 # the program runs in the nested shell or awk, not here
   check "the written caller passes actionlint" 0 "" \
     bash -c 'cd "$1" && actionlint .github/workflows/housekeeping.yml' _ "$TMP/hk"
+elif [ -n "${CEREMONY_REQUIRE_ACTIONLINT:-}" ]; then
+  echo "FAIL: CEREMONY_REQUIRE_ACTIONLINT is set but actionlint is missing"
+  FAIL=$((FAIL + 1))
 fi
 
 # A tree that never had a rerun or a guard caller gets neither job: adding
@@ -1526,6 +1529,45 @@ hk_refuses "a guard caller with another job id is a refusal" \
 hk_consumer hk-plan
 check "the plan sends the other workflows' category lines to the guide" 0 \
   'Your other workflows take' in_consumer hk-plan --check --source "$SRC" 0.7.14
+
+# Review round 4. A sweep caller with no schedule: is refused with its
+# reason, never a silent exit; a tree with none of the four callers keeps a
+# housekeeping.yml of its own; a list at its key's indent names the indent.
+hk_consumer hk-nosched
+sed -i '/^  schedule: /d' "$TMP/hk-nosched/.github/workflows/labels-sweep.yml"
+check_absent "the no-schedule fixture has no schedule" 0 "schedule:" \
+  cat "$TMP/hk-nosched/.github/workflows/labels-sweep.yml"
+hk_refuses "a sweep caller with no schedule is a refusal that says so" \
+  "single-line" hk-nosched
+
+hk_consumer hk-ownhk
+for f in labels labels-sweep ci-rerun refs-guard; do
+  unlink "$TMP/hk-ownhk/.github/workflows/$f.yml"
+done
+cat >"$TMP/hk-ownhk/.github/workflows/housekeeping.yml" <<'EOF'
+name: stale branches
+on:
+  schedule: [{cron: "0 3 * * *"}]
+jobs:
+  prune:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo prune
+EOF
+cp "$TMP/hk-ownhk/.github/workflows/housekeeping.yml" "$TMP/hk-ownhk-hk.before"
+capture_run "$TMP/hk-ownhk-run" in_consumer hk-ownhk --fix --source "$SRC" 0.7.14
+check "a tree with none of the callers crosses beside a housekeeping.yml of its own" 0 \
+  "done, including the applied step for 0.7.14" replay_run "$TMP/hk-ownhk-run"
+check "...which keeps every byte" 0 "" \
+  cmp "$TMP/hk-ownhk-hk.before" "$TMP/hk-ownhk/.github/workflows/housekeeping.yml"
+
+hk_consumer hk-seqindent
+sed -i 's|^      - uses: actions/checkout@\(.*\)$|    - uses: actions/checkout@\1|; s|^      - uses: heavy-duty/ceremony/actions/refs-not-closing@0.7.13$|    - uses: heavy-duty/ceremony/actions/refs-not-closing@0.7.13|' \
+  "$TMP/hk-seqindent/.github/workflows/refs-guard.yml"
+check "the sequence-indent fixture carries the list at key indent" 0 "    - uses: actions/checkout@" \
+  cat "$TMP/hk-seqindent/.github/workflows/refs-guard.yml"
+hk_refuses "a list at its key's own indent is refused by that name" \
+  "a list under steps: at the indent of the key itself" hk-seqindent
 
 hk_consumer hk-only-guard
 rm "$TMP/hk-only-guard/.github/workflows/"{labels,labels-sweep,ci-rerun}.yml

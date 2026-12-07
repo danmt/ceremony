@@ -124,6 +124,14 @@ scope_kind_matches_triggers() {
   echo consistent
 }
 check "the scope kind and the trigger list agree" 0 "consistent" scope_kind_matches_triggers
+# The approval-latency opt-in widens the guard with the trigger: a review
+# run on the PR head with the guard skipped would hide a red guard.
+check "the approval note widens the guard's if: with the trigger" 0 \
+  "if: github.event_name == 'pull_request_target' || github.event_name == 'pull_request_review'" \
+  grep -F "github.event_name == 'pull_request_review'" "$GUIDE"
+check "the approval note widens the labels job's if: too" 0 \
+  "github.event_name == 'issues' || github.event_name == 'pull_request_review' ||" \
+  grep -F "github.event_name == 'pull_request_review'" "$GUIDE"
 check "the guide says the migration PR runs no refs guard of its own" 0 \
   "The PR that makes this move runs no refs guard of its own." \
   grep -F "The PR that makes this move runs no refs guard of its own." "$GUIDE"

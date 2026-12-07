@@ -1032,7 +1032,9 @@ which has no `housekeeping.yml` until the PR merges, and a `pull_request`
 run reads the PR's own tree, where `refs-guard.yml` is gone. So read that
 one PR's body for a closing keyword by hand; every PR after it is guarded
 by the new job. The labels jobs are unaffected: the base branch's
-`labels.yml` still runs for it.
+`labels.yml` still runs for it. A repo whose branch protection requires
+`refs-not-closing` sees that PR wait on it as "Expected" forever: an
+admin merges it past the rule, after the hand check.
 
 **[`ceremony-upgrade`](#ceremony-upgrade--the-bump-run-for-you) performs
 this migration for you**: it writes `housekeeping.yml` from the stub above
@@ -1518,15 +1520,29 @@ The sweep dispatches it only after the release merge, using the exact head it
 graded and pinned. A failed release dispatch is loud and non-fatal because the
 merge already stands.
 
-**5. The approval-latency note.** The event-facing labels caller carries no
+**5. The approval-latency note.** The housekeeping caller carries no
 `pull_request_review` trigger, so the round's final approval wakes nothing
 and the merge waits for the next scheduled sweep — up to an hour on the
 recommended cron. A consumer that wants the press to follow the approval
-adds the trigger to its **own** labels caller:
+makes three edits to its **own** housekeeping caller, and never the first
+alone: the trigger, the `labels` job's `if:` so the event reaches the
+dispatch, and the guard's `if:` so the run a review starts on the PR head
+runs the guard too. A review run with the guard skipped would be the newest
+`refs-not-closing` entry on that head, and a skipped entry grades as
+passing — it would hide a red guard from the sweep.
 
 ```yaml
+on:
+  # ...the stub's triggers, then:
   pull_request_review:
     types: [submitted]
+
+jobs:
+  labels:
+    if: github.event_name == 'issues' || github.event_name == 'pull_request_review' || (github.event_name == 'pull_request_target' && github.event.action != 'edited')
+  # ...
+  refs-not-closing:
+    if: github.event_name == 'pull_request_target' || github.event_name == 'pull_request_review'
 ```
 
 **6. The stubs above stay minimum-permission and are not edited by this.**

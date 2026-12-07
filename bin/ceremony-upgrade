@@ -1770,6 +1770,9 @@ hk_read() {
         rec("JOB", job, ""); jkey = ""
         next
       }
+      if (line ~ /^    - / && jkey != "") {
+        rec("ERR", NR, "a list under " jkey ": at the indent of the key itself, where the step reads one only two spaces deeper"); next
+      }
       if (line ~ /^    [^ ]/) {
         jkey = line; sub(/^    /, "", jkey); sub(/:.*$/, "", jkey)
         rest = line; sub(/^[^:]*:[ \t]*/, "", rest)
@@ -1798,16 +1801,6 @@ hk_field() {
   awk -F '\t' -v k="$2" -v n="${3:-2}" '$1 == k { print $n }' <<<"$1"
 }
 
-# hk_types BLOCK TRIGGER — the flow list under TRIGGER's `types:`, from an
-# `on:` block given as its uncommented lines.
-hk_types() {
-  awk -v t="  $2:" '
-    $0 == t { on = 1; next }
-    on && /^    types:/ { sub(/^    types:[ \t]*/, ""); print; exit }
-    on && /^  [^ ]/ { exit }
-  ' <<<"$1"
-}
-
 # hk_stub_on — the stub's own `on:` block, uncommented, one line each.
 hk_stub_on() {
   printf '%s\n' "$stub_body" | yaml_uncomment | awk '
@@ -1820,12 +1813,6 @@ hk_stub_on() {
 step_0_7_14_housekeeping() {
   local hk="$GITHUB_DIR/workflows/housekeeping.yml" existing i line f role
   local -A caller=() records=()
-  for existing in "$hk" "${hk%.yml}.yaml"; do
-    [ -e "$existing" ] || continue
-    step_refuse "  THE APPLIED STEP FOR $first_crossed CANNOT RUN ON THIS TREE" \
-      "  $existing already exists. The step writes that file from the guide's" \
-      "  stub, and a file already there is one only its owner can merge."
-  done
 
   # Which file is which caller, through the one reader. A reusable call is
   # recognised by its pin; the guard by being a file whose ceremony pins are
@@ -1897,6 +1884,14 @@ step_0_7_14_housekeeping() {
     )
     return 0
   fi
+  # Only a tree the step writes for: a housekeeping.yml of a tree with none
+  # of the four callers is its own, and this step leaves it alone above.
+  for existing in "$hk" "${hk%.yml}.yaml"; do
+    [ -e "$existing" ] || continue
+    step_refuse "  THE APPLIED STEP FOR $first_crossed CANNOT RUN ON THIS TREE" \
+      "  $existing already exists. The step writes that file from the guide's" \
+      "  stub, and a file already there is one only its owner can merge."
+  done
   local missing
   for missing in labels sweep; do
     [ -n "${caller[$missing]:-}" ] && continue
@@ -1985,7 +1980,7 @@ step_0_7_14_housekeeping() {
   fi
   local on_sweep sched_lines sched_line stub_dispatch sweep_dispatch
   on_sweep="$(hk_field "${records[sweep]}" ON)"
-  sched_lines="$(grep -c '^  schedule:' <<<"$on_sweep")"
+  sched_lines="$(grep -c '^  schedule:' <<<"$on_sweep" || true)"
   sched_line="$(grep '^  schedule: \[' <<<"$on_sweep" || true)"
   stub_dispatch="$(awk '/^  workflow_dispatch:/ { on = 1 } on && /^  [^ ]/ && !/^  workflow_dispatch:/ { exit } on' <<<"$stub_on")"
   sweep_dispatch="$(awk '/^  workflow_dispatch:/ { on = 1 } on && /^  [^ ]/ && !/^  workflow_dispatch:/ { exit } on' <<<"$on_sweep")"
