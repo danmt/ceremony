@@ -181,7 +181,7 @@ env:
   # `ref:` accepts ${{ env }}; `uses:` strings do not — which is why the
   # shared logic arrives as script files via checkout, not as inner `uses:`
   # references.
-  CEREMONY_SELF_REF: "0.7.14"
+  CEREMONY_SELF_REF: "5467857284a36c6414b6fe2f816b1cd5d7a9d5a0"
   VERSION_SOURCE: ${{ inputs.version-source }}
   TRACK_PATH: ${{ inputs.path }}
   TAG_PREFIX: ${{ inputs.tag-prefix }}
