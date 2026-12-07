@@ -59,6 +59,7 @@ caller_write() {
   local ref="${3:?caller_write: fork ref required}"
   mkdir -p "$dir/.github/workflows"
   cat >"$dir/.github/workflows/release.yml" <<EOF
+# category: release
 name: release
 # Triggers and permissions MUST live here (a called workflow cannot define them):
 on:

@@ -1,3 +1,4 @@
+# category: release
 name: release
 # Ceremony's own caller — the dogfood of issue #11. This is the consumer
 # stub from docs/CONSUMERS.md with ONE deviation, and consumers must NEVER

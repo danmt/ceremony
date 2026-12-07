@@ -60,7 +60,7 @@ printf 'AGENTS.md\nRULES.md\n' >"$SRC/docs/VENDORED.txt"
 printf '# router v1\n' >"$SRC/AGENTS.md"
 printf '# rules v1\n' >"$SRC/RULES.md"
 
-LADDER_TAGS="0.7.9 0.7.8 0.7.7 0.7.6 0.7.5 0.7.4 0.7.3 0.7.2 0.7.1 0.7.0 0.6.3 0.6.2 0.6.1 0.6.0 0.5.0 0.4.1 0.4.0 0.3.0 0.2.0 0.1.0"
+LADDER_TAGS="0.7.14 0.7.13 0.7.12 0.7.11 0.7.10 0.7.9 0.7.8 0.7.7 0.7.6 0.7.5 0.7.4 0.7.3 0.7.2 0.7.1 0.7.0 0.6.3 0.6.2 0.6.1 0.6.0 0.5.0 0.4.1 0.4.0 0.3.0 0.2.0 0.1.0"
 {
   printf '# Changelog\n\n## Unreleased\n\n- nothing yet\n\n'
   for t in $LADDER_TAGS; do
@@ -74,8 +74,17 @@ LADDER_TAGS="0.7.9 0.7.8 0.7.7 0.7.6 0.7.5 0.7.4 0.7.3 0.7.2 0.7.1 0.7.0 0.6.3 0
 # block is the second source of truth the step exists to avoid, and it goes
 # stale silently the first time the real block moves. So the source tree
 # standing in for ceremony at a tag publishes exactly what ceremony publishes.
-sweep_stub_from_guide() {
-  awk '/^And the complete sweep caller, .labels-sweep\.yml. beside it/ { armed = 1; next }
+#
+# ONE BLOCK IS FROZEN, and it is the exception that proves the rule: the
+# four-file layout's sweep caller left the guide on main when #644 merged it
+# into the housekeeping caller, so no current guide publishes it — while the
+# 0.4.1 step still writes it, read from the guide AS IT STOOD AT the crossed
+# tag, whose bytes can no longer move. The fixture is that block as the last
+# guide to carry it published it, and the row below holds it to the tag.
+SWEEP_STUB_FROZEN="$ROOT/test/fixtures/upgrade/labels-sweep-stub-0.7.13.yml"
+sweep_stub_from_guide() { cat "$SWEEP_STUB_FROZEN"; }
+housekeeping_stub_from_guide() {
+  awk '/^The complete housekeeping caller, `\.github\/workflows\/housekeeping\.yml`:$/ { armed = 1; next }
        armed && /^```yaml$/ { inblock = 1; next }
        inblock && /^```$/ { exit }
        inblock' "$ROOT/docs/CONSUMERS.md"
@@ -92,6 +101,9 @@ cron lives HERE since #209, not on the labels caller:
 ```yaml
 MD
     sweep_stub_from_guide
+    # shellcheck disable=SC2016 # the program runs in the nested shell or awk, not here
+    printf '```\n\nThe complete housekeeping caller, `.github/workflows/housekeeping.yml`:\n\n```yaml\n'
+    housekeeping_stub_from_guide
     printf '```\n'
   } >"$1/docs/CONSUMERS.md"
 }
@@ -1094,6 +1106,307 @@ check "the 0.7.9 crossing completes" 0 \
   replay_run "$TRACKS_RUN"
 check "the 0.7.9 crossing advances every ref" 0 "$PIN_COUNT 0.7.9" \
   refs tracks
+
+# --- the 0.7.14 step: four bookkeeping callers become one ---------------------
+#
+# hk_consumer <name> — a tree at 0.7.13 shaped like the fleet's private repos:
+# all four callers, block-style routing on the lanes, a private repo's extra
+# actions: read on the sweep, a multi-line runs-on on the guard, and a CI
+# guard step that stays where it is. Every refusal row below starts from it
+# and changes one thing.
+hk_consumer() {
+  local dir="$TMP/$1" w
+  rm -rf "$dir"
+  w="$dir/.github/workflows"
+  mkdir -p "$w"
+  cat >"$w/release.yml" <<'EOF'
+name: release
+on:
+  push:
+    branches: [main]
+jobs:
+  release:
+    uses: heavy-duty/ceremony/.github/workflows/release.yml@0.7.13
+EOF
+  cat >"$w/ci.yml" <<'EOF'
+name: ci
+on: [pull_request]
+jobs:
+  guards:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: heavy-duty/ceremony/actions/docs-sync@0.7.13
+      - uses: heavy-duty/ceremony/actions/refs-not-closing@0.7.13
+EOF
+  cat >"$w/labels.yml" <<'EOF'
+# a war story the merge does not carry
+name: labels
+on:
+  pull_request_target:
+    types: [opened, reopened, ready_for_review, converted_to_draft, synchronize, labeled, unlabeled, review_requested, review_request_removed]
+  issues:
+    types: [opened, closed, edited, reopened]
+permissions:
+  contents: read
+  checks: read          # mergeability
+  statuses: read
+  actions: write        # the dispatch
+  issues: write
+  pull-requests: write
+jobs:
+  labels:
+    uses: heavy-duty/ceremony/.github/workflows/labels.yml@0.7.13
+    with:
+      runner: ${{ vars.LANE_TRUSTED || '["self-hosted","trusted"]' }}
+EOF
+  cat >"$w/labels-sweep.yml" <<'EOF'
+name: labels-sweep
+on:
+  schedule: [{cron: "17 * * * *"}]  # our own minute
+  workflow_dispatch:
+    inputs:
+      bootstrap:
+        description: Bootstrap the label taxonomy before sweeping
+        type: choice
+        options: ["yes", "no"]
+        default: "yes"
+permissions:
+  contents: write       # the sweep merges here
+  checks: read
+  statuses: read
+  actions: write        # post_merge_workflow
+  issues: write
+  pull-requests: write
+jobs:
+  sweep:
+    uses: heavy-duty/ceremony/.github/workflows/labels-sweep.yml@0.7.13
+    with:
+      runner: ${{ vars.LANE_TRUSTED || '["self-hosted","trusted"]' }}
+      auto_merge: squash
+      post_merge_workflow: ci.yml
+EOF
+  cat >"$w/ci-rerun.yml" <<'EOF'
+name: ci-rerun
+on:
+  pull_request_target:
+    types: [labeled]
+permissions:
+  contents: read
+  actions: write
+  pull-requests: write
+jobs:
+  ci-rerun:
+    uses: heavy-duty/ceremony/.github/workflows/ci-rerun.yml@0.7.13
+    with: { runner: '"ubuntu-22.04"' }
+EOF
+  cat >"$w/refs-guard.yml" <<'EOF'
+name: Refs guard
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  refs-not-closing:
+    runs-on: >-
+      ${{ fromJSON(vars.LANE_UNTRUSTED
+      || '["self-hosted","untrusted"]'
+      ) }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: heavy-duty/ceremony/actions/refs-not-closing@0.7.13
+EOF
+}
+HK_PINS=7  # release, two in ci.yml, labels, sweep, ci-rerun, the guard — and 7 after: release, ci, four in the new file
+hk_file() { cat "$TMP/$1/.github/workflows/housekeeping.yml"; }
+hk_job() { # <tree> <job> — that job's block in the written caller
+  awk -v j="  $2:" '$0 == j { f = 1; print; next } f && /^  [a-z]/ { exit } f' \
+    "$TMP/$1/.github/workflows/housekeeping.yml"
+}
+hk_workflows() { find "$TMP/$1/.github/workflows" -mindepth 1 -maxdepth 1 -printf '%f\n' | LC_ALL=C sort | tr '\n' ' '; }
+
+hk_consumer hk
+check "0.7.14 is announced as an applied step" 0 \
+  "0.7.14 is an APPLIED STEP, so this run performs 0.7.13 -> 0.7.14 and stops there" \
+  in_consumer hk --check --source "$SRC" 0.7.14
+check "the 0.7.14 plan names the file it creates" 0 \
+  "create .github/workflows/housekeeping.yml — the guide's housekeeping caller at 0.7.14" \
+  in_consumer hk --check --source "$SRC" 0.7.14
+for gone in labels labels-sweep ci-rerun refs-guard; do
+  check "the 0.7.14 plan deletes $gone.yml" 0 \
+    "delete .github/workflows/$gone.yml — its job is in .github/workflows/housekeeping.yml now" \
+    in_consumer hk --check --source "$SRC" 0.7.14
+done
+check "the 0.7.14 plan names a carried input" 0 \
+  "and its input auto_merge: squash" in_consumer hk --check --source "$SRC" 0.7.14
+check "the 0.7.14 plan names the carried cron" 0 \
+  'the cron of .github/workflows/labels-sweep.yml:  schedule: [{cron: "17 * * * *"}]' \
+  in_consumer hk --check --source "$SRC" 0.7.14
+unchanged "the 0.7.14 check writes nothing" "$TMP/hk" \
+  in_consumer hk --check --source "$SRC" 0.7.14
+
+HK_RUN="$TMP/hk-run"
+capture_run "$HK_RUN" in_consumer hk --fix --source "$SRC" 0.7.14
+check "the 0.7.14 crossing completes" 0 \
+  "0.7.13 -> 0.7.14 done, including the applied step for 0.7.14" replay_run "$HK_RUN"
+check "the run reports each deletion" 0 \
+  "deleted .github/workflows/refs-guard.yml, as the plan announced" replay_run "$HK_RUN"
+check "every ref is at 0.7.14, the four in the new file included" 0 "$HK_PINS 0.7.14" refs hk
+check "the four callers are gone and the one is there" 0 \
+  "ci.yml housekeeping.yml release.yml " hk_workflows hk
+check "the CI guard step stays in ci.yml" 0 \
+  "heavy-duty/ceremony/actions/refs-not-closing@0.7.14" cat "$TMP/hk/.github/workflows/ci.yml"
+# shellcheck disable=SC2016 # the program runs in the nested shell or awk, not here
+check "the new file starts with its category" 0 "# category: housekeeping" \
+  bash -c 'head -n 1 "$1"' _ "$TMP/hk/.github/workflows/housekeeping.yml"
+check_absent "no placeholder is left" 0 "<pinned-tag>" hk_file hk
+# shellcheck disable=SC2016 # the program runs in the nested shell or awk, not here
+check "the job ids are the four files' check-name prefixes" 0 \
+  "labels ci-rerun sweep refs-not-closing " \
+  bash -c 'awk "/^jobs:/{on=1;next} on && /^  [a-z][a-z-]*:\$/{sub(/:\$/,\"\");sub(/^  /,\"\");printf \"%s \", \$0}" "$1"' \
+  _ "$TMP/hk/.github/workflows/housekeeping.yml"
+check "the consumer's cron is carried, not the stub's" 0 \
+  '  schedule: [{cron: "17 * * * *"}]' hk_file hk
+check_absent "the stub's hourly cron was not written over it" 0 'cron: "0 * * * *"' hk_file hk
+check "the labels job keeps its routing beside the dispatch target" 0 \
+  "      sweep_workflow: housekeeping.yml
+      runner: \${{ vars.LANE_TRUSTED || '[\"self-hosted\",\"trusted\"]' }}" hk_job hk labels
+check "the sweep job keeps its merge toggles" 0 \
+  "      pr_workflow_name: housekeeping
+      runner: \${{ vars.LANE_TRUSTED || '[\"self-hosted\",\"trusted\"]' }}
+      auto_merge: squash
+      post_merge_workflow: ci.yml" hk_job hk sweep
+check "the sweep job keeps the grants its file held — a merge needs contents: write" 0 \
+  "      contents: write       # the sweep merges here" hk_job hk sweep
+check_absent "...and not the stub's read-only one" 0 "contents: read" hk_job hk sweep
+check "a flow-style with: becomes a with: block on a job the stub gives none" 0 \
+  "    uses: heavy-duty/ceremony/.github/workflows/ci-rerun.yml@0.7.14
+    with:
+      runner: '\"ubuntu-22.04\"'" hk_job hk ci-rerun
+check "the guard keeps its multi-line lane" 0 \
+  "    runs-on: >-
+      \${{ fromJSON(vars.LANE_UNTRUSTED
+      || '[\"self-hosted\",\"untrusted\"]'
+      ) }}
+    steps:" hk_job hk refs-not-closing
+check_absent "the guard checks out nothing, as the stub publishes it" 0 "actions/checkout" \
+  hk_job hk refs-not-closing
+check_absent "comments of the deleted files are not carried" 0 "a war story" hk_file hk
+if command -v actionlint >/dev/null 2>&1; then
+  # shellcheck disable=SC2016 # the program runs in the nested shell or awk, not here
+  check "the written caller passes actionlint" 0 "" \
+    bash -c 'cd "$1" && actionlint .github/workflows/housekeeping.yml' _ "$TMP/hk"
+fi
+
+# A tree that never had a rerun or a guard caller gets neither job: adding
+# one is a behaviour change, not a migration.
+hk_consumer hk-two
+rm "$TMP/hk-two/.github/workflows/ci-rerun.yml" "$TMP/hk-two/.github/workflows/refs-guard.yml"
+check "a two-caller tree plans no ci-rerun job" 0 \
+  "no ci-rerun job — this tree has no caller for it" \
+  in_consumer hk-two --check --source "$SRC" 0.7.14
+capture_run "$TMP/hk-two-run" in_consumer hk-two --fix --source "$SRC" 0.7.14
+check "the two-caller crossing completes" 0 "done, including the applied step for 0.7.14" \
+  replay_run "$TMP/hk-two-run"
+# shellcheck disable=SC2016 # the program runs in the nested shell or awk, not here
+check "...writing only the labels and sweep jobs" 0 "labels sweep " \
+  bash -c 'awk "/^jobs:/{on=1;next} on && /^  [a-z][a-z-]*:\$/{sub(/:\$/,\"\");sub(/^  /,\"\");printf \"%s \", \$0}" "$1"' \
+  _ "$TMP/hk-two/.github/workflows/housekeeping.yml"
+check "every ref still moved" 0 "5 0.7.14" refs hk-two
+
+# A tree with none of the four is a pin bump and the mirror.
+hk_consumer hk-none
+rm "$TMP/hk-none/.github/workflows/"{labels,labels-sweep,ci-rerun,refs-guard}.yml
+check "a tree with no bookkeeping callers is asked for nothing" 0 \
+  "no edit to this tree: it carries none of the four callers 0.7.14" \
+  in_consumer hk-none --check --source "$SRC" 0.7.14
+capture_run "$TMP/hk-none-run" in_consumer hk-none --fix --source "$SRC" 0.7.14
+check "...and its crossing completes" 0 "0.7.13 -> 0.7.14 done" replay_run "$TMP/hk-none-run"
+check "...writing no housekeeping caller" 0 "ci.yml release.yml " hk_workflows hk-none
+
+# --- the 0.7.14 refusals: one change each, and the tree byte-identical -------
+hk_refuses() { # <desc> <expected substring> <fixture> — check + unchanged
+  check "$1" 1 "$2" in_consumer "$3" --check --source "$SRC" 0.7.14
+  unchanged "$1 — the fix writes nothing" "$TMP/$3" \
+    in_consumer "$3" --fix --source "$SRC" 0.7.14
+}
+hk_consumer hk-exists
+printf 'name: housekeeping\non: push\njobs: {}\n' >"$TMP/hk-exists/.github/workflows/housekeeping.yml"
+hk_refuses "a housekeeping.yml already there is a refusal" \
+  ".github/workflows/housekeeping.yml already exists" hk-exists
+
+hk_consumer hk-jobid
+sed -i 's/^  labels:$/  trigger:/' "$TMP/hk-jobid/.github/workflows/labels.yml"
+hk_refuses "a job id the stub does not use is a refusal — it would rename a check" \
+  "has the job(s) [trigger] where the step expects exactly one, \`labels\`" hk-jobid
+
+hk_consumer hk-secrets
+sed -i 's|^    uses: heavy-duty/ceremony/.github/workflows/ci-rerun.yml@0.7.13$|&\n    secrets: inherit|' \
+  "$TMP/hk-secrets/.github/workflows/ci-rerun.yml"
+hk_refuses "a job key the step does not carry is a refusal" \
+  "ci-rerun job carries \`secrets:\`" hk-secrets
+
+hk_consumer hk-top
+printf 'concurrency: sweeps\n' >>"$TMP/hk-top/.github/workflows/labels-sweep.yml"
+hk_refuses "a top-level key the step does not carry is a refusal" \
+  "declares a top-level \`concurrency:\`" hk-top
+
+hk_consumer hk-types
+sed -i 's/types: \[opened, closed, edited, reopened\]/types: [opened, closed]/' \
+  "$TMP/hk-types/.github/workflows/labels.yml"
+hk_refuses "an issues list other than the stub's is a refusal" \
+  "triggers are not the stub's own pull_request_target" hk-types
+
+hk_consumer hk-dispatch
+sed -i '/^    inputs:$/,/^        default: "yes"$/d' "$TMP/hk-dispatch/.github/workflows/labels-sweep.yml"
+hk_refuses "a sweep dispatch without the bootstrap input is a refusal" \
+  "the stub's own \`workflow_dispatch:\` with its bootstrap input" hk-dispatch
+
+hk_consumer hk-twosched
+sed -i 's/^  schedule: \[{cron: "17 \* \* \* \*"}\]  # our own minute$/&\n  schedule: [{cron: "47 * * * *"}]/' \
+  "$TMP/hk-twosched/.github/workflows/labels-sweep.yml"
+hk_refuses "two schedules are a refusal" "one single-line \`schedule:\`" hk-twosched
+
+hk_consumer hk-step
+sed -i 's|^      - uses: heavy-duty/ceremony/actions/refs-not-closing@0.7.13$|&\n      - run: echo extra|' \
+  "$TMP/hk-step/.github/workflows/refs-guard.yml"
+hk_refuses "a guard step of the consumer's own is a refusal" \
+  "guard job runs steps other than a" hk-step
+
+hk_consumer hk-nosweep
+rm "$TMP/hk-nosweep/.github/workflows/labels-sweep.yml"
+hk_refuses "a labels caller without a sweep caller is a refusal" \
+  "(no sweep caller)" hk-nosweep
+
+hk_consumer hk-sweepname
+sed -i 's|^      runner: \(.*\)$|      runner: \1\n      sweep_workflow: other.yml|' \
+  "$TMP/hk-sweepname/.github/workflows/labels.yml"
+hk_refuses "a labels caller dispatching another file is a refusal" \
+  "dispatches \`other.yml\` as its sweep" hk-sweepname
+
+hk_consumer hk-twolabels
+cp "$TMP/hk-twolabels/.github/workflows/labels.yml" "$TMP/hk-twolabels/.github/workflows/labels-two.yml"
+hk_refuses "two files calling the labels reusable are a refusal" \
+  "Two files call the labels reusable workflow" hk-twolabels
+
+hk_consumer hk-perm
+sed -i '/^permissions:$/,/^  pull-requests: write$/d' "$TMP/hk-perm/.github/workflows/ci-rerun.yml"
+hk_refuses "a caller with no permissions block is a refusal" \
+  "has no \`permissions:\` block mapping to carry" hk-perm
+
+hk_consumer hk-pfmn
+sed -i 's|^      post_merge_workflow: ci.yml$|&\n      pr_workflow_name: board|' \
+  "$TMP/hk-pfmn/.github/workflows/labels-sweep.yml"
+hk_refuses "a sweep naming a PR workflow other than the labels caller is a refusal" \
+  "names \`board\` as the PR-facing workflow" hk-pfmn
+
+hk_consumer hk-only-guard
+rm "$TMP/hk-only-guard/.github/workflows/"{labels,labels-sweep,ci-rerun}.yml
+hk_refuses "a guard caller with no labels automation is a refusal" \
+  "This tree has no labels automation" hk-only-guard
 
 SRC_SCAF="$TMP/src-scaffold"
 cp -pPR "$SRC" "$SRC_SCAF"
@@ -2392,9 +2705,26 @@ unchanged "the undecodable-name refusal writes nothing" "$TMP/escapedname" \
 sweep_stub_sites() {
   printf '[%s]\n' "$(git -C "$ROOT" grep -lF 'name: labels-sweep' | LC_ALL=C sort | tr '\n' ' ' | sed 's/ $//')"
 }
-check "the caller stub is declared in the guide, the reusable, the dogfood caller and the fixtures" 0 \
-  "[.github/workflows/labels-sweep.yml .github/workflows/self-labels-sweep.yml docs/CONSUMERS.md test/ceremony-upgrade.test.sh test/fixtures/incubator-callers/.github/workflows/labels-sweep.yml]" \
+check "the old sweep stub lives in the reusable, the frozen fixture and the test fixtures" 0 \
+  "[.github/workflows/labels-sweep.yml test/ceremony-upgrade.test.sh test/fixtures/incubator-callers/.github/workflows/labels-sweep.yml test/fixtures/upgrade/labels-sweep-stub-0.7.13.yml]" \
   sweep_stub_sites
+# The frozen block is the one the last four-file guide published. Tags are in
+# a full checkout (CI fetches with fetch-depth: 0); a shallow one skips.
+if git -C "$ROOT" rev-parse -q --verify 'refs/tags/0.7.13' >/dev/null; then
+  frozen_matches_tag() {
+    git -C "$ROOT" show 0.7.13:docs/CONSUMERS.md |
+      awk '/^And the complete sweep caller, .labels-sweep\.yml. beside it/ { armed = 1; next }
+           armed && /^```yaml$/ { inblock = 1; next }
+           inblock && /^```$/ { exit }
+           inblock' | diff - "$SWEEP_STUB_FROZEN"
+  }
+  check "the frozen sweep stub is the block 0.7.13 published" 0 "" frozen_matches_tag
+fi
+housekeeping_stub_sites() {
+  printf '[%s]\n' "$(git -C "$ROOT" grep -lF 'name: housekeeping' -- bin docs .github | LC_ALL=C sort | tr '\n' ' ' | sed 's/ $//')"
+}
+check "the housekeeping stub is declared in the guide and the dogfood only" 0 \
+  "[.github/workflows/self-housekeeping.yml docs/CONSUMERS.md]" housekeeping_stub_sites
 bin_stub_copies() {
   printf '[%s]\n' "$(git -C "$ROOT" grep -lF 'name: labels-sweep' -- bin | tr '\n' ' ' | sed 's/ $//')"
 }
@@ -2863,7 +3193,9 @@ check "the shipped source still writes it at four" 0 "[....]" with_indent_of nam
 # width — the loud half of B9's two permitted outcomes.
 SRC_NOUSES="$TMP/src-nouses"
 cp -pPR "$SRC" "$SRC_NOUSES"
-sed -i 's|^    uses: \(heavy-duty/ceremony/.github/workflows/labels-sweep.yml@<pinned-tag>\)$|    ref: \1|' \
+# Bounded to the old sweep block: the housekeeping stub after it calls the
+# same reusable on the same indent, and is not the block this row moves.
+sed -i '1,/^The complete housekeeping caller/ s|^    uses: \(heavy-duty/ceremony/.github/workflows/labels-sweep.yml@<pinned-tag>\)$|    ref: \1|' \
   "$SRC_NOUSES/docs/CONSUMERS.md"
 nouses_shape() {
   printf '[%s]\n' "$(grep -c '^    ref: heavy-duty/ceremony' "$SRC_NOUSES/docs/CONSUMERS.md")"

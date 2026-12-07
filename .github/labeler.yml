@@ -101,7 +101,11 @@ scope:guards:
           - actions/runner-isolated/**
           - actions/runner-lanes/**
           - actions/sha-pinned/**
-          - .github/workflows/refs-guard.yml
+          # the refs guard is a job of the housekeeping caller since #644; the
+          # file wears both scopes, as a mixed file honestly does (#267 D4)
+          - .github/workflows/self-housekeeping.yml
+          - .github/scripts/category-check.sh
+          - test/categories.test.sh
           - test/changelog-armed.test.sh
           - test/changelog-assembled.test.sh
           - test/changelog-monotonic.test.sh
@@ -119,9 +123,10 @@ scope:labels:
   - changed-files:
       - any-glob-to-any-file:
           - .github/workflows/labels.yml
-          - .github/workflows/self-labels.yml
           - .github/workflows/labels-sweep.yml
-          - .github/workflows/self-labels-sweep.yml
+          # the one housekeeping caller (#644): labels, sweep, rerun, refs guard
+          - .github/workflows/self-housekeeping.yml
+          - test/housekeeping.test.sh
           - .github/labeler.yml
           - .github/labels.conf
           - actions/issueflow-reconcile/**
@@ -134,7 +139,6 @@ scope:labels:
           # machinery as the two reconcilers above.
           - actions/ci-rerun/**
           - .github/workflows/ci-rerun.yml
-          - .github/workflows/self-ci-rerun.yml
           - test/ci-rerun.test.sh
           # shared by both reconcilers; lib/** keeps scope:release-flow too,
           # and a mixed file honestly wears both labels (#267 D4, #302 D1)

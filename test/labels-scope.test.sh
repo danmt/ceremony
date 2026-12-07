@@ -348,21 +348,23 @@ EOF
   # #209 — cadence, permissions and job wiring must locate
   check "derive: the labels sweep workflow is scope:labels" 0 \
     "[scope:labels]" derives '.github/workflows/labels-sweep.yml'
-  check "derive: the self sweep workflow is scope:labels" 0 \
-    "[scope:labels]" derives '.github/workflows/self-labels-sweep.yml'
+  # #644: the self sweep caller became the one housekeeping caller, which
+  # also carries the refs guard — so it wears guards beside labels
+  check "derive: the self housekeeping caller is guards AND labels" 0 \
+    "[scope:guards,scope:labels]" derives '.github/workflows/self-housekeeping.yml'
+  check "derive: the category guard is scope:guards" 0 \
+    "[scope:guards]" derives '.github/scripts/category-check.sh'
 
   # #424 D8: the rerun servicing. `.github/labeler.yml` enumerates every
   # action by name and has no `actions/**` catch-all, so an unmapped action
   # means a PR touching only it derives NO scope at all — the board lying by
-  # omission, which is the gap #399 hit. Four paths, four assertions, each
+  # omission, which is the gap #399 hit. Three paths (the caller is the housekeeping one since #644), three assertions, each
   # ALONE in bracket form for #300 round 1's reason: a set holding several
   # would let a row be deleted with the case still green.
   check "derive: the rerun servicing action is scope:labels" 0 \
     "[scope:labels]" derives 'actions/ci-rerun/ci-rerun.sh'
   check "derive: the rerun servicing reusable workflow is scope:labels" 0 \
     "[scope:labels]" derives '.github/workflows/ci-rerun.yml'
-  check "derive: the rerun servicing caller is scope:labels" 0 \
-    "[scope:labels]" derives '.github/workflows/self-ci-rerun.yml'
   check "derive: the rerun servicing test is scope:labels" 0 \
     "[scope:labels]" derives 'test/ci-rerun.test.sh'
 

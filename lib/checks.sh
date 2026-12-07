@@ -78,7 +78,15 @@ checks_state() { # rollup JSON on stdin → SUCCESS | FAILURE | PENDING | NONE |
   # Actions tab instead of as blocker:ci-red, which is right because no PR
   # edit can fix the label machinery. An empty $self filters nothing — the
   # exclusion must never widen into dropping entries on a guess.
-  jq -r --arg self "$SELF_WORKFLOW" '
+  #
+  # SELF_GRADED narrows that exclusion, never widens it (#644): blank-separated
+  # check names that belong to $SELF_WORKFLOW and are graded anyway. The one
+  # housekeeping caller carries the refs guard as a job of the same workflow
+  # as the label machinery, and the guard is a real verdict about the PR —
+  # dropping it with its neighbours would let a red guard hand a PR to a human.
+  # A name listed here gets no #208 protection, so list only jobs that never
+  # queue in a repo-global group (the guard runs per PR and always finishes).
+  jq -r --arg self "$SELF_WORKFLOW" --arg graded "${SELF_GRADED:-}" '
     if (has("statusCheckRollup") | not) then "UNREADABLE" else
 
     # NEUTRAL and SKIPPED satisfy branch protection — a skipped required check
@@ -123,7 +131,9 @@ checks_state() { # rollup JSON on stdin → SUCCESS | FAILURE | PENDING | NONE |
     # BEFORE the group_by — a self-only context must vanish entirely, never
     # survive as an all-cancelled context that still classifies FAILURE.
     | [ (.statusCheckRollup // [])[]
-        | select($self == "" or (.workflowName // "") != $self)
+        | select($self == "" or (.workflowName // "") != $self
+                 or ((.name // .context // "") as $n
+                     | $graded | split(" ") | map(select(. != "")) | index($n) != null))
         | { ctx: [.workflowName // "", .name // .context // ""],
             at:  ([.startedAt, .createdAt, .completedAt]
                   | map(select(type == "string" and . != ""

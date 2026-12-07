@@ -37,7 +37,7 @@ check "a per-author panel row is tolerated by the issue-flow loader" 0 "" \
 # as the documented consumer stub. Static pins catch YAML blocks drifting to
 # the adjacent composite step, which otherwise fails only after merge.
 check "dogfood caller wakes on issue events" 0 "  issues:" \
-  grep -F "  issues:" "$ROOT/.github/workflows/self-labels.yml"
+  grep -F "  issues:" "$ROOT/.github/workflows/self-housekeeping.yml"
 dogfood_pr_step="$(sed -n \
   '/name: reconcile state + stale (dogfood/,/name: reconcile issue flow/p' \
   "$ROOT/.github/workflows/labels-sweep.yml")"

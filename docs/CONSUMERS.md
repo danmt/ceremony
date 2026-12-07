@@ -33,8 +33,8 @@ edits to this guide (#12).
 - **The `release` label must exist** before the first ceremony PR — it is
   the merge door's declared-intent read
   ([lib/facts.sh](../lib/facts.sh#L88-L101)). Bootstrap it via the labels
-  sweep caller's `workflow_dispatch`
-  ([Labels automation](#labels-automation)), or create it by hand,
+  housekeeping caller's `workflow_dispatch`
+  ([Housekeeping caller](#housekeeping-caller)), or create it by hand,
   matching the core table
   ([actions/labels-reconcile/labels-reconcile.sh](../actions/labels-reconcile/labels-reconcile.sh#L369)):
 
@@ -84,18 +84,18 @@ operator notifier sweeps for. Without it, the first PR can become mergeable
 without telling anybody that the human now owns the move.
 
 With those six labels present, a builder can claim and land the bootstrap
-below, including both labels callers and `.github/labels.conf`. Immediately
-after that PR merges, dispatch the sweep caller with taxonomy bootstrapping
+below, including the housekeeping caller and `.github/labels.conf`. Immediately
+after that PR merges, dispatch the housekeeping caller with taxonomy bootstrapping
 enabled and wait for that exact run to succeed:
 
 ```bash
 me="$(gh api /user --jq .login)"
 dispatched_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-gh workflow run labels-sweep.yml --repo "$repo" -f bootstrap=yes
+gh workflow run housekeeping.yml --repo "$repo" -f bootstrap=yes
 run_id=
 for attempt in {1..12}; do
   run_id="$(gh api -X GET \
-    "/repos/$repo/actions/workflows/labels-sweep.yml/runs" \
+    "/repos/$repo/actions/workflows/housekeeping.yml/runs" \
     -f event=workflow_dispatch -f "created=>=$dispatched_at" \
     -f per_page=100 |
     jq -r --arg me "$me" \
@@ -385,38 +385,18 @@ the machinery at all:
    consumer. In particular, `0.1.0` carries `changelog-armed`,
    `changelog-monotonic` and `drill-recorded` plus `docs-sync`, but not
    `changelog-assembled` or `runner-isolated`.
-6. **`.github/workflows/refs-guard.yml`** — the body-aware guard is its own
-   caller because `edited` is load-bearing: #200 gained its accidental
-   closing keyword after the PR opened, with no push to wake ordinary CI.
-   It costs the consumer one read-only workflow file and no other machinery:
-
-   ```yaml
-   name: Refs guard
-
-   on:
-     pull_request:
-       types: [opened, edited, reopened, synchronize]
-
-   permissions:
-     contents: read
-     pull-requests: read
-
-   jobs:
-     refs-not-closing:
-       runs-on: ubuntu-latest
-       steps:
-         - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-         - uses: heavy-duty/ceremony/actions/refs-not-closing@<pinned-tag>
-   ```
-
-   `refs-not-closing` is available at `0.6.0` and later (#218). Adopt this
-   caller with that ordinary pin bump; never point only this file at a
-   moving or newer ref.
-7. **Labels automation** (optional but recommended): the two callers from
-   [Labels automation](#labels-automation) — the event-facing labels
-   caller and the sweep caller (#209) — plus `.github/labels.conf`
-   (panel + the repo's `scope:*` rows) and `.github/labeler.yml` (the
-   path→scope globs). Run the sweep caller's `workflow_dispatch` once —
+6. **`.github/workflows/housekeeping.yml`** — the
+   [housekeeping caller](#housekeeping-caller): the labels automation, the
+   sweep, rerun servicing and the body-aware refs guard, one file. The guard
+   (`refs-not-closing`, available at `0.6.0` and later) costs no other
+   machinery; `edited` is load-bearing for it, because a closing keyword can
+   arrive in a body edit after the PR opened, with no push to wake ordinary
+   CI. Adopt the caller with the ordinary pin bump; never point
+   only this file at a moving or newer ref.
+7. **Labels configuration**: `.github/labels.conf` (panel + the repo's
+   `scope:*` rows) and `.github/labeler.yml` (the path→scope globs), per
+   [Labels automation](#labels-automation). Run the housekeeping caller's
+   `workflow_dispatch` once —
    **this bootstraps the taxonomy, `release` label included** — and use it
    again whenever an operator needs a full-board sweep immediately.
 8. **The artifact hook** (optional): `.github/actions/release-artifact/`
@@ -480,11 +460,9 @@ precisely so the machinery is safe to work on
       sibling `push:` silently kills a door (rig's review catch).
 - [ ] Swap the guard *script* steps in `ci.yml` for the `uses:` steps in
       the bootstrap list above (with `fetch-depth: 0` on the checkout).
-- [ ] Add `refs-guard.yml` from the bootstrap list with the same ceremony
-      pin as the release caller and CI guard steps.
-- [ ] Replace `labels.yml` with the caller from
-      [Labels automation](#labels-automation) and add the sweep caller
-      `labels-sweep.yml` beside it (#209); extract
+- [ ] Replace `labels.yml` (and any refs guard or rerun caller) with the
+      [housekeeping caller](#housekeeping-caller), at the same ceremony
+      pin as the release caller and CI guard steps; extract
       `.github/labels.conf` from the old reconciler's embedded config —
       the `panel=` roster line and the repo's `scope:*` rows
       ([the format](#labels-automation)). `.github/labeler.yml` stays as
@@ -561,8 +539,8 @@ precisely so the machinery is safe to work on
 
 ## Runner routing
 
-The reusable `release.yml`, `labels.yml`, and `labels-sweep.yml` workflows
-each accept one optional `runner` input and apply it to every job they own.
+The reusable `release.yml`, `labels.yml`, `labels-sweep.yml` and
+`ci-rerun.yml` workflows each accept one optional `runner` input and apply it to every job they own.
 The value is JSON, even for one label: omit it to keep `ubuntu-latest`, pass
 `'"ubuntu-22.04"'` to select another hosted label, or pass
 `'["self-hosted","ci-runner"]'` to require both labels on a self-hosted
@@ -668,6 +646,7 @@ issue #1.
 The consumer's **entire** `release.yml`:
 
 ```yaml
+# category: release
 name: release
 # Triggers and permissions MUST live here (a called workflow cannot define them):
 on:
@@ -822,6 +801,222 @@ requiredness across this tag, so a caller valid on an earlier pin is valid
 here unchanged and the command asks your tree for no edit. The capability
 arrives inside the called workflow, which moving the pin already moves.
 
+## Workflow categories
+
+Every workflow file a consumer carries starts with one comment line naming
+what kind of work it is:
+
+```yaml
+# category: housekeeping
+```
+
+| category | the work |
+| --- | --- |
+| `build` | produces an artifact — an image, a package, a site bundle |
+| `test` | proves the tree: suites, linters, the CI floor |
+| `release` | the release ceremony's doors — cut, publish, re-arm |
+| `deploy` | moves a built artifact onto something running |
+| `housekeeping` | bookkeeping about the work rather than the work — labels, sweeps, reruns, ledgers |
+| `guard` | a check that refuses a PR or a release on a rule rather than on a test |
+
+The line is the first line of the file, exactly `# category: ` followed by
+one word from the table, and a file carries one. A file whose jobs span two
+kinds takes the kind of its required outcome: `ci.yml` is `test` even with a
+guard step in it. Readers — crew, Fleet World, any dashboard — classify a
+run by this line and never by a list of file names, so a new workflow is
+classified the moment it lands. Every caller stub in this guide carries its
+line, and so does every workflow ceremony ships, reusable ones included.
+
+## Housekeeping caller
+
+One caller carries all of a consumer's bookkeeping: the labels
+automation, the sweep, rerun servicing and the refs guard, each a job routed
+by the event that woke the run. Before `0.7.14` these were four
+files — `labels.yml`, `labels-sweep.yml`, `ci-rerun.yml` and
+`refs-guard.yml` — and a single `labeled` event started two runs of them.
+
+The complete housekeeping caller, `.github/workflows/housekeeping.yml`:
+
+```yaml
+# category: housekeeping
+name: housekeeping
+# The one bookkeeping caller (#644): the labels automation, the sweep, rerun
+# servicing and the refs guard, routed by event so one event makes one run.
+# The trigger job still wakes the sweep with a dispatch of THIS file, which
+# is a second run on purpose: a sweep displaced in its shared queue then
+# cancels on the Actions tab, attached to no PR (#209).
+on:
+  pull_request_target:
+    # Fork PRs: the head/draft/review facts state:* derives from. labeled and
+    # unlabeled are the handoff wake; synchronize re-derives on every push;
+    # review_requested/review_request_removed clear blocker:unrequested;
+    # edited wakes the refs guard alone, because a closing keyword can arrive
+    # in a body edit with no push (#218).
+    types: [opened, reopened, ready_for_review, converted_to_draft, synchronize, labeled, unlabeled, review_requested, review_request_removed, edited]
+  issues:
+    # The actions carrying a queue-state change the hourly cron cannot wait
+    # one cadence for (#199).
+    types: [opened, closed, edited, reopened]
+  # The sweep's cadence, which the consumer owns (#203). Hourly is the cron's
+  # floor for the four transitions no event carries; do not delete it.
+  schedule: [{cron: "0 * * * *"}]
+  # A manual full-board sweep; a bare dispatch also bootstraps the taxonomy.
+  # The trigger job dispatches with bootstrap=no, so the input is part of the
+  # contract: a dispatch naming an undeclared input is refused.
+  workflow_dispatch:
+    inputs:
+      bootstrap:
+        description: Bootstrap the label taxonomy before sweeping
+        type: choice
+        options: ["yes", "no"]
+        default: "yes"
+# Every job names its own grant, so no job holds another's.
+permissions: {}
+# A burst of events on one PR or issue collapses to its newest run. A
+# rerun-owed label gets a group of its own and is never cancelled: its
+# servicing acts once, and a cancelled one leaves the label forever. Sweeps
+# never cancel here; they serialize in the sweep's own queue.
+concurrency:
+  group: housekeeping-${{ github.event_name }}-${{ github.event.pull_request.number || github.event.issue.number || github.run_id }}${{ github.event.label.name == 'rerun-owed' && format('-{0}', github.run_id) || '' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request_target' || github.event_name == 'issues' }}
+jobs:
+  labels:
+    if: github.event_name == 'issues' || (github.event_name == 'pull_request_target' && github.event.action != 'edited')
+    permissions:
+      contents: read
+      checks: read          # mergeability/check-rollup read for PR state
+      statuses: read        # commit-status rollup read for PR state
+      actions: write        # the trigger job's dispatch of this file's sweep
+      issues: write
+      pull-requests: write
+    uses: heavy-duty/ceremony/.github/workflows/labels.yml@<pinned-tag>
+    with:
+      sweep_workflow: housekeeping.yml
+  ci-rerun:
+    if: github.event_name == 'pull_request_target' && github.event.action == 'labeled' && github.event.label.name == 'rerun-owed'
+    permissions:
+      contents: read        # .github/labels.conf (the fleet roster) — never the head
+      actions: write        # the rerun no fork PR author can start
+      pull-requests: write  # remove rerun-owed, post the outcome
+    uses: heavy-duty/ceremony/.github/workflows/ci-rerun.yml@<pinned-tag>
+  sweep:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    permissions:
+      contents: read
+      checks: read          # mergeability/check-rollup read for PR state
+      statuses: read        # commit-status rollup read for PR state
+      actions: read         # workflow-run nodes inside the check rollup — private repos do not imply it
+      issues: write
+      pull-requests: write
+    uses: heavy-duty/ceremony/.github/workflows/labels-sweep.yml@<pinned-tag>
+    with:
+      pr_workflow_name: housekeeping
+  refs-not-closing:
+    # On every PR event, never skipped there: a skipped check reads as
+    # passing, so a label event must not stand in for a red guard. It reads
+    # the closing-issue graph through the API and checks out nothing.
+    if: github.event_name == 'pull_request_target'
+    permissions:
+      contents: read
+      pull-requests: read
+    runs-on: ubuntu-latest
+    steps:
+      - uses: heavy-duty/ceremony/actions/refs-not-closing@<pinned-tag>
+```
+
+What the routing does, event by event:
+
+| event | jobs that run |
+| --- | --- |
+| a PR event other than `edited` | `labels` (`scope`, `trigger`) and `refs-not-closing`; `ci-rerun` too when the label is `rerun-owed` |
+| a PR body `edited` | `refs-not-closing` alone |
+| an issue event | `labels` |
+| the hourly `schedule`, or a dispatch | `sweep` |
+
+**One event, one run — and the sweep it wakes.** The `trigger` job still
+dispatches the sweep as a run of its own, which is a second run on purpose:
+every sweep serializes in one shared queue, and a sweep displaced there
+records a CANCELLED check. Inside the event's own run that check would land
+on the PR as fake red CI that GitHub refuses to rerun; as a dispatched
+run it lands on the Actions tab, attached to no PR. So a
+`labeled` event is one housekeeping run plus the sweep it wakes, where the
+four files made it three runs.
+
+**The check names are the ones the four files produced**: `labels / scope`,
+`labels / trigger`, `ci-rerun / service`, `sweep / bootstrap`,
+`sweep / reconcile` and `refs-not-closing`. Keep the job ids as shown — a
+check's name is its caller job id, then the called job's. What changes is
+the workflow they sit in, so a reader that keys on the workflow name as well
+as the check name reads them under `housekeeping` from this tag on.
+
+**The refs guard runs on every PR event and is never skipped there.** It
+moved from `pull_request` to `pull_request_target` with the rest of the
+file, and `edited` joined the trigger list for it alone. A skipped check
+reads as passing, so a guard that skipped on, say, a `labeled` event would
+let that event's run stand in for a red guard at the same head; running on
+every PR event keeps its newest verdict a real one. It reads the
+closing-issue graph through the API and checks out nothing, so the
+privileged token never meets PR code. The sweep grades it toward
+`blocker:ci-red` although it sits in the label machinery's own workflow —
+`pr_workflow_graded`, whose default is `refs-not-closing`, names it — and
+the rest of that workflow stays out of the grade as before.
+
+**Bursts collapse.** Each PR and each issue has one concurrency group, and a
+newer event cancels the older run still in it. The run a `rerun-owed` label
+starts is the exception: it gets a group of its own and is never cancelled,
+because its servicing acts once on one label event. Scheduled and
+dispatched sweeps never cancel here; they wait in the sweep's own queue.
+
+**Permissions are per job** — `permissions: {}` at the top, and each job
+names exactly the grant its four-file caller held — so the sweep never
+holds the trigger's `actions: write`, and the guard holds two reads.
+
+To route the jobs, add one of these lines under the `with:` of each job that
+calls a reusable workflow — `labels`, `ci-rerun` (give it a `with:` key) and
+`sweep` — alongside the inputs already there; do not repeat the key:
+
+```yaml
+runner: '"ubuntu-22.04"'
+runner: '["self-hosted","ci-runner"]' # choose one
+```
+
+and set the guard's own `runs-on:` to match. A private repository routes the
+three calls and the guard to its lanes the same way:
+
+```yaml
+      runner: ${{ vars.LANE_TRUSTED || '["self-hosted","trusted"]' }}
+    runs-on: ${{ fromJSON(vars.LANE_UNTRUSTED || '["self-hosted","untrusted"]') }}
+```
+
+Each job takes the other inputs its reusable workflow declares in the same
+`with:` — the sweep's merge toggles in
+[Letting the sweep merge a converged PR](#letting-the-sweep-merge-a-converged-pr)
+among them. Two are fixed by this layout and must stay as shown:
+`sweep_workflow: housekeeping.yml`, which is where `trigger` dispatches the
+sweep, and `pr_workflow_name: housekeeping`, which is this file's `name:`.
+
+The housekeeping caller is available at `0.7.14` and later. A
+consumer adopts it in **one PR**: bump every ceremony ref, add
+`housekeeping.yml`, and delete `labels.yml`, `labels-sweep.yml`,
+`ci-rerun.yml` and `refs-guard.yml` — whichever of the four it carries. A
+job whose old file the repository never had is left out: a repository with
+no `ci-rerun.yml` gets no `ci-rerun` job, and one with no `refs-guard.yml`
+gets no guard. Keep both halves in the same PR: the old callers beside the
+new one double every run and every sweep, and the new one alone without the
+deletions is the same thing.
+
+**[`ceremony-upgrade`](#ceremony-upgrade--the-bump-run-for-you) performs
+this migration for you**: it writes `housekeeping.yml` from the stub above
+at the crossed tag, carries over your runner routing (each reusable call's
+`with:` inputs, and the guard's `runs-on:`) and your cron, deletes the old
+callers, and moves every other ceremony ref. It refuses whenever it cannot
+read one of the four files unambiguously — a `housekeeping.yml` already in
+the tree, a job, trigger, `if:`, `env:`, `concurrency:` or `steps:` of your
+own in one of them, an `on:` list other than the stub's, a `with:` it cannot
+read, a second schedule — and a refusal leaves the tree byte-identical.
+Comments in the deleted files go with them; the war stories that matter are
+in the stub's own.
+
 ## Labels automation
 
 The labels automation is two reusable workflows since #209, adopted
@@ -910,112 +1105,18 @@ check run that emitted it — a run on the sweep's own branch, so it is not
 reachable from the pull request. ceremony#500 merged unlabelled and published
 nothing with 21 such annotations standing behind it.
 
-The complete event-facing caller is:
-
-```yaml
-name: labels
-on:
-  pull_request_target:
-    # Fork PRs; these carry the head/draft/review facts state:* derives from.
-    # labeled/unlabeled are the handoff wake (state:needs-human confirmed here);
-    # synchronize re-derives on every push. review_requested/review_request_removed
-    # (shipped in 0.3.0, ceremony#137) wake the sweep that clears
-    # blocker:unrequested when the panel is asked.
-    types: [opened, reopened, ready_for_review, converted_to_draft, synchronize, labeled, unlabeled, review_requested, review_request_removed]
-  # Available at 0.2.0 and later (the first tag carrying ceremony#32); a
-  # consumer pinned to 0.1.0 omits this block.
-  issues:
-    # Narrowed (#199) to the actions carrying a queue-state change the hourly
-    # cron cannot wait one cadence for: opened → the mint→needs-triage check,
-    # closed → the blocker-closes→ready self-heal, edited → a body rewrite of the
-    # `Blocked by #N` declaration the sweep parses, reopened → a closed issue
-    # re-entering the queue. Dropped: labeled/unlabeled/assigned/unassigned —
-    # validation + the 48h claim clock, caught within one cadence, and
-    # labeled/unlabeled were the issues-churn source. The handoff wake is
-    # pull_request_target:labeled, not issues, so this leaves it intact.
-    types: [opened, closed, edited, reopened]
-permissions:
-  contents: read
-  checks: read          # mergeability/check-rollup read for PR state
-  statuses: read        # commit-status rollup read for PR state
-  actions: write        # the trigger job's `gh workflow run` dispatch of the sweep caller (#209)
-  issues: write
-  pull-requests: write
-jobs:
-  labels:
-    uses: heavy-duty/ceremony/.github/workflows/labels.yml@<pinned-tag>
-    # If the sweep caller below is named anything but labels-sweep.yml,
-    # say so: `with: { sweep_workflow: <filename> }`. Ceremony's own
-    # dogfood does (self-labels-sweep.yml).
-```
-
-To route the event-facing caller, add one of these lines under its existing `with:` key (alongside `sweep_workflow` when present); do not repeat the key:
-
-```yaml
-with: { runner: '"ubuntu-22.04"' }
-with: { runner: '["self-hosted","ci-runner"]' } # choose one
-```
-
-And the complete sweep caller, `labels-sweep.yml` beside it — the hourly
-cron lives HERE since #209, not on the labels caller:
-
-```yaml
-name: labels-sweep
-on:
-  # The consumer owns this cadence (#203). Hourly is the recommended default
-  # when no other engine drives board state: the cron is then the sweep's only
-  # wake for four transition classes — a review verdict landing (no
-  # pull_request_review trigger on the labels caller), blocker:ci-red
-  # set/cleared, blocker:conflict when another PR merges under this one, and
-  # time-based stale / 48h claim-reclaim. The labels caller's events carry the
-  # rest in seconds, one trigger-job dispatch away. Hourly trades ≤1h of
-  # latency on those four while cutting nominal scheduled sweeps from four an
-  # hour to one at GitHub's 1-minute floor. Do not delete the cron: it is their
-  # discovery path. If another engine writes some of those transitions, only
-  # the classes with no other writer bound the cadence; relax it only as that
-  # list shrinks.
-  schedule: [{cron: "0 * * * *"}]
-  # A manual full-board sweep. A bare dispatch (input default "yes") also
-  # bootstraps the taxonomy on a fresh repo. The labels caller's trigger job
-  # wakes this workflow with bootstrap=no on every board event, so the
-  # declared input is part of the contract: a dispatch naming an undeclared
-  # input is refused, and the trigger job goes loudly red.
-  workflow_dispatch:
-    inputs:
-      bootstrap:
-        description: Bootstrap the label taxonomy before sweeping
-        type: choice
-        options: ["yes", "no"]
-        default: "yes"
-permissions:
-  contents: read
-  checks: read          # mergeability/check-rollup read for PR state
-  statuses: read        # commit-status rollup read for PR state
-  actions: read         # workflow-run nodes inside the check rollup — private repos do not imply it (incubator#60)
-  issues: write
-  pull-requests: write
-jobs:
-  sweep:
-    uses: heavy-duty/ceremony/.github/workflows/labels-sweep.yml@<pinned-tag>
-    # If this repo's PR-facing labels caller is named anything but `labels`,
-    # pass that name: `with: { pr_workflow_name: <name> }`. The sweep exports
-    # it as SELF_WORKFLOW so the label machinery's own check entries (scope,
-    # trigger) never count toward blocker:ci-red — a red trigger means "fix
-    # the caller", which no PR edit can do (#208 reads it).
-```
-
-To route the sweep caller, add one of these lines under its existing `with:` key (alongside `pr_workflow_name` when present); do not repeat the key:
-
-```yaml
-with: { runner: '"ubuntu-22.04"' }
-with: { runner: '["self-hosted","ci-runner"]' } # choose one
-```
+Both callers are jobs of the [housekeeping caller](#housekeeping-caller):
+`labels`, the event-facing half, and `sweep`, the detached one, which the
+`trigger` job wakes by dispatching `housekeeping.yml` itself. Tags before
+`0.7.14` published them as two files, `labels.yml` and
+`labels-sweep.yml`; the history below is told in that layout, and the
+published stubs of those tags remain the ones their crossing writes.
 
 Naming any permission sets every unnamed permission to `none`. Public
 repositories allow check data to be read regardless, but a private consumer
-needs the explicit reads above; without them the failure appears as an empty
-`state:*` axis on the board rather than a red workflow run. The labels
-caller's `actions: write` is different — it is required everywhere, public
+needs the explicit reads in the stub; without them the failure appears as an empty
+`state:*` axis on the board rather than a red workflow run. The `labels`
+job's `actions: write` is different — it is required everywhere, public
 repos included: the trigger job's `gh workflow run` is a write, and without
 it every event run goes red at the trigger.
 
@@ -1064,7 +1165,7 @@ carrying the split:
    `release.yml` and its `ci.yml` guard steps. A repo on the doctrine
    mirror re-runs `docs-sync --fix` in the same PR.
 2. **New file `.github/workflows/labels-sweep.yml`** — the sweep caller
-   stub above, verbatim, `bootstrap` input included (the trigger's
+   stub as `0.4.1` published it, verbatim, `bootstrap` input included (the trigger's
    `-f bootstrap=no` dispatch is refused if the input is undeclared).
 3. **The hourly cron RELOCATES — it is moved, never copied.** Delete the
    `schedule:` block (and the bare `workflow_dispatch:`) from the labels
@@ -1084,7 +1185,7 @@ four edits across PRs.
 **[`ceremony-upgrade`](#ceremony-upgrade--the-bump-run-for-you) performs
 this migration for you**: point
 it at `0.4.1` from the root of your checkout and it moves every ceremony
-ref, writes `.github/workflows/labels-sweep.yml` from the stub above,
+ref, writes `.github/workflows/labels-sweep.yml` from the stub `0.4.1` published,
 relocates your cron onto it with your own cadence, grants `actions: write`,
 and re-syncs the mirror — the same four edits, in one commit's worth of
 tree. It stops at `0.4.1` whatever tag you asked for, tells you the pin it
@@ -1172,11 +1273,12 @@ operator's general manual full-board sweep — the answer when the board
 looks wrong now rather than after the next scheduled cadence:
 
 ```sh
-gh workflow run labels-sweep.yml -R <owner>/<repo>
+gh workflow run housekeeping.yml -R <owner>/<repo>
 ```
 
-Ceremony dogfoods the callers under the filenames `self-labels.yml` and
-`self-labels-sweep.yml`, so the equivalent command in this repository
+A repository still on the four-file layout dispatches `labels-sweep.yml`
+instead. Ceremony dogfoods the caller under the filename
+`self-housekeeping.yml`, so the equivalent command in this repository
 substitutes that filename. Scheduled and trigger-driven runs only
 reconcile; they do not repeatedly upsert the taxonomy (the trigger's
 dispatch carries `bootstrap=no`). **The taxonomy changes only on a
@@ -1212,11 +1314,11 @@ repo=<owner>/<repo>
 ceremony_ref=<pinned-tag>
 me="$(gh api /user --jq .login)"
 dispatched_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-gh workflow run labels-sweep.yml --repo "$repo" -f bootstrap=yes
+gh workflow run housekeeping.yml --repo "$repo" -f bootstrap=yes
 run_id=
 for attempt in {1..12}; do
   run_id="$(gh api -X GET \
-    "/repos/$repo/actions/workflows/labels-sweep.yml/runs" \
+    "/repos/$repo/actions/workflows/housekeeping.yml/runs" \
     -f event=workflow_dispatch -f "created=>=$dispatched_at" \
     -f per_page=100 |
     jq -r --arg me "$me" \
@@ -1304,13 +1406,14 @@ jobs:
       release_workflow: release.yml # required when auto-merging releases
 ```
 
-Add those under the sweep caller's existing `with:` key alongside
-`pr_workflow_name` and `runner` when present; do not repeat the key.
+Add those under the `sweep` job's existing `with:` key alongside
+`pr_workflow_name` and `runner`; do not repeat the key.
 
 **2. The two permission changes, on the caller.** A called workflow cannot
 raise what its caller grants (box#97, as at
 [Release workflow](#release-workflow) above), so these go on **your**
-`labels-sweep.yml` and nowhere else. Change the sweep caller's `contents:
+housekeeping caller's `sweep` job — its own `permissions:` block — and
+nowhere else. Change that job's `contents:
 read` to `contents: write` — the merge is a write to `main` — and its
 `actions: read` to `actions: write`, which `gh workflow run` needs for either
 dispatch. Take `actions: write` only if you set a workflow input;
@@ -1394,15 +1497,16 @@ adds the trigger to its **own** labels caller:
 ```
 
 **6. The stubs above stay minimum-permission and are not edited by this.**
-The copyable sweep caller keeps `contents: read`, keeps `actions: read` and
-passes neither input; the copyable labels caller keeps its trigger list as
+The copyable `sweep` job keeps `contents: read`, keeps `actions: read` and
+passes neither input; the copyable caller keeps its trigger list as
 shown. Opting in is the diff in points 1, 2 and 5 applied on purpose, never
 the default anyone pastes.
 
 ## Rerun servicing
 
-`0.7.4` (#424) — one more caller, adopted at the same pin as the two
-above and independent of them.
+`0.7.4` — the `ci-rerun` job of the
+[housekeeping caller](#housekeeping-caller) (its own `ci-rerun.yml` caller
+before `0.7.14`), independent of the labels jobs.
 
 A fork PR's `pull_request` run lives in the **base** repository, and rerunning
 it needs `actions: write` there. No fleet identity holds that right — builders
@@ -1441,37 +1545,20 @@ implementation, never the PR head, runs no PR-authored code, and makes API
 calls only. There is no schedule and no retry — it acts on one label event and
 stops.
 
-```yaml
-name: ci-rerun
-on:
-  # pull_request_target, not pull_request: a fork PR's pull_request run holds a
-  # read-only token and can neither rerun a run nor remove the label.
-  pull_request_target:
-    types: [labeled]
-permissions:
-  contents: read        # .github/labels.conf (the fleet roster) and the implementation — never the head
-  actions: write        # the rerun no fork PR author can start; the whole reason this exists
-  pull-requests: write  # remove rerun-owed, post the outcome
-jobs:
-  ci-rerun:
-    uses: heavy-duty/ceremony/.github/workflows/ci-rerun.yml@<pinned-tag>
-```
+The job runs only on a `labeled` event whose label is `rerun-owed`, and the
+run that event starts is never cancelled by a later one. The housekeeping
+workflow's own runs are never candidates (a workflow does not grade its
+own runs), which costs nothing for the refs guard in it — every PR
+event runs the guard again, the `rerun-owed` label's own included.
 
-To route it, add one line under a `with:` key:
-
-```yaml
-with: { runner: '"ubuntu-22.04"' }
-with: { runner: '["self-hosted","ci-runner"]' } # choose one
-```
-
-**Copy the `permissions` block or the workflow refuses every time.** Naming any
+**Keep the job's `permissions` block or it refuses every time.** Naming any
 permission sets every unnamed one to `none`, and each of these three is load-
 bearing: without `actions: write` the rerun call comes back `403` and the
 workflow goes red with the label still standing; without `pull-requests: write`
 it can neither clear the label nor say why; without `contents: read` the
 checkout of this repository's default branch fails, so the job never reaches
 the gate that reads `.github/labels.conf` at all. A consumer that adopts the
-label without this caller
+label without this job
 gets the state and no servicing — which is where the fleet was before #424, and
 the operator services it by hand.
 
@@ -1700,7 +1787,7 @@ in the diff.
 - **Pin an exact ceremony release tag** — `@0.1.0`, never a branch and
   never a moving major pointer: the family pins things and reviews
   updates ([#1 D2](https://github.com/heavy-duty/ceremony/issues/1)).
-  Every `uses:` of this repo in the consumer — the two workflow callers
+  Every `uses:` of this repo in the consumer — the workflow callers
   and the guard steps — names the same tag.
 - **Bump by PR, every reference together.** Before bumping, read the
   ceremony's own `CHANGELOG.md` section for the new version (the release
@@ -1944,7 +2031,7 @@ The refusals, and what each one means:
 | **the refs are not all at one ref** | two ceremony refs in one tree, so it has no single pin — usually a bump that moved some lines and not others | put them on one ref by hand, then re-run; the message names the files that differ |
 | **the current pin is not a released tag** | a branch or a commit SHA cannot be placed on the release ladder, so which migrations the move crosses is unknowable | pin to a released tag first |
 | **the target tag does not exist** | the tag was never cut — check it against the [releases page](https://github.com/heavy-duty/ceremony/releases), or pass `--source` to preview an unreleased tree | — |
-| **the move crosses a migration** | the interval between your pin and the target contains a tag whose note in this guide asks something of your tree | it depends on the first crossed tag. Where that tag carries an **applied step** — [`0.4.1`](#labels-automation)'s two-caller split, [`0.5.0`](#labels-automation)'s panel rows, [`0.6.0`](#doctrine-mirror)'s doctrine-mirror crossing, [`0.7.0`](#the-artifact-hook)'s rc release path, and [`0.7.8`](#the-guarded-scaffold--ceremony-owns-a-block-you-own-the-rest)'s guarded scaffold, the tags mechanised so far — the command performs that tag for you, the refs and whatever edits that tag needs in one pass, then stops there and names the pin it left you at and what still stands between that pin and the tag you asked for; run it again from the new pin for the next rung. Where the first crossed tag has no applied step, and where a step cannot anchor one of its edits in your tree, the crossing is hand-only: perform the first crossed tag's edits and move the ceremony refs to that tag in the same commit, because tree edits alone do not change the pinned interval. When a released tag exists between the current pin and that first crossing, the message emits that shorter runnable move; otherwise it says no shorter move exists |
+| **the move crosses a migration** | the interval between your pin and the target contains a tag whose note in this guide asks something of your tree | it depends on the first crossed tag. Where that tag carries an **applied step** — [`0.4.1`](#labels-automation)'s two-caller split, [`0.5.0`](#labels-automation)'s panel rows, [`0.6.0`](#doctrine-mirror)'s doctrine-mirror crossing, [`0.7.0`](#the-artifact-hook)'s rc release path, [`0.7.8`](#the-guarded-scaffold--ceremony-owns-a-block-you-own-the-rest)'s guarded scaffold, and [`0.7.14`](#housekeeping-caller)'s housekeeping caller, the tags mechanised so far — the command performs that tag for you, the refs and whatever edits that tag needs in one pass, then stops there and names the pin it left you at and what still stands between that pin and the tag you asked for; run it again from the new pin for the next rung. Where the first crossed tag has no applied step, and where a step cannot anchor one of its edits in your tree, the crossing is hand-only: perform the first crossed tag's edits and move the ceremony refs to that tag in the same commit, because tree edits alone do not change the pinned interval. When a released tag exists between the current pin and that first crossing, the message emits that shorter runnable move; otherwise it says no shorter move exists |
 | **the move is backwards** | a downgrade; this guide's notes are written forwards and none of them says how to undo a tag | undo the crossed migrations deliberately and move the refs by hand |
 
 Every refusal names the tags it is refusing over and the section of this

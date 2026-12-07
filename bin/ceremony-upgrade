@@ -156,6 +156,7 @@ MIGRATIONS=(
   "0.7.0|The artifact hook|Native release-candidate cuts and deterministic rc re-arming arrive; earlier pins do not carry the rc release path.|step_0_7_0_rc_release_path"
   "0.7.8|The guarded scaffold — ceremony owns a block, you own the rest|.github/pull_request_template.md gains a ceremony-owned block, read from the pin's docs/SCAFFOLDED.txt, and docs-sync --check goes RED until it is there. Run docs-sync --fix from the repo root and commit that file alongside .ceremony/ in the SAME PR that moves the ref — split them and the default branch is red in between. Where the template already exists, --fix appends the block and leaves your own content alone.|step_0_7_8_guarded_scaffold"
   "0.7.9|Release tracks: several version lines in one repository|release.yml gains two optional inputs, path and tag-prefix, and the four version guards gain an optional path. Their defaults are the repository's one track, so a caller valid below this tag is valid at it unchanged; a repository that releases several apps adds one caller per track by hand, as the guide describes.|step_0_7_9_release_tracks"
+  "0.7.14|Housekeeping caller|THE FOUR BOOKKEEPING CALLERS BECOME ONE. Add .github/workflows/housekeeping.yml from the guide's stub, carrying each old caller's with: inputs, permissions block, cron and the refs guard's runs-on, and DELETE labels.yml, labels-sweep.yml, ci-rerun.yml and refs-guard.yml in the same PR. Keep both halves together: the old callers beside the new one double every run and every sweep.|step_0_7_14_housekeeping"
 )
 
 die() {
@@ -787,11 +788,14 @@ refuse_crossing() {
 #                    kind being del (drop it), sub (replace with text), ins
 #                    (keep it, then emit text after it) or mask (a pin line,
 #                    rewritten by the ref pass and compared by nobody here)
+#   step_delete_files[]  paths this step removes whole (#644) — the files a
+#                    new one replaces; the verification requires them gone
 step_plan=()
 step_new_file=""
 step_new_body=""
 step_edit_file=""
 step_edit_ops=()
+step_delete_files=()
 step_next_crossed=""
 
 # step_refuse — the step cannot anchor itself in this tree, so the crossing is
@@ -1688,6 +1692,430 @@ step_0_7_9_release_tracks() {
   )
 }
 
+# --- 0.7.14: the one housekeeping caller ------------------------------------
+#
+# Four caller files become one (#644): labels.yml, labels-sweep.yml,
+# ci-rerun.yml and refs-guard.yml are replaced by housekeeping.yml, whose jobs
+# carry the same check names and are routed by event. The guide states the
+# migration as ONE PR — every ref, the new file, and the old files deleted —
+# and this step performs exactly that, the ref bump being the ordinary one.
+#
+# THE NEW FILE IS THE GUIDE'S STUB AT THE CROSSED TAG, and what the step
+# carries into it is only what the consumer's four files say that the stub
+# cannot know: each reusable call's `with:` inputs (routing, merge toggles),
+# each file's own `permissions:` block (a private repo's extra reads, an
+# auto-merging sweep's writes — the grants that file held are the grants its
+# job holds), the cron, and the guard's `runs-on:`. Comments in the deleted
+# files are not carried; the plan says so.
+#
+# EVERY READ IS ANCHORED, AND ANYTHING ELSE IS A REFUSAL, as at 0.4.1: a file
+# carrying a job, a key, a trigger or a step this step did not write has a
+# shape only its owner can merge. In particular each job id must be the one
+# the stub uses — a check is named after its caller job id, and a merge that
+# renamed one would make a check disappear in silence.
+#
+# A FILE THE TREE NEVER HAD STAYS ABSENT: no ci-rerun.yml means no ci-rerun
+# job, and no refs-guard caller means no guard job. Adding either is a change
+# of behaviour, which is the consumer's call and not a migration's.
+
+# hk_read FILE — one record per line, tab-separated, of FILE's shape:
+#   ERR <line> <why> | TOP <key> <rest> | NAME <value> | ON <uncommented line>
+#   PERM <raw line> | JOB <id> | JKEY <key> <rest> | WITH <key> <value>
+#   WITHFLOW <rest> | RUNSON <raw line> | STEP <uncommented line>
+# The structure is read from the uncommented text and line-aligned with the
+# raw file, so a permissions block or a runs-on carried over keeps its bytes.
+hk_read() {
+  yaml_uncomment <"$1" | awk -v raw="$1" '
+    BEGIN { sq = sprintf("%c", 39); dq = sprintf("%c", 34) }
+    function rec(a, b, c) { printf "%s\t%s\t%s\n", a, b, c }
+    {
+      getline r < raw
+      line = $0
+      if (line ~ /^[ \t]*$/) { next }
+      if (line ~ /^[^ ]/) {
+        key = line; sub(/:.*$/, "", key)
+        rest = line; sub(/^[^:]*:[ \t]*/, "", rest)
+        sect = key
+        rec("TOP", key, rest)
+        if (key == "name") {
+          v = rest
+          if ((substr(v, 1, 1) == sq || substr(v, 1, 1) == dq) && substr(v, length(v), 1) == substr(v, 1, 1))
+            v = substr(v, 2, length(v) - 2)
+          rec("NAME", v, "")
+        }
+        job = ""; jkey = ""
+        next
+      }
+      if (line ~ /\t/) { rec("ERR", NR, "a tab in the indentation"); next }
+      if (sect == "on") { rec("ON", line, ""); next }
+      if (sect == "permissions") { rec("PERM", r, ""); next }
+      if (sect != "jobs") { next }
+      if (line ~ /^  [^ ]/) {
+        job = line; sub(/^  /, "", job); sub(/:.*$/, "", job)
+        rest = line; sub(/^[^:]*:[ \t]*/, "", rest)
+        if (rest != "") rec("ERR", NR, "job " job " is not a block mapping")
+        rec("JOB", job, ""); jkey = ""
+        next
+      }
+      if (line ~ /^    [^ ]/) {
+        jkey = line; sub(/^    /, "", jkey); sub(/:.*$/, "", jkey)
+        rest = line; sub(/^[^:]*:[ \t]*/, "", rest)
+        rec("JKEY", jkey, rest)
+        if (jkey == "with" && rest != "") rec("WITHFLOW", rest, "")
+        if (jkey == "runs-on") rec("RUNSON", r, "")
+        next
+      }
+      if (jkey == "with") {
+        if (line !~ /^      [^ -][^:]*:[ \t]*[^ \t]/) { rec("ERR", NR, "a with: entry that is not one key: value line"); next }
+        k = line; sub(/^      /, "", k); sub(/:.*$/, "", k)
+        v = line; sub(/^      [^:]*:[ \t]*/, "", v)
+        if (v ~ /^[|>]/) { rec("ERR", NR, "a with: value written as a block scalar"); next }
+        rec("WITH", k, v)
+        next
+      }
+      if (jkey == "runs-on") { rec("RUNSON", r, ""); next }
+      if (jkey == "steps") { rec("STEP", line, ""); next }
+      rec("ERR", NR, "a nested value under " jkey ":")
+    }
+  '
+}
+
+# hk_field RECORDS KIND [N] — field N (default 2) of every record of KIND.
+hk_field() {
+  awk -F '\t' -v k="$2" -v n="${3:-2}" '$1 == k { print $n }' <<<"$1"
+}
+
+# hk_types BLOCK TRIGGER — the flow list under TRIGGER's `types:`, from an
+# `on:` block given as its uncommented lines.
+hk_types() {
+  awk -v t="  $2:" '
+    $0 == t { on = 1; next }
+    on && /^    types:/ { sub(/^    types:[ \t]*/, ""); print; exit }
+    on && /^  [^ ]/ { exit }
+  ' <<<"$1"
+}
+
+# hk_stub_on — the stub's own `on:` block, uncommented, one line each.
+hk_stub_on() {
+  printf '%s\n' "$stub_body" | yaml_uncomment | awk '
+    /^on:/ { on = 1; next }
+    on && /^[^ ]/ { exit }
+    on && /[^ \t]/ { print }
+  '
+}
+
+step_0_7_14_housekeeping() {
+  local hk="$GITHUB_DIR/workflows/housekeeping.yml" existing i line f role
+  local -A caller=() records=()
+  for existing in "$hk" "${hk%.yml}.yaml"; do
+    [ -e "$existing" ] || continue
+    step_refuse "  THE APPLIED STEP FOR $first_crossed CANNOT RUN ON THIS TREE" \
+      "  $existing already exists. The step writes that file from the guide's" \
+      "  stub, and a file already there is one only its owner can merge."
+  done
+
+  # Which file is which caller, through the one reader. A reusable call is
+  # recognised by its pin; the guard by being a file whose ceremony pins are
+  # all the refs-not-closing action — a CI job that runs the guard as one
+  # step among others is CI's, and stays where it is.
+  local -A refs_only=()
+  for i in "${!pin_files[@]}"; do
+    f="${pin_files[$i]}"
+    line="$(sed -n "${pin_lines[$i]}p" "$f")"
+    role=""
+    case "$line" in
+      *heavy-duty/ceremony/.github/workflows/labels.yml@*) role=labels ;;
+      *heavy-duty/ceremony/.github/workflows/labels-sweep.yml@*) role=sweep ;;
+      *heavy-duty/ceremony/.github/workflows/ci-rerun.yml@*) role=ci-rerun ;;
+      *heavy-duty/ceremony/actions/refs-not-closing@*)
+        [ -n "${refs_only[$f]+x}" ] || refs_only[$f]=1
+        continue ;;
+      *) refs_only[$f]=0; continue ;;
+    esac
+    refs_only[$f]=0
+    if [ -n "${caller[$role]:-}" ] && [ "${caller[$role]}" != "$f" ]; then
+      step_refuse "  THE APPLIED STEP FOR $first_crossed CANNOT RUN ON THIS TREE" \
+        "  Two files call the $role reusable workflow: ${caller[$role]} and $f." \
+        "  The housekeeping caller has one $role job; which of the two it" \
+        "  replaces is a choice only this tree's owner can make."
+    fi
+    caller[$role]="$f"
+  done
+  for f in "${!refs_only[@]}"; do
+    [ "${refs_only[$f]}" = 1 ] || continue
+    case "$f" in "$GITHUB_DIR"/workflows/*) ;; *) continue ;; esac
+    if [ -n "${caller[refs-not-closing]:-}" ]; then
+      step_refuse "  THE APPLIED STEP FOR $first_crossed CANNOT RUN ON THIS TREE" \
+        "  Two files carry nothing but the refs guard: ${caller[refs-not-closing]} and $f." \
+        "  The housekeeping caller has one guard job, and which file it" \
+        "  replaces is this tree's owner's call."
+    fi
+    caller[refs-not-closing]="$f"
+  done
+
+  if [ -z "${caller[labels]:-}" ] && [ -z "${caller[sweep]:-}" ]; then
+    if [ -n "${caller[ci-rerun]:-}${caller[refs-not-closing]:-}" ]; then
+      step_refuse "  THE APPLIED STEP FOR $first_crossed CANNOT RUN ON THIS TREE" \
+        "  This tree has no labels automation, but it does carry" \
+        "  ${caller[ci-rerun]:-}${caller[ci-rerun]:+ }${caller[refs-not-closing]:-}." \
+        "  The housekeeping caller is built around the labels jobs; whether a" \
+        "  tree without them wants it is a decision, not a migration."
+    fi
+    step_plan+=(
+      "    no edit to this tree: it carries none of the four callers $first_crossed"
+      "    merges into housekeeping.yml, so this run is the refs and the mirror."
+    )
+    return 0
+  fi
+  local missing
+  for missing in labels sweep; do
+    [ -n "${caller[$missing]:-}" ] && continue
+    step_refuse "  THE APPLIED STEP FOR $first_crossed CANNOT RUN ON THIS TREE" \
+      "  This tree has a labels caller or a sweep caller but not both, so it" \
+      "  is not the two-caller layout this step merges (no $missing caller)."
+  done
+
+  load_guide "$first_crossed"
+  stub_body="$(fenced_block "$guide_file" '^The complete housekeeping caller, .\.github/workflows/housekeeping\.yml.:$')"
+  case "$stub_body" in
+    "# category: housekeeping"*) ;;
+    *) die "$SELF: $GUIDE_NAME at $first_crossed has no housekeeping caller stub" \
+      "  where the guide promises one. Nothing was written." ;;
+  esac
+
+  # Read every file, then hold each to its shape.
+  local recs why
+  for role in labels sweep ci-rerun refs-not-closing; do
+    f="${caller[$role]:-}"
+    [ -n "$f" ] || continue
+    recs="$(hk_read "$f")"
+    records[$role]="$recs"
+    why="$(hk_field "$recs" ERR 3 | head -n 1)"
+    if [ -n "$why" ]; then
+      step_refuse "  THE APPLIED STEP FOR $first_crossed CANNOT RUN ON THIS TREE" \
+        "  $f line $(hk_field "$recs" ERR | head -n 1): $why." \
+        "  The step reads each caller's shape exactly, and this one it cannot."
+    fi
+    local top
+    while IFS= read -r top; do
+      case "$top" in
+        name | on | permissions | jobs) ;;
+        *) step_refuse "  THE APPLIED STEP FOR $first_crossed CANNOT RUN ON THIS TREE" \
+          "  $f declares a top-level \`$top:\`. The housekeeping caller is one" \
+          "  file shared by four jobs, so a key that governed one file is this" \
+          "  tree's owner's to place." ;;
+      esac
+    done < <(hk_field "$recs" TOP)
+    local jobs
+    jobs="$(hk_field "$recs" JOB | tr '\n' ' ')"
+    if [ "$jobs" != "$role " ]; then
+      step_refuse "  THE APPLIED STEP FOR $first_crossed CANNOT RUN ON THIS TREE" \
+        "  $f has the job(s) [${jobs% }] where the step expects exactly one, \`$role\`." \
+        "  A check is named after its caller job id, so the housekeeping job" \
+        "  keeps that id; a different one, or a second job, would rename or" \
+        "  drop a check, which only this tree's owner may decide."
+    fi
+    if [ -z "$(awk -F '\t' '$1 == "TOP" && $2 == "permissions" && $3 == ""' <<<"$recs")" ] ||
+      [ -z "$(hk_field "$recs" PERM)" ]; then
+      step_refuse "  THE APPLIED STEP FOR $first_crossed CANNOT RUN ON THIS TREE" \
+        "  $f has no \`permissions:\` block mapping to carry onto its job. The" \
+        "  housekeeping caller grants nothing at the top, so a job with no grant" \
+        "  of its own would run with none."
+    fi
+    local jk allowed
+    allowed="uses with"
+    [ "$role" != refs-not-closing ] || allowed="runs-on steps"
+    while IFS= read -r jk; do
+      case " $allowed " in
+        *" $jk "*) continue ;;
+      esac
+      step_refuse "  THE APPLIED STEP FOR $first_crossed CANNOT RUN ON THIS TREE" \
+        "  $f's $role job carries \`$jk:\`. The step carries a job's" \
+        "  $allowed and nothing else, so a key of your own is yours to place."
+    done < <(hk_field "$recs" JKEY)
+  done
+
+  # The triggers: each old file's `on:` must be the stub's own surface for
+  # that role, so merging them changes nothing a consumer chose.
+  local stub_on on_labels pr_want
+  stub_on="$(hk_stub_on)"
+  on_labels="$(hk_field "${records[labels]}" ON)"
+  pr_want="$(hk_types "$stub_on" pull_request_target | sed 's/, edited\]$/]/')"
+  if [ "$(hk_types "$on_labels" pull_request_target)" != "$pr_want" ] ||
+    [ "$(hk_types "$on_labels" issues)" != "$(hk_types "$stub_on" issues)" ] ||
+    [ "$(grep -c '^  [^ ]' <<<"$on_labels")" -ne 2 ]; then
+    step_refuse "  THE APPLIED STEP FOR $first_crossed CANNOT RUN ON THIS TREE" \
+      "  ${caller[labels]}'s triggers are not the stub's own pull_request_target" \
+      "  and issues lists. The housekeeping caller carries one list for each;" \
+      "  merging a different surface into it is this tree's owner's call."
+  fi
+  local on_sweep sched_lines sched_line stub_dispatch sweep_dispatch
+  on_sweep="$(hk_field "${records[sweep]}" ON)"
+  sched_lines="$(grep -c '^  schedule:' <<<"$on_sweep")"
+  sched_line="$(grep '^  schedule: \[' <<<"$on_sweep" || true)"
+  stub_dispatch="$(awk '/^  workflow_dispatch:/ { on = 1 } on && /^  [^ ]/ && !/^  workflow_dispatch:/ { exit } on' <<<"$stub_on")"
+  sweep_dispatch="$(awk '/^  workflow_dispatch:/ { on = 1 } on && /^  [^ ]/ && !/^  workflow_dispatch:/ { exit } on' <<<"$on_sweep")"
+  if [ "$sched_lines" -ne 1 ] || [ -z "$sched_line" ] ||
+    [ "$(grep -c '^  [^ ]' <<<"$on_sweep")" -ne 2 ] ||
+    [ "$sweep_dispatch" != "$stub_dispatch" ]; then
+    step_refuse "  THE APPLIED STEP FOR $first_crossed CANNOT RUN ON THIS TREE" \
+      "  ${caller[sweep]}'s triggers are not one single-line \`schedule:\` and" \
+      "  the stub's own \`workflow_dispatch:\` with its bootstrap input, which" \
+      "  is the shape the step carries the cron out of."
+  fi
+  if [ -n "${caller[ci-rerun]:-}" ] &&
+    [ "$(hk_field "${records[ci-rerun]}" ON | tr '\n' '|')" != "  pull_request_target:|    types: [labeled]|" ]; then
+    step_refuse "  THE APPLIED STEP FOR $first_crossed CANNOT RUN ON THIS TREE" \
+      "  ${caller[ci-rerun]}'s triggers are not \`pull_request_target\` with" \
+      "  \`types: [labeled]\`, the surface the ci-rerun job is routed on."
+  fi
+  if [ -n "${caller[refs-not-closing]:-}" ]; then
+    if [ "$(hk_field "${records[refs-not-closing]}" ON | tr '\n' '|')" != "  pull_request:|    types: [opened, edited, reopened, synchronize]|" ]; then
+      step_refuse "  THE APPLIED STEP FOR $first_crossed CANNOT RUN ON THIS TREE" \
+        "  ${caller[refs-not-closing]}'s triggers are not \`pull_request\` with" \
+        "  \`types: [opened, edited, reopened, synchronize]\`, the published" \
+        "  guard caller's surface."
+    fi
+    local steps
+    steps="$(hk_field "${records[refs-not-closing]}" STEP | sed 's/@[^ ]*$/@REF/' | tr '\n' '|')"
+    case "$steps" in
+      "      - uses: heavy-duty/ceremony/actions/refs-not-closing@REF|") ;;
+      "      - uses: actions/checkout@REF|      - uses: heavy-duty/ceremony/actions/refs-not-closing@REF|") ;;
+      *) step_refuse "  THE APPLIED STEP FOR $first_crossed CANNOT RUN ON THIS TREE" \
+        "  ${caller[refs-not-closing]}'s guard job runs steps other than a" \
+        "  checkout and the refs-not-closing action. The housekeeping guard" \
+        "  runs the action alone, so a step of your own is yours to place." ;;
+    esac
+    [ -n "$(hk_field "${records[refs-not-closing]}" RUNSON)" ] || step_refuse \
+      "  THE APPLIED STEP FOR $first_crossed CANNOT RUN ON THIS TREE" \
+      "  ${caller[refs-not-closing]}'s guard job has no \`runs-on:\` to carry."
+  fi
+
+  # The with: inputs carried onto each job, block lines at the job's indent.
+  local -A carried=()
+  local recs k v labels_name sweep_name
+  labels_name="$(hk_field "${records[labels]}" NAME)"
+  sweep_name="${caller[sweep]##*/}"
+  for role in labels sweep ci-rerun; do
+    [ -n "${caller[$role]:-}" ] || continue
+    recs="${records[$role]}"
+    local flow pairs
+    flow="$(hk_field "$recs" WITHFLOW)"
+    pairs="$(awk -F '\t' '$1 == "WITH" { printf "%s\t%s\n", $2, $3 }' <<<"$recs")"
+    if [ -n "$flow" ]; then
+      case "$flow" in
+        "{"*"}") pairs="$(printf '%s\n' "$flow" | flow_pairs)" ;;
+        *) step_refuse "  THE APPLIED STEP FOR $first_crossed CANNOT RUN ON THIS TREE" \
+          "  ${caller[$role]}'s \`with:\` is neither a block mapping nor one flow mapping." ;;
+      esac
+    fi
+    carried[$role]=""
+    while IFS=$'\t' read -r k v; do
+      [ -n "$k" ] || continue
+      case "$role:$k" in
+        labels:sweep_workflow)
+          v="${v#\'}"; v="${v%\'}"; v="${v#\"}"; v="${v%\"}"
+          [ "$v" = "$sweep_name" ] || step_refuse \
+            "  THE APPLIED STEP FOR $first_crossed CANNOT RUN ON THIS TREE" \
+            "  ${caller[labels]} dispatches \`$v\` as its sweep, which is not" \
+            "  ${caller[sweep]}. The housekeeping caller dispatches itself."
+          continue ;;
+        sweep:pr_workflow_name)
+          v="${v#\'}"; v="${v%\'}"; v="${v#\"}"; v="${v%\"}"
+          [ "$v" = "${labels_name:-labels}" ] || step_refuse \
+            "  THE APPLIED STEP FOR $first_crossed CANNOT RUN ON THIS TREE" \
+            "  ${caller[sweep]} names \`$v\` as the PR-facing workflow, which is" \
+            "  not ${caller[labels]}'s name. The housekeeping caller names itself."
+          continue ;;
+        *:sweep_workflow | *:pr_workflow_name)
+          step_refuse "  THE APPLIED STEP FOR $first_crossed CANNOT RUN ON THIS TREE" \
+            "  ${caller[$role]} passes \`$k\`, which the $role reusable does not take." ;;
+      esac
+      carried[$role]+="      $k: $v"$'\n'
+    done <<<"$pairs"
+  done
+
+  # Build the new file from the stub: the tag, the cron, each job's grant
+  # and inputs, the guard's runs-on, and the jobs this tree never had left out.
+  local tmpd="$scratch/hk"
+  mkdir -p "$tmpd"
+  for role in labels sweep ci-rerun refs-not-closing; do
+    [ -n "${caller[$role]:-}" ] || continue
+    hk_field "${records[$role]}" PERM | sed 's/^/    /' >"$tmpd/perm-$role"
+    printf '%s' "${carried[$role]:-}" >"$tmpd/with-$role"
+  done
+  [ -z "${caller[refs-not-closing]:-}" ] ||
+    hk_field "${records[refs-not-closing]}" RUNSON >"$tmpd/runson"
+  step_new_body="$(printf '%s\n' "$stub_body" | awk \
+    -v tag="$first_crossed" -v sched="$sched_line" -v d="$tmpd" \
+    -v have_rerun="${caller[ci-rerun]:+1}" -v have_refs="${caller[refs-not-closing]:+1}" '
+    function emit(p,    l) { while ((getline l < p) > 0) print l; close(p) }
+    function carried(j,    p, l, any) {
+      p = d "/with-" j
+      any = ((getline l < p) > 0); close(p)
+      return any
+    }
+    # Pass 1: which jobs of the stub already have a with: block.
+    { body[++n] = $0
+      if ($0 ~ /^jobs:/) j1 = "-"
+      else if (j1 != "" && $0 ~ /^  [a-z][a-z-]*:$/) { j1 = substr($0, 3, length($0) - 3) }
+      else if (j1 != "" && $0 ~ /^    with:/) haswith[j1] = 1 }
+    END {
+      for (i = 1; i <= n; i++) {
+        line = body[i]
+        gsub(/@<pinned-tag>/, "@" tag, line)
+        if (line ~ /^jobs:/) { injobs = 1; print line; continue }
+        if (!injobs) {
+          if (line ~ /^  schedule:/) line = sched
+          print line; continue
+        }
+        if (line ~ /^  [a-z][a-z-]*:$/) {
+          if (inwith) { if (carried(job)) emit(d "/with-" job); inwith = 0 }
+          job = substr(line, 3, length(line) - 3)
+          skip = (job == "ci-rerun" && !have_rerun) || (job == "refs-not-closing" && !have_refs)
+          inperm = 0
+          if (!skip) print line
+          continue
+        }
+        if (skip) continue
+        if (inperm && line ~ /^      /) continue
+        inperm = 0
+        if (inwith && line !~ /^      /) { if (carried(job)) emit(d "/with-" job); inwith = 0 }
+        if (line ~ /^    permissions:/) { print line; emit(d "/perm-" job); inperm = 1; continue }
+        if (line ~ /^    with:/) { print line; inwith = 1; continue }
+        if (line ~ /^    runs-on:/) { emit(d "/runson"); continue }
+        print line
+        if (line ~ /^    uses:/ && !haswith[job] && carried(job)) { print "    with:"; emit(d "/with-" job) }
+      }
+      if (inwith && carried(job)) emit(d "/with-" job)
+    }
+  ')"
+
+  step_new_file="$hk"
+  for role in labels sweep ci-rerun refs-not-closing; do
+    [ -n "${caller[$role]:-}" ] && step_delete_files+=("${caller[$role]}")
+  done
+  step_plan+=("    create $hk — the guide's housekeeping caller at $first_crossed, carrying:")
+  for role in labels sweep ci-rerun refs-not-closing; do
+    if [ -z "${caller[$role]:-}" ]; then
+      step_plan+=("      no $role job — this tree has no caller for it")
+      continue
+    fi
+    step_plan+=("      the $role job, with ${caller[$role]}'s permissions block")
+    if [ -n "${carried[$role]:-}" ]; then
+      while IFS= read -r line; do
+        [ -n "$line" ] && step_plan+=("        and its input ${line#      }")
+      done <<<"${carried[$role]}"
+    fi
+  done
+  step_plan+=("      the cron of ${caller[sweep]}:$sched_line")
+  [ -z "${caller[refs-not-closing]:-}" ] ||
+    step_plan+=("      the runs-on of ${caller[refs-not-closing]}")
+  for f in "${step_delete_files[@]}"; do
+    step_plan+=("    delete $f — its job is in $hk now (its comments are not carried)")
+  done
+}
+
 # flow_scalar VALUE — VALUE encoded so it can be written INSIDE a single-line
 # YAML flow mapping and read back as itself (#597, codex-bot §3).
 #
@@ -1929,13 +2357,29 @@ if [ "$step_active" -eq 1 ] && [ -n "$step_new_file" ]; then
     "  Nothing further will be written; the tree is rolled back."
   mkdir -p "$(dirname "$step_new_file")"
   printf '%s\n' "$step_new_body" >"$step_new_file"
-  # The file the step creates carries a ceremony pin of its own, so what the
-  # re-enumeration expects has to grow with it or that pin reads as a ref
-  # nobody announced. The REWRITE's own counts do not grow: this file was
-  # created at the target and never rewritten, and a message conflating the
-  # two tells the operator a file was edited that was not there to edit.
-  expected_refs=$((expected_refs + 1))
-  expected_files=$((expected_files + 1))
+  # The file the step creates carries ceremony pins of its own, so what the
+  # re-enumeration expects has to grow with them or they read as refs nobody
+  # announced. The REWRITE's own counts do not grow: this file was created at
+  # the target and never rewritten, and a message conflating the two tells
+  # the operator a file was edited that was not there to edit. The count is
+  # read from the planned bytes with the one pattern, never assumed (#644
+  # writes four pins where 0.4.1 wrote one).
+  new_pins="$(printf '%s\n' "$step_new_body" | grep -cE "$PIN_RE" || true)"
+  expected_refs=$((expected_refs + new_pins))
+  [ "$new_pins" -eq 0 ] || expected_files=$((expected_files + 1))
+fi
+# The files the step replaces go last, and they leave the expected counts
+# with every pin they carried — counted from the plan's own enumeration.
+if [ "$step_active" -eq 1 ] && [ "${#step_delete_files[@]}" -gt 0 ]; then
+  for f in "${step_delete_files[@]}"; do
+    gone_pins=0
+    for i in "${!pin_files[@]}"; do
+      [ "${pin_files[$i]}" != "$f" ] || gone_pins=$((gone_pins + 1))
+    done
+    expected_refs=$((expected_refs - gone_pins))
+    [ "$gone_pins" -eq 0 ] || expected_files=$((expected_files - 1))
+    rm -f -- "$f"
+  done
 fi
 
 # --- the rewrite verifies its own work ------------------------------------
@@ -2022,9 +2466,22 @@ walk_edit_ops() {
   ' </dev/null
 }
 
+is_deleted() { # FILE — did the plan delete it?
+  local d
+  for d in "${step_delete_files[@]}"; do
+    [ "$d" != "$1" ] || return 0
+  done
+  return 1
+}
 verify_failures=()
+for f in "${step_delete_files[@]}"; do
+  [ ! -e "$f" ] || verify_failures+=("the plan deletes $f and it is still there")
+done
 for f in "${pin_file_list[@]}"; do
   if [ "$step_active" -eq 1 ] && [ "$f" = "$step_edit_file" ]; then
+    continue
+  fi
+  if is_deleted "$f"; then
     continue
   fi
   want="$(pin_lines_in "$f")"
@@ -2086,6 +2543,9 @@ echo "$SELF: rewrote $planned_refs ceremony ref(s) in $rewritten file(s) to @$ta
 if [ "$step_active" -eq 1 ] && [ -n "$step_new_file" ]; then
   echo "$SELF: created $step_new_file at @$target, and verified it against the bytes the plan announced."
 fi
+for f in "${step_delete_files[@]}"; do
+  echo "$SELF: deleted $f, as the plan announced."
+done
 
 # The pin this reads is the one just written, which is why the call is here
 # and not before the rewrite. It is inside the transaction: docs-sync refuses

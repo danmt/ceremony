@@ -59,14 +59,15 @@ check "ci-rerun routes its service job through the runner input" 0 "1" \
 
 # The local callers intentionally pass nothing: they exercise the unchanged
 # default route on ceremony's GitHub-hosted runner (#383 decision 6).
-for caller in self-labels.yml self-labels-sweep.yml self-release.yml self-ci-rerun.yml; do
+for caller in self-housekeeping.yml self-release.yml; do
   check "$caller does not override runner" 1 "" \
     grep -E '^[[:space:]]+runner:' "$ROOT/.github/workflows/$caller"
 done
 
-check "each caller stub shows the hosted JSON form" 0 "4" \
+# Two callers since #644: release, and the one housekeeping caller.
+check "each caller stub shows the hosted JSON form" 0 "2" \
   count_fixed "runner: '\"ubuntu-22.04\"'" "$CONSUMERS"
-check "each caller stub shows the multi-label JSON form" 0 "4" \
+check "each caller stub shows the multi-label JSON form" 0 "2" \
   count_fixed "runner: '[\"self-hosted\",\"ci-runner\"]'" "$CONSUMERS"
 check "consumer doctrine carries the exact runner isolation requirement" 0 \
   "Route these to a runner isolated from anything the token should not reach — never to a host that is itself part of the deploy path." \
@@ -113,14 +114,8 @@ check "consumer doctrine keeps deploy-box on the deploy plane" 0 \
 check "consumer doctrine routes ceremony to the ungranted ci-box" 0 \
   "$ci_role" grep -F "$ci_role" "$CONSUMERS"
 # shellcheck disable=SC2016 # Markdown backticks are asserted literally
-event_with_note='existing `with:` key (alongside `sweep_workflow` when present); do not repeat the key'
-# shellcheck disable=SC2016 # Markdown backticks are asserted literally
-sweep_with_note='key (alongside `pr_workflow_name` when present); do not repeat the key'
-check "event caller preserves its existing with mapping" 0 \
-  "$event_with_note" grep -F "$event_with_note" \
-  "$CONSUMERS"
-check "sweep caller preserves its existing with mapping" 0 \
-  "$sweep_with_note" grep -F "$sweep_with_note" \
-  "$CONSUMERS"
+with_note='alongside the inputs already there; do not repeat the key'
+check "housekeeping routing preserves each job's existing with mapping" 0 \
+  "$with_note" grep -F "$with_note" "$CONSUMERS"
 
 summary

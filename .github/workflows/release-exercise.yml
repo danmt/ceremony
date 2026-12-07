@@ -1,3 +1,4 @@
+# category: test
 name: release exercise
 # The scratch caller (issue #9's acceptance criterion): dry wiring only —
 # nothing is ever tagged, published, or bumped. Three jobs, three claims:

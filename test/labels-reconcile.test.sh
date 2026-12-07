@@ -150,7 +150,10 @@ expect "...and plumbs it to the script as POST_MERGE_WORKFLOW" yes \
 # repository GAINS a trigger, `ci.yml` above all. The whole trigger map is
 # pinned rather than `workflow_dispatch` merely being grepped for, because two
 # files legitimately carry it already (`release-exercise.yml`,
-# `self-labels-sweep.yml`) and an absence assertion would be false on `main`.
+# `self-housekeeping.yml`) and an absence assertion would be false on `main`.
+# #644 changed the map on purpose: four callers (self-labels, self-ci-rerun,
+# self-labels-sweep and refs-guard) became the one self-housekeeping.yml with
+# the union of their triggers, the refs guard moving to pull_request_target.
 # Pinning the map is also the stronger claim: a file gaining ANY trigger reds,
 # and so does a file losing one.
 #
@@ -175,12 +178,9 @@ expect "no workflow file in this repository gained or lost a trigger" \
 ci.yml: pull_request push
 labels-sweep.yml: workflow_call
 labels.yml: workflow_call
-refs-guard.yml: pull_request
 release-exercise.yml: workflow_dispatch workflow_call
 release.yml: workflow_call
-self-ci-rerun.yml: pull_request_target
-self-labels-sweep.yml: schedule workflow_dispatch
-self-labels.yml: issues pull_request_target
+self-housekeeping.yml: pull_request_target issues schedule workflow_dispatch
 self-release.yml: push" \
   "$(workflow_trigger_map)"
 

@@ -13,8 +13,10 @@ source "$ROOT/test/harness.sh"
 
 REUSABLE="$ROOT/.github/workflows/labels.yml"
 SWEEP="$ROOT/.github/workflows/labels-sweep.yml"
-SELF="$ROOT/.github/workflows/self-labels.yml"
-SELF_SWEEP="$ROOT/.github/workflows/self-labels-sweep.yml"
+# One housekeeping caller since #644: the labels caller and the sweep caller
+# are jobs of the same file, so both names point at it.
+SELF="$ROOT/.github/workflows/self-housekeeping.yml"
+SELF_SWEEP="$SELF"
 STUB="$ROOT/docs/CONSUMERS.md" # the published caller stubs, fenced yaml blocks
 
 # The `cancel-in-progress:` value of a named top-level job, read from the first
@@ -82,18 +84,46 @@ check "the sweep caller filename input defaults to labels-sweep.yml" 0 \
 # the dogfood callers wear the split: the event caller names its deviant
 # sweep filename, and the sweep caller declares the bootstrap input the
 # trigger's -f flag requires (an undeclared input reds every dispatch)
-check "self caller passes its dogfood sweep filename" 0 \
-  "sweep_workflow: self-labels-sweep.yml" \
-  grep -F 'sweep_workflow: self-labels-sweep.yml' "$SELF"
+check "self caller passes its dogfood sweep filename — itself" 0 \
+  "sweep_workflow: self-housekeeping.yml" \
+  grep -F 'sweep_workflow: self-housekeeping.yml' "$SELF"
+check "stub caller dispatches its own file" 0 \
+  "sweep_workflow: housekeeping.yml" \
+  grep -F 'sweep_workflow: housekeeping.yml' "$STUB"
 check "self sweep caller declares the bootstrap dispatch input" 0 \
   "bootstrap:" grep -E '^      bootstrap:' "$SELF_SWEEP"
 check "stub sweep caller declares the bootstrap dispatch input" 0 \
   "bootstrap:" grep -E '^      bootstrap:' "$STUB"
-# the labels caller's event runs must not carry the sweep's cron or manual
-# dispatch — those relocated to the sweep caller with #209
-check "self caller carries no cron" 1 "" grep -F 'cron:' "$SELF"
-check "self caller carries no workflow_dispatch" 1 "" \
-  grep -E '^  workflow_dispatch:' "$SELF"
+# The labels job's event runs must not run on the sweep's cron or manual
+# dispatch (#209), and since #644 that is routing inside one file: the
+# trigger job dispatches THIS file, so a labels job that also ran on
+# workflow_dispatch would dispatch again from every dispatched run — a loop.
+# The sweep job runs on nothing else, so a PR event never sweeps inline.
+job_if() { # $1 = file, $2 = job — the job's `if:` expression
+  awk -v job="^  $2:\$" '
+    $0 ~ job { f = 1; next }
+    f && /^  [a-z]/ { exit }
+    f && /^    if:/ { sub(/^    if:[[:space:]]*/, ""); print; exit }
+  ' "$1"
+}
+for file in "$SELF" "$STUB"; do
+  where="${file##*/}"
+  check "$where: the labels job runs on PR and issue events only" 0 \
+    "github.event_name == 'issues' || (github.event_name == 'pull_request_target' && github.event.action != 'edited')" \
+    job_if "$file" labels
+  check "$where: the sweep job runs on the cron and a dispatch only" 0 \
+    "github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'" \
+    job_if "$file" sweep
+  check "$where: the rerun job runs on a rerun-owed label only" 0 \
+    "github.event_name == 'pull_request_target' && github.event.action == 'labeled' && github.event.label.name == 'rerun-owed'" \
+    job_if "$file" ci-rerun
+  check "$where: the refs guard runs on every PR event, never skipped there" 0 \
+    "github.event_name == 'pull_request_target'" \
+    job_if "$file" refs-not-closing
+done
+# shellcheck disable=SC2016 # the awk program runs in the nested bash, not here
+check "no job of the self caller runs on workflow_dispatch but the sweep" 0 "" \
+  bash -c '[ "$(awk "/^  [a-z-]+:\$/{j=\$1} /^    if:.*workflow_dispatch/{print j}" "$1")" = "sweep:" ]' _ "$SELF"
 
 # ---- the cron is a backstop, relaxed to hourly (#199 candidate 1) -----------
 # Scope the */15 assertion to the cron LINE — the prose comments cite */15 by
