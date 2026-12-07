@@ -798,6 +798,14 @@ step_edit_ops=()
 step_delete_files=()
 step_next_crossed=""
 
+is_deleted() { # FILE — does the plan delete it?
+  local d
+  for d in "${step_delete_files[@]}"; do
+    [ "$d" != "$1" ] || return 0
+  done
+  return 1
+}
+
 # step_refuse — the step cannot anchor itself in this tree, so the crossing is
 # hand-only for this tree and the ordinary refusal is the right answer. The
 # lines given become the section that says which shape stopped it.
@@ -1731,7 +1739,10 @@ hk_read() {
     {
       getline r < raw
       line = $0
+      if (r ~ /\r$/) { rec("ERR", NR, "a carriage return (CRLF line endings)"); next }
       if (line ~ /^[ \t]*$/) { next }
+      if (line ~ /^ *\t/) { rec("ERR", NR, "a tab in the indentation"); next }
+      if (line ~ /^(---|\.\.\.)/) { rec("ERR", NR, "a YAML document marker"); next }
       if (line ~ /^[^ ]/) {
         key = line; sub(/:.*$/, "", key)
         rest = line; sub(/^[^:]*:[ \t]*/, "", rest)
@@ -1746,7 +1757,6 @@ hk_read() {
         job = ""; jkey = ""
         next
       }
-      if (line ~ /\t/) { rec("ERR", NR, "a tab in the indentation"); next }
       if (sect == "on") { rec("ON", line, ""); next }
       if (sect == "permissions") { rec("PERM", r, ""); next }
       if (sect != "jobs") { next }
@@ -1844,6 +1854,10 @@ step_0_7_14_housekeeping() {
   for f in "${!refs_only[@]}"; do
     [ "${refs_only[$f]}" = 1 ] || continue
     case "$f" in "$GITHUB_DIR"/workflows/*) ;; *) continue ;; esac
+    # The guard caller is a file whose one job is the guard. A file whose
+    # only ceremony pin is the guard but whose job is something else — CI
+    # running it as a step beside its own — is CI's, and stays as it is.
+    [ "$(hk_field "$(hk_read "$f")" JOB | tr '\n' ' ')" = "refs-not-closing " ] || continue
     if [ -n "${caller[refs-not-closing]:-}" ]; then
       step_refuse "  THE APPLIED STEP FOR $first_crossed CANNOT RUN ON THIS TREE" \
         "  Two files carry nothing but the refs guard: ${caller[refs-not-closing]} and $f." \
@@ -2004,7 +2018,7 @@ step_0_7_14_housekeeping() {
     pairs="$(awk -F '\t' '$1 == "WITH" { printf "%s\t%s\n", $2, $3 }' <<<"$recs")"
     if [ -n "$flow" ]; then
       case "$flow" in
-        "{"*"}") pairs="$(printf '%s\n' "$flow" | flow_pairs)" ;;
+        "{"*"}") pairs="$(printf '%s\n' "$flow" | flow_pairs strict)" ;;
         *) step_refuse "  THE APPLIED STEP FOR $first_crossed CANNOT RUN ON THIS TREE" \
           "  ${caller[$role]}'s \`with:\` is neither a block mapping nor one flow mapping." ;;
       esac
@@ -2012,6 +2026,20 @@ step_0_7_14_housekeeping() {
     carried[$role]=""
     while IFS=$'\t' read -r k v; do
       [ -n "$k" ] || continue
+      if [ "$k" = "<no-colon>" ]; then
+        step_refuse "  THE APPLIED STEP FOR $first_crossed CANNOT RUN ON THIS TREE" \
+          "  ${caller[$role]}'s \`with:\` carries an entry with no value: $v."
+      fi
+      # A quoted key is the same key: compared and written bare, so the
+      # stub's own inputs are recognised however they were spelled.
+      case "$k" in
+        \'*\' | \"*\") k="${k:1:${#k}-2}" ;;
+      esac
+      case "$k" in
+        *[!A-Za-z0-9_-]* | "")
+          step_refuse "  THE APPLIED STEP FOR $first_crossed CANNOT RUN ON THIS TREE" \
+            "  ${caller[$role]}'s \`with:\` has a key the step cannot carry: $k." ;;
+      esac
       case "$role:$k" in
         labels:sweep_workflow)
           v="${v#\'}"; v="${v%\'}"; v="${v#\"}"; v="${v%\"}"
@@ -2030,6 +2058,11 @@ step_0_7_14_housekeeping() {
         *:sweep_workflow | *:pr_workflow_name)
           step_refuse "  THE APPLIED STEP FOR $first_crossed CANNOT RUN ON THIS TREE" \
             "  ${caller[$role]} passes \`$k\`, which the $role reusable does not take." ;;
+      esac
+      case $'\n'"${carried[$role]}" in
+        *$'\n'"      $k: "*)
+          step_refuse "  THE APPLIED STEP FOR $first_crossed CANNOT RUN ON THIS TREE" \
+            "  ${caller[$role]}'s \`with:\` passes \`$k\` twice." ;;
       esac
       carried[$role]+="      $k: $v"$'\n'
     done <<<"$pairs"
@@ -2150,8 +2183,11 @@ flow_scalar() {
 # per entry. Quote- and bracket-aware, because a routing value is itself a
 # quoted JSON list: splitting `{ runner: '["a","b"]' }` on commas is how a
 # reader ends up carrying half of one.
+#
+# `flow_pairs strict` also reports an entry with no colon, as the line
+# "<no-colon>\t<entry>", where the default silently skips it (#644).
 flow_pairs() {
-  awk '
+  awk -v strict="${1:-}" '
     BEGIN { sq = sprintf("%c", 39); dq = sprintf("%c", 34) }
     {
       s = $0
@@ -2171,7 +2207,10 @@ flow_pairs() {
       for (i = 1; i <= n; i++) {
         p = part[i]
         j = index(p, ":")
-        if (j == 0) continue
+        if (j == 0) {
+          if (strict != "") { gsub(/^[ \t]+|[ \t]+$/, "", p); printf "<no-colon>\t%s\n", p }
+          continue
+        }
         k = substr(p, 1, j - 1); v = substr(p, j + 1)
         gsub(/^[ \t]+|[ \t]+$/, "", k)
         gsub(/^[ \t]+|[ \t]+$/, "", v)
@@ -2213,7 +2252,12 @@ if [ "$step_active" -eq 1 ]; then
   echo "$SELF: $current -> $target, ${#pin_files[@]} ceremony ref(s) in ${#pin_file_list[@]} file(s) under $GITHUB_DIR/:"
   ref_report
   echo "$SELF: THE PLAN"
-  echo "    rewrite ${#pin_files[@]} ceremony ref(s) from @$current to @$target"
+  # A file the step deletes is not rewritten first: its refs leave with it.
+  kept_refs=0
+  for i in "${!pin_files[@]}"; do
+    is_deleted "${pin_files[$i]}" || kept_refs=$((kept_refs + 1))
+  done
+  echo "    rewrite $kept_refs ceremony ref(s) from @$current to @$target"
   printf '%s\n' "${step_plan[@]}"
   echo "    then re-sync the doctrine mirror (docs-sync --fix)."
 else
@@ -2279,13 +2323,20 @@ fi
 # key that collides less: there is no key.
 take_snapshot
 
-planned_refs="${#pin_files[@]}"
-planned_files="${#pin_file_list[@]}"
+planned_refs=0
+for i in "${!pin_files[@]}"; do
+  is_deleted "${pin_files[$i]}" || planned_refs=$((planned_refs + 1))
+done
+planned_files=0
+for f in "${pin_file_list[@]}"; do
+  is_deleted "$f" || planned_files=$((planned_files + 1))
+done
 expected_refs="$planned_refs"
 expected_files="$planned_files"
 
 rewritten=0
 for f in "${pin_file_list[@]}"; do
+  is_deleted "$f" && continue
   final_nl=1
   if [ -s "$f" ] && [ "$(tail -c 1 "$f" | wc -l)" -eq 0 ]; then
     final_nl=0
@@ -2368,16 +2419,10 @@ if [ "$step_active" -eq 1 ] && [ -n "$step_new_file" ]; then
   expected_refs=$((expected_refs + new_pins))
   [ "$new_pins" -eq 0 ] || expected_files=$((expected_files + 1))
 fi
-# The files the step replaces go last, and they leave the expected counts
-# with every pin they carried — counted from the plan's own enumeration.
+# The files the step replaces go last. Their pins were never in the counts
+# above — they were not rewritten, and the tree must not carry them after.
 if [ "$step_active" -eq 1 ] && [ "${#step_delete_files[@]}" -gt 0 ]; then
   for f in "${step_delete_files[@]}"; do
-    gone_pins=0
-    for i in "${!pin_files[@]}"; do
-      [ "${pin_files[$i]}" != "$f" ] || gone_pins=$((gone_pins + 1))
-    done
-    expected_refs=$((expected_refs - gone_pins))
-    [ "$gone_pins" -eq 0 ] || expected_files=$((expected_files - 1))
     rm -f -- "$f"
   done
 fi
@@ -2466,13 +2511,6 @@ walk_edit_ops() {
   ' </dev/null
 }
 
-is_deleted() { # FILE — did the plan delete it?
-  local d
-  for d in "${step_delete_files[@]}"; do
-    [ "$d" != "$1" ] || return 0
-  done
-  return 1
-}
 verify_failures=()
 for f in "${step_delete_files[@]}"; do
   [ ! -e "$f" ] || verify_failures+=("the plan deletes $f and it is still there")

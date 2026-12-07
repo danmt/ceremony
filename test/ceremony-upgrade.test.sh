@@ -1403,6 +1403,89 @@ sed -i 's|^      post_merge_workflow: ci.yml$|&\n      pr_workflow_name: board|'
 hk_refuses "a sweep naming a PR workflow other than the labels caller is a refusal" \
   "names \`board\` as the PR-facing workflow" hk-pfmn
 
+# A CI file whose only ceremony pin is the guard, run as one step beside its
+# own, is CI's: it is neither taken for the guard caller nor refused over.
+hk_ci_with_guard() { # <tree> — a ci.yml running the guard as one step of its own job
+  cat >"$TMP/$1/.github/workflows/ci.yml" <<'EOF'
+name: ci
+on: [pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - run: make test
+      - uses: heavy-duty/ceremony/actions/refs-not-closing@0.7.13
+EOF
+}
+hk_consumer hk-ciguard
+hk_ci_with_guard hk-ciguard
+cp "$TMP/hk-ciguard/.github/workflows/ci.yml" "$TMP/hk-ciguard-ci.before"
+capture_run "$TMP/hk-ciguard-run" in_consumer hk-ciguard --fix --source "$SRC" 0.7.14
+check "a CI job running the guard as a step does not stop the crossing" 0 \
+  "done, including the applied step for 0.7.14" replay_run "$TMP/hk-ciguard-run"
+check "...the guard caller beside it is still the one replaced" 0 \
+  "ci.yml housekeeping.yml release.yml " hk_workflows hk-ciguard
+# shellcheck disable=SC2016 # the program runs in the nested shell, not here
+check "...and ci.yml keeps every byte but its pin" 0 "" \
+  bash -c 'diff <(sed "s/@0.7.13/@0.7.14/" "$1") "$2"' _ \
+  "$TMP/hk-ciguard-ci.before" "$TMP/hk-ciguard/.github/workflows/ci.yml"
+
+hk_consumer hk-ciguard-only
+hk_ci_with_guard hk-ciguard-only
+unlink "$TMP/hk-ciguard-only/.github/workflows/refs-guard.yml"
+capture_run "$TMP/hk-ciguard-only-run" in_consumer hk-ciguard-only --fix --source "$SRC" 0.7.14
+check "with no guard caller, the CI guard step is not mistaken for one" 0 \
+  "done, including the applied step for 0.7.14" replay_run "$TMP/hk-ciguard-only-run"
+hk_jobs() { # <tree> — the written caller's job ids, space-separated
+  awk '/^jobs:/ { on = 1; next }
+       on && /^  [a-z][a-z-]*:$/ { sub(/:$/, ""); sub(/^  /, ""); printf "%s ", $0 }' \
+    "$TMP/$1/.github/workflows/housekeeping.yml"
+}
+check "...and the new caller has no guard job" 0 "labels ci-rerun sweep " hk_jobs hk-ciguard-only
+
+# A quoted key is the same key: the stub's own input is recognised, and a
+# routing key is carried bare, never beside a duplicate.
+hk_consumer hk-quoted
+sed -i 's|^      runner: \(.*\)$|      "runner": \1\n      "sweep_workflow": labels-sweep.yml|' \
+  "$TMP/hk-quoted/.github/workflows/labels.yml"
+check "the quoted-key fixture quotes both keys" 0 '"sweep_workflow": labels-sweep.yml' \
+  cat "$TMP/hk-quoted/.github/workflows/labels.yml"
+check "the plan rewrites only the refs that survive the crossing" 0 \
+  "rewrite 3 ceremony ref(s) from @0.7.13 to @0.7.14" \
+  in_consumer hk-quoted --check --source "$SRC" 0.7.14
+capture_run "$TMP/hk-quoted-run" in_consumer hk-quoted --fix --source "$SRC" 0.7.14
+check "quoted keys migrate" 0 "done, including the applied step for 0.7.14" replay_run "$TMP/hk-quoted-run"
+check "the run reports the refs it rewrote, not the ones it deleted" 0 \
+  "rewrote 3 ceremony ref(s) in 2 file(s) to @0.7.14" replay_run "$TMP/hk-quoted-run"
+check "the quoted routing key is carried bare" 0 \
+  "      sweep_workflow: housekeeping.yml
+      runner: \${{ vars.LANE_TRUSTED" hk_job hk-quoted labels
+check "the quoted sweep_workflow is the stub's, never a duplicate" 0 "1" \
+  grep -c "sweep_workflow" "$TMP/hk-quoted/.github/workflows/housekeeping.yml"
+
+hk_consumer hk-twice
+sed -i 's|^      auto_merge: squash$|&\n      auto_merge: merge|' "$TMP/hk-twice/.github/workflows/labels-sweep.yml"
+hk_refuses "an input passed twice is a refusal" "passes \`auto_merge\` twice" hk-twice
+
+hk_consumer hk-nocolon
+sed -i "s|^    with: { runner: '\"ubuntu-22.04\"' }\$|    with: { runner: '\"ubuntu-22.04\"', timeout }|" \
+  "$TMP/hk-nocolon/.github/workflows/ci-rerun.yml"
+check "the no-colon fixture carries the bare entry" 0 "timeout }" \
+  cat "$TMP/hk-nocolon/.github/workflows/ci-rerun.yml"
+hk_refuses "a flow entry with no value is a refusal, never dropped" \
+  "carries an entry with no value: timeout" hk-nocolon
+
+hk_consumer hk-crlf
+sed -i 's/$/\r/' "$TMP/hk-crlf/.github/workflows/labels.yml"
+hk_refuses "CRLF line endings are a refusal that says so" "CRLF line endings" hk-crlf
+hk_consumer hk-tab
+sed -i 's|^      auto_merge: squash$|\tauto_merge: squash|' "$TMP/hk-tab/.github/workflows/labels-sweep.yml"
+hk_refuses "a tab in the indentation is a refusal that says so" "a tab in the indentation" hk-tab
+hk_consumer hk-doc
+sed -i '1i ---' "$TMP/hk-doc/.github/workflows/ci-rerun.yml"
+hk_refuses "a document marker is a refusal that says so" "a YAML document marker" hk-doc
+
 hk_consumer hk-only-guard
 rm "$TMP/hk-only-guard/.github/workflows/"{labels,labels-sweep,ci-rerun}.yml
 hk_refuses "a guard caller with no labels automation is a refusal" \

@@ -95,6 +95,18 @@ check "actions: write is held by the labels and ci-rerun jobs only" 0 "labels: c
 check "bursts collapse per PR or issue" 0 \
   "github.event.pull_request.number || github.event.issue.number || github.run_id" \
   grep -F "group: housekeeping-" "$TMP/stub.yml"
+check "a PR body edit queues apart from the label path" 0 \
+  "github.event_name == 'pull_request_target' && github.event.action == 'edited' && '-edited' || ''" \
+  grep -F "group: housekeeping-" "$TMP/stub.yml"
+check "the guide says the migration PR runs no refs guard of its own" 0 \
+  "The PR that makes this move runs no refs guard of its own." \
+  grep -F "The PR that makes this move runs no refs guard of its own." "$GUIDE"
+# The sweep passes the graded names to BOTH graders: labels-reconcile and
+# issueflow-reconcile, each in its consumer and its dogfood step. The latter
+# reads SELF_WORKFLOW from the ambient caller name, housekeeping.
+# shellcheck disable=SC2016 # the GitHub expression is matched literally
+check "the graded names reach all four reconcile steps" 0 "4" \
+  grep -c 'SELF_GRADED: ${{ inputs.pr_workflow_graded }}' "$ROOT/.github/workflows/labels-sweep.yml"
 check "only PR and issue events cancel" 0 \
   "cancel-in-progress: \${{ github.event_name == 'pull_request_target' || github.event_name == 'issues' }}" \
   grep -F "cancel-in-progress:" "$TMP/stub.yml"

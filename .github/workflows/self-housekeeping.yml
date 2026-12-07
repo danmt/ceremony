@@ -40,10 +40,12 @@ on:
 permissions: {}
 # A burst of events on one PR or issue collapses to its newest run. A
 # rerun-owed label gets a group of its own and is never cancelled: its
-# servicing acts once, and a cancelled one leaves the label forever. Sweeps
-# never cancel here; they serialize in the sweep's own queue.
+# servicing acts once, and a cancelled one leaves the label forever. A PR
+# body edit runs only the guard, so it queues apart and never cancels the
+# label work of the push before it. Sweeps never cancel here; they
+# serialize in the sweep's own queue.
 concurrency:
-  group: housekeeping-${{ github.event_name }}-${{ github.event.pull_request.number || github.event.issue.number || github.run_id }}${{ github.event.label.name == 'rerun-owed' && format('-{0}', github.run_id) || '' }}
+  group: housekeeping-${{ github.event_name }}-${{ github.event.pull_request.number || github.event.issue.number || github.run_id }}${{ github.event.label.name == 'rerun-owed' && format('-{0}', github.run_id) || '' }}${{ github.event_name == 'pull_request_target' && github.event.action == 'edited' && '-edited' || '' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request_target' || github.event_name == 'issues' }}
 jobs:
   labels:

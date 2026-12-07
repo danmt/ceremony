@@ -85,7 +85,10 @@ checks_state() { # rollup JSON on stdin → SUCCESS | FAILURE | PENDING | NONE |
   # as the label machinery, and the guard is a real verdict about the PR —
   # dropping it with its neighbours would let a red guard hand a PR to a human.
   # A name listed here gets no #208 protection, so list only jobs that never
-  # queue in a repo-global group (the guard runs per PR and always finishes).
+  # queue in a repo-global group. The guard qualifies: a newer event on the
+  # same PR may cancel its run, but that newer run carries the guard again at
+  # the same head, so a cancelled guard always has a live sibling and the
+  # #139 carve-out drops it.
   jq -r --arg self "$SELF_WORKFLOW" --arg graded "${SELF_GRADED:-}" '
     if (has("statusCheckRollup") | not) then "UNREADABLE" else
 

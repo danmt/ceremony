@@ -821,8 +821,9 @@ what kind of work it is:
 
 The line is the first line of the file, exactly `# category: ` followed by
 one word from the table, and a file carries one. A file whose jobs span two
-kinds takes the kind of its required outcome: `ci.yml` is `test` even with a
-guard step in it. Readers — crew, Fleet World, any dashboard — classify a
+kinds takes the kind of most of its runs: `ci.yml` is `test` even with a
+guard step in it, and the housekeeping caller is `housekeeping` though it
+carries the refs guard, whose check keeps its own name. Readers — crew, Fleet World, any dashboard — classify a
 run by this line and never by a list of file names, so a new workflow is
 classified the moment it lands. Every caller stub in this guide carries its
 line, and so does every workflow ceremony ships, reusable ones included.
@@ -874,10 +875,12 @@ on:
 permissions: {}
 # A burst of events on one PR or issue collapses to its newest run. A
 # rerun-owed label gets a group of its own and is never cancelled: its
-# servicing acts once, and a cancelled one leaves the label forever. Sweeps
-# never cancel here; they serialize in the sweep's own queue.
+# servicing acts once, and a cancelled one leaves the label forever. A PR
+# body edit runs only the guard, so it queues apart and never cancels the
+# label work of the push before it. Sweeps never cancel here; they
+# serialize in the sweep's own queue.
 concurrency:
-  group: housekeeping-${{ github.event_name }}-${{ github.event.pull_request.number || github.event.issue.number || github.run_id }}${{ github.event.label.name == 'rerun-owed' && format('-{0}', github.run_id) || '' }}
+  group: housekeeping-${{ github.event_name }}-${{ github.event.pull_request.number || github.event.issue.number || github.run_id }}${{ github.event.label.name == 'rerun-owed' && format('-{0}', github.run_id) || '' }}${{ github.event_name == 'pull_request_target' && github.event.action == 'edited' && '-edited' || '' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request_target' || github.event_name == 'issues' }}
 jobs:
   labels:
@@ -964,8 +967,14 @@ the rest of that workflow stays out of the grade as before.
 **Bursts collapse.** Each PR and each issue has one concurrency group, and a
 newer event cancels the older run still in it. The run a `rerun-owed` label
 starts is the exception: it gets a group of its own and is never cancelled,
-because its servicing acts once on one label event. Scheduled and
-dispatched sweeps never cancel here; they wait in the sweep's own queue.
+because its servicing acts once on one label event. A PR body edit is the
+other: its run carries the guard alone, so it queues in a group of its own
+and never cancels the label work of the push or label event before it.
+Scheduled and dispatched sweeps never cancel here; they wait in the sweep's
+own queue. A run cancelled by a newer one on the same PR leaves a cancelled
+`labels / scope` beside the newer run's verdict on the same head, as the
+per-PR `scope` job always has — never the cross-PR displacement the
+dispatched sweep exists to avoid.
 
 **Permissions are per job** — `permissions: {}` at the top, and each job
 names exactly the grant its four-file caller held — so the sweep never
@@ -1004,6 +1013,14 @@ no `ci-rerun.yml` gets no `ci-rerun` job, and one with no `refs-guard.yml`
 gets no guard. Keep both halves in the same PR: the old callers beside the
 new one double every run and every sweep, and the new one alone without the
 deletions is the same thing.
+
+**The PR that makes this move runs no refs guard of its own.** A
+`pull_request_target` run reads the workflow file from the base branch,
+which has no `housekeeping.yml` until the PR merges, and a `pull_request`
+run reads the PR's own tree, where `refs-guard.yml` is gone. So read that
+one PR's body for a closing keyword by hand; every PR after it is guarded
+by the new job. The labels jobs are unaffected: the base branch's
+`labels.yml` still runs for it.
 
 **[`ceremony-upgrade`](#ceremony-upgrade--the-bump-run-for-you) performs
 this migration for you**: it writes `housekeeping.yml` from the stub above
@@ -1529,12 +1546,13 @@ only a started attempt clears it.
 
 Which runs are candidates is bounded the same way. A `pull_request_target` run
 carries the PR **head's** SHA, so every workflow the label event wakes — your
-`labels.yml`, this workflow itself, any other caller triggered on `labeled` —
+housekeeping caller itself, any other caller triggered on `labeled` —
 appears in the run list at that head alongside the checks. None of them is the
 run the label is about, so a candidate must have been **created before the
 evidence comment that names the head**: the builder evidenced a head it saw
 red, and a run that did not exist when that comment was written cannot be the
-one it names. Nothing is filtered by workflow name or by event kind, so a red
+one it names. Beyond the housekeeping workflow's own runs, below, nothing is
+filtered by workflow name or by event kind, so a red
 `pull_request_target` check of your own — as unrerunnable by a fork author as
 any other — is serviced like the rest, as long as it was there to be
 evidenced.
@@ -1603,8 +1621,9 @@ their pinned doctrine set.
 this `0.6.0` crossing**: its plan names `.ceremony/RELEASES.md`, and the
 end-of-run mirror re-sync writes it through `docs-sync --fix`. The same plan
 says `refs-not-closing` becomes available, but the command writes no
-`.github/workflows/refs-guard.yml`; adopting that optional caller remains the
-consumer's own call under [Bootstrap a new repo](#bootstrap-a-new-repo).
+`.github/workflows/refs-guard.yml`; adopting the guard remains the
+consumer's own call under [Bootstrap a new repo](#bootstrap-a-new-repo),
+whose housekeeping caller carries it as a job from `0.7.14`.
 
 ### Read the manifest, never a copy of it
 
