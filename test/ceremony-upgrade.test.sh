@@ -1243,7 +1243,7 @@ done
 check "the 0.7.14 plan names a carried input" 0 \
   "and its input auto_merge: squash" in_consumer hk --check --source "$SRC" 0.7.14
 check "the 0.7.14 plan names the carried cron" 0 \
-  'the cron of .github/workflows/labels-sweep.yml:  schedule: [{cron: "17 * * * *"}]' \
+  'the cron of .github/workflows/labels-sweep.yml: schedule: [{cron: "17 * * * *"}]' \
   in_consumer hk --check --source "$SRC" 0.7.14
 unchanged "the 0.7.14 check writes nothing" "$TMP/hk" \
   in_consumer hk --check --source "$SRC" 0.7.14
@@ -1358,7 +1358,7 @@ hk_consumer hk-types
 sed -i 's/types: \[opened, closed, edited, reopened\]/types: [opened, closed]/' \
   "$TMP/hk-types/.github/workflows/labels.yml"
 hk_refuses "an issues list other than the stub's is a refusal" \
-  "triggers are not the stub's own pull_request_target" hk-types
+  "triggers are not exactly the stub's own" hk-types
 
 hk_consumer hk-dispatch
 sed -i '/^    inputs:$/,/^        default: "yes"$/d' "$TMP/hk-dispatch/.github/workflows/labels-sweep.yml"
@@ -1505,6 +1505,27 @@ sed -i 's|^      ) }}$|      )\t}}|' "$TMP/hk-tab-runson/.github/workflows/refs-
 check "the runs-on-tab fixture carries the tab" 0 ")	}}" \
   cat "$TMP/hk-tab-runson/.github/workflows/refs-guard.yml"
 hk_refuses "a tab inside a carried runs-on is a refusal" "a tab character" hk-tab-runson
+
+# Review round 3: the labels caller's whole on: surface is compared, so a
+# filter beside the types cannot be dropped in silence.
+hk_consumer hk-branches
+sed -i 's|^    types: \[opened, reopened, ready_for_review, converted_to_draft, synchronize, labeled, unlabeled, review_requested, review_request_removed\]$|&\n    branches: [main]|' \
+  "$TMP/hk-branches/.github/workflows/labels.yml"
+check "the branches fixture carries the filter" 0 "    branches: [main]" \
+  cat "$TMP/hk-branches/.github/workflows/labels.yml"
+hk_refuses "a branches: filter on the labels caller is a refusal, never dropped" \
+  "with no filter beside them" hk-branches
+
+# A file triggered as the guard caller is, whose job is not the one guard
+# job, is a guard caller this step cannot merge: refused, never passed over.
+hk_consumer hk-guardjob
+sed -i 's|^  refs-not-closing:$|  guard:|' "$TMP/hk-guardjob/.github/workflows/refs-guard.yml"
+hk_refuses "a guard caller with another job id is a refusal" \
+  "is triggered as the refs guard caller is, but its jobs are" hk-guardjob
+
+hk_consumer hk-plan
+check "the plan sends the other workflows' category lines to the guide" 0 \
+  'Your other workflows take' in_consumer hk-plan --check --source "$SRC" 0.7.14
 
 hk_consumer hk-only-guard
 rm "$TMP/hk-only-guard/.github/workflows/"{labels,labels-sweep,ci-rerun}.yml

@@ -1860,7 +1860,20 @@ step_0_7_14_housekeeping() {
     # The guard caller is a file whose one job is the guard. A file whose
     # only ceremony pin is the guard but whose job is something else — CI
     # running it as a step beside its own — is CI's, and stays as it is.
-    [ "$(hk_field "$(hk_read "$f")" JOB | tr '\n' ' ')" = "refs-not-closing " ] || continue
+    local guard_recs
+    guard_recs="$(hk_read "$f")"
+    if [ "$(hk_field "$guard_recs" JOB | tr '\n' ' ')" != "refs-not-closing " ]; then
+      # ...unless it is triggered as the published guard caller is: then it
+      # IS a guard caller, in a shape this step cannot merge, and passing it
+      # over would leave a second guard running beside the new one.
+      if [ "$(hk_field "$guard_recs" ON | tr '\n' '|')" = "  pull_request:|    types: [opened, edited, reopened, synchronize]|" ]; then
+        step_refuse "  THE APPLIED STEP FOR $first_crossed CANNOT RUN ON THIS TREE" \
+          "  $f is triggered as the refs guard caller is, but its jobs are" \
+          "  [$(hk_field "$guard_recs" JOB | tr '\n' ' ' | sed 's/ $//')], not the one \`refs-not-closing\` job the" \
+          "  housekeeping caller replaces. Merge it, or keep it, by hand."
+      fi
+      continue
+    fi
     if [ -n "${caller[refs-not-closing]:-}" ]; then
       step_refuse "  THE APPLIED STEP FOR $first_crossed CANNOT RUN ON THIS TREE" \
         "  Two files carry nothing but the refs guard: ${caller[refs-not-closing]} and $f." \
@@ -1948,23 +1961,27 @@ step_0_7_14_housekeeping() {
       esac
       step_refuse "  THE APPLIED STEP FOR $first_crossed CANNOT RUN ON THIS TREE" \
         "  $f's $role job carries \`$jk:\`. The step carries a job's" \
-        "  $allowed and nothing else, so a key of your own is yours to place."
+        "  \`${allowed% *}:\` and \`${allowed#* }:\` and nothing else, so a key of your" \
+        "  own is yours to place."
     done < <(hk_field "$recs" JKEY)
   done
 
   # The triggers: each old file's `on:` must be the stub's own surface for
   # that role, so merging them changes nothing a consumer chose.
-  local stub_on on_labels pr_want
+  # The labels caller's whole `on:` block, every nested key included — a
+  # branches: or paths: filter is part of the surface — must be the stub's
+  # two PR and issue triggers, less the `edited` type the guard added.
+  local stub_on on_labels on_want
   stub_on="$(hk_stub_on)"
   on_labels="$(hk_field "${records[labels]}" ON)"
-  pr_want="$(hk_types "$stub_on" pull_request_target | sed 's/, edited\]$/]/')"
-  if [ "$(hk_types "$on_labels" pull_request_target)" != "$pr_want" ] ||
-    [ "$(hk_types "$on_labels" issues)" != "$(hk_types "$stub_on" issues)" ] ||
-    [ "$(grep -c '^  [^ ]' <<<"$on_labels")" -ne 2 ]; then
+  on_want="$(awk '/^  [^ ]/ { keep = ($0 == "  pull_request_target:" || $0 == "  issues:") } keep' <<<"$stub_on" |
+    sed '/^    types: \[/s/, edited\]$/]/')"
+  if [ "$on_labels" != "$on_want" ]; then
     step_refuse "  THE APPLIED STEP FOR $first_crossed CANNOT RUN ON THIS TREE" \
-      "  ${caller[labels]}'s triggers are not the stub's own pull_request_target" \
-      "  and issues lists. The housekeeping caller carries one list for each;" \
-      "  merging a different surface into it is this tree's owner's call."
+      "  ${caller[labels]}'s triggers are not exactly the stub's own" \
+      "  pull_request_target and issues lists, with no filter beside them. The" \
+      "  housekeeping caller carries one surface for all its jobs; merging a" \
+      "  different one into it is this tree's owner's call."
   fi
   local on_sweep sched_lines sched_line stub_dispatch sweep_dispatch
   on_sweep="$(hk_field "${records[sweep]}" ON)"
@@ -2144,12 +2161,17 @@ step_0_7_14_housekeeping() {
       done <<<"${carried[$role]}"
     fi
   done
-  step_plan+=("      the cron of ${caller[sweep]}:$sched_line")
+  step_plan+=("      the cron of ${caller[sweep]}: ${sched_line#  }")
   [ -z "${caller[refs-not-closing]:-}" ] ||
     step_plan+=("      the runs-on of ${caller[refs-not-closing]}")
   for f in "${step_delete_files[@]}"; do
     step_plan+=("    delete $f — its job is in $hk now (its comments are not carried)")
   done
+  step_plan+=(
+    "    $hk starts with its \`# category:\` line. Your other workflows take"
+    "    theirs by hand — $GUIDE_NAME § \"Workflow categories\" — because"
+    "    which kind a workflow of your own is, is yours to say."
+  )
 }
 
 # flow_scalar VALUE — VALUE encoded so it can be written INSIDE a single-line

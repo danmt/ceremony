@@ -83,7 +83,9 @@ jobs:
   refs-not-closing:
     # On every PR event, never skipped there: a skipped check reads as
     # passing, so a label event must not stand in for a red guard. It reads
-    # the closing-issue graph through the API and checks out nothing.
+    # the closing-issue graph through the API; the dogfood checks out the
+    # base branch only, to run the action from it (consumers check out
+    # nothing).
     if: github.event_name == 'pull_request_target'
     permissions:
       contents: read

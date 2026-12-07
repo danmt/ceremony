@@ -967,7 +967,11 @@ closing-issue graph through the API and checks out nothing, so the
 privileged token never meets PR code. The sweep grades it toward
 `blocker:ci-red` although it sits in the label machinery's own workflow —
 `pr_workflow_graded`, whose default is `refs-not-closing`, names it — and
-the rest of that workflow stays out of the grade as before.
+the rest of that workflow stays out of the grade. For the label machinery
+that is as before; for `ci-rerun / service` it is new: in its own file a
+red servicing run counted toward `blocker:ci-red`, and in this one it
+reports on the Actions tab and in the servicing comment instead, because no
+edit to the PR can fix it.
 
 **Bursts collapse, by kind.** Each PR and each issue has its concurrency
 groups, and a newer event cancels the older run still in the same group.
@@ -1037,10 +1041,14 @@ at the crossed tag, carries over your runner routing (each reusable call's
 callers, and moves every other ceremony ref. It refuses whenever it cannot
 read one of the four files unambiguously — a `housekeeping.yml` already in
 the tree, a job, trigger, `if:`, `env:`, `concurrency:` or `steps:` of your
-own in one of them, an `on:` list other than the stub's, a `with:` it cannot
+own in one of them, an `on:` surface other than the stub's (a `branches:` or
+`paths:` filter included), a guard caller whose job is not the one
+`refs-not-closing` job, a `with:` it cannot
 read, a second schedule — and a refusal leaves the tree byte-identical.
 Comments in the deleted files go with them; the war stories that matter are
-in the stub's own.
+in the stub's own. The command stamps the `# category:` line on the file it
+writes; your other workflows take theirs by hand, from the table in
+[Workflow categories](#workflow-categories).
 
 ## Labels automation
 
@@ -1065,7 +1073,7 @@ together at the same pin:
   as fake red CI that GitHub refuses to rerun (crew#250: `gh run rerun`
   and its `--failed`/`--job` forms all decline a queue-displaced run).
   Behind its own caller, a displaced sweep cancels on the
-  Actions tab, attached to no PR; PR checks show `scope` and the green
+  Actions tab, attached to no PR; of the labels jobs, PR checks show `scope` and the green
   `trigger` only. **Two jobs since `0.7.7`** (#506): a `bootstrap` job that
   upserts the taxonomy and does nothing else, and the `reconcile` sweep
   above. They carry separate concurrency groups, so a bootstrap press waits
