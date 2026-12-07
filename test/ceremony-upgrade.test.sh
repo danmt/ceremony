@@ -1569,6 +1569,40 @@ check "the sequence-indent fixture carries the list at key indent" 0 "    - uses
 hk_refuses "a list at its key's own indent is refused by that name" \
   "a list under steps: at the indent of the key itself" hk-seqindent
 
+# Review round 5: the remaining refusals, one row each, so none of them can
+# turn into a silent pass or a silent exit unnoticed.
+hk_consumer hk-rerunon
+sed -i 's|^    types: \[labeled\]$|    types: [labeled, unlabeled]|' "$TMP/hk-rerunon/.github/workflows/ci-rerun.yml"
+hk_refuses "a ci-rerun caller with other triggers is a refusal" "the surface the ci-rerun job is routed on" hk-rerunon
+hk_consumer hk-norunson
+sed -i '/^    runs-on: >-$/,/^      ) }}$/d' "$TMP/hk-norunson/.github/workflows/refs-guard.yml"
+check_absent "the no-runs-on fixture has no runs-on" 0 "runs-on" \
+  cat "$TMP/hk-norunson/.github/workflows/refs-guard.yml"
+hk_refuses "a guard job with no runs-on is a refusal" "guard job has no \`runs-on:\` to carry" hk-norunson
+hk_consumer hk-block
+sed -i 's|^      auto_merge: squash$|      auto_merge: >-\n        squash|' "$TMP/hk-block/.github/workflows/labels-sweep.yml"
+hk_refuses "a block-scalar with: value is a refusal" "a with: value written as a block scalar" hk-block
+hk_consumer hk-nested
+sed -i 's|^      runner: \${{ vars.LANE_TRUSTED \(.*\)$|      runner: ${{ vars.LANE_TRUSTED \1\n    secrets:\n      token: x|' \
+  "$TMP/hk-nested/.github/workflows/labels.yml"
+hk_refuses "a job key of its own with a nested value is a refusal" "a nested value under secrets:" hk-nested
+hk_consumer hk-twoguards
+cp "$TMP/hk-twoguards/.github/workflows/refs-guard.yml" "$TMP/hk-twoguards/.github/workflows/refs-guard-2.yml"
+hk_refuses "two files carrying only the guard are a refusal" "Two files carry nothing but the refs guard" hk-twoguards
+hk_consumer hk-cisw
+sed -i "s|^    with: { runner: '\"ubuntu-22.04\"' }\$|    with: { runner: '\"ubuntu-22.04\"', sweep_workflow: x.yml }|" \
+  "$TMP/hk-cisw/.github/workflows/ci-rerun.yml"
+hk_refuses "a routing input on a caller that has none is a refusal" "which the ci-rerun reusable does not take" hk-cisw
+hk_consumer hk-badkey
+sed -i 's|^      auto_merge: squash$|      "auto merge": squash|' "$TMP/hk-badkey/.github/workflows/labels-sweep.yml"
+hk_refuses "a with: key the step cannot carry is a refusal" "has a key the step cannot carry: auto merge" hk-badkey
+hk_consumer hk-notmap
+sed -i 's|^  ci-rerun:$|  ci-rerun: x|' "$TMP/hk-notmap/.github/workflows/ci-rerun.yml"
+hk_refuses "a job that is not a block mapping is a refusal" "is not a block mapping" hk-notmap
+hk_consumer hk-notkv
+sed -i 's|^      auto_merge: squash$|      auto_merge|' "$TMP/hk-notkv/.github/workflows/labels-sweep.yml"
+hk_refuses "a with: line that is not key: value is a refusal" "a with: entry that is not one key: value line" hk-notkv
+
 hk_consumer hk-only-guard
 rm "$TMP/hk-only-guard/.github/workflows/"{labels,labels-sweep,ci-rerun}.yml
 hk_refuses "a guard caller with no labels automation is a refusal" \

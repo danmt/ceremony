@@ -170,6 +170,10 @@ expect "a graded name is matched whole, never as a prefix" SUCCESS \
   "$(rollup "[$(run_ a SUCCESS),$(hk_ refs-not-closing-x FAILURE)]" | checks_state)"
 expect "a newer green guard run supersedes its red one" SUCCESS \
   "$(rollup "[$(hk_ refs-not-closing FAILURE 2026-07-20T15:00:00Z),$(hk_ refs-not-closing SUCCESS 2026-07-20T15:05:00Z)]" | checks_state)"
+expect "a newer SKIPPED guard entry never stands in for the red one" FAILURE \
+  "$(rollup "[$(run_ a SUCCESS),$(hk_ refs-not-closing FAILURE 2026-07-20T15:00:00Z),$(hk_ refs-not-closing SKIPPED 2026-07-20T16:00:00Z)]" | checks_state)"
+expect "...and a lone skipped guard is no verdict at all" SUCCESS \
+  "$(rollup "[$(run_ a SUCCESS),$(hk_ refs-not-closing SKIPPED)]" | checks_state)"
 SELF_GRADED=""
 expect "with nothing graded the guard leaves with its workflow, as before #644" SUCCESS \
   "$(rollup "[$(run_ a SUCCESS),$(hk_ refs-not-closing FAILURE)]" | checks_state)"

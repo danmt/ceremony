@@ -72,6 +72,9 @@ on:
           caller runs the refs guard as a job of the same workflow as the
           label machinery; its verdict is about the PR, so it must keep
           counting. A name that is not in that workflow changes nothing.
+          Names are whole check names, so one with a blank — a reusable
+          call's `caller / called` — cannot be listed; a skipped entry of a
+          listed name is never graded.
         type: string
         required: false
         default: refs-not-closing

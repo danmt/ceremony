@@ -135,8 +135,13 @@ checks_state() { # rollup JSON on stdin → SUCCESS | FAILURE | PENDING | NONE |
     # survive as an all-cancelled context that still classifies FAILURE.
     | [ (.statusCheckRollup // [])[]
         | select($self == "" or (.workflowName // "") != $self
-                 or ((.name // .context // "") as $n
-                     | $graded | split(" ") | map(select(. != "")) | index($n) != null))
+                 or (((.name // .context // "") as $n
+                      | $graded | split(" ") | map(select(. != "")) | index($n) != null)
+                     # A graded entry the run SKIPPED is no verdict: its job
+                     # was routed away (a run on a commit that is also a PR
+                     # head, an added trigger), and as the newest entry it
+                     # would stand in for a red guard as passing.
+                     and (((.conclusion // .state // "") | ascii_upcase) != "SKIPPED")))
         | { ctx: [.workflowName // "", .name // .context // ""],
             at:  ([.startedAt, .createdAt, .completedAt]
                   | map(select(type == "string" and . != ""

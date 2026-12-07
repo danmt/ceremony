@@ -951,8 +951,9 @@ four files made it three runs.
 `sweep / reconcile` and `refs-not-closing`. A job its event does not
 route to shows as skipped under its bare job id — `sweep` and `ci-rerun` on
 most PR runs, `labels` on a body edit, `refs-not-closing` on a scheduled
-run on the default branch; the sweep never grades its own workflow's
-skipped entries, and none of them stands in for a check that ran. Keep the job ids as shown — a
+run on the default branch. The sweep grades none of its own workflow's
+skipped entries — not even a skipped `refs-not-closing` — so none of them
+stands in for a check that ran. Keep the job ids as shown — a
 check's name is its caller job id, then the called job's. What changes is
 the workflow they sit in, so a reader that keys on the workflow name as well
 as the check name reads them under `housekeeping` from this tag on.
@@ -1034,8 +1035,12 @@ one PR's body for a closing keyword by hand; every PR after it is guarded
 by the new job. The labels jobs are unaffected: the base branch's
 `labels.yml` still runs for it. A repo whose branch protection requires
 `refs-not-closing` sees that PR wait on it as "Expected" forever: an
-admin merges it past the rule, after the hand check.
-
+admin merges it past the rule, after the hand check. On a PR open across
+the move, a red verdict of the old guard workflow stays in that
+workflow's own context, which the new guard never replaces: it clears on
+a push, or on a rerun of the old run from the Actions tab. And the old `labels` workflow's runs on such a PR's head are graded
+again, since the sweep now excludes `housekeeping` instead; a red one
+among them clears the same way.
 **[`ceremony-upgrade`](#ceremony-upgrade--the-bump-run-for-you) performs
 this migration for you**: it writes `housekeeping.yml` from the stub above
 at the crossed tag, carries over your runner routing (each reusable call's
@@ -1074,7 +1079,8 @@ together at the same pin:
   rode a `pull_request_target` run and the ❌ landed on that PR's checks
   as fake red CI that GitHub refuses to rerun (crew#250: `gh run rerun`
   and its `--failed`/`--job` forms all decline a queue-displaced run).
-  Behind its own caller, a displaced sweep cancels on the
+  Behind its own run — from `0.7.14` a dispatched run of the housekeeping
+  caller — a displaced sweep cancels on the
   Actions tab, attached to no PR; of the labels jobs, PR checks show `scope` and the green
   `trigger` only. **Two jobs since `0.7.7`** (#506): a `bootstrap` job that
   upserts the taxonomy and does nothing else, and the `reconcile` sweep
