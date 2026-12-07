@@ -1,3 +1,4 @@
+# category: housekeeping
 name: labels
 # Reusable half of the labels automation. Triggers and permissions live in
 # the caller; docs/CONSUMERS.md carries the complete caller stub.
@@ -44,10 +45,10 @@ on:
       sweep_workflow:
         description: >-
           Filename of the consumer's sweep caller — the workflow that
-          calls labels-sweep.yml (docs/CONSUMERS.md carries the stub).
-          The trigger job dispatches it by this name. Override it only
-          when the caller file is not named labels-sweep.yml (ceremony's
-          own dogfood names it self-labels-sweep.yml).
+          calls labels-sweep.yml. The trigger job dispatches it by this
+          name. Since #644 that is the housekeeping caller itself, which
+          passes `housekeeping.yml` (docs/CONSUMERS.md carries the stub);
+          the default serves a caller still on the four-file layout.
         type: string
         required: false
         default: labels-sweep.yml
@@ -121,7 +122,10 @@ jobs:
     # bootstrap fires solely on a manual dispatch of the sweep caller
     # (whose input defaults to "yes"). Excluding workflow_dispatch here
     # would instead make a dispatched labels caller do nothing at all —
-    # a silent no-op run is worse than a redundant sweep.
+    # a silent no-op run is worse than a redundant sweep. That holds for a
+    # caller that is not also the sweep's: the one housekeeping caller (#644)
+    # dispatches ITSELF, so it routes this job away from workflow_dispatch —
+    # a dispatched run calling the trigger would dispatch again, forever.
     #
     # LOUD on failure — never `|| true`: a red trigger is the
     # misconfiguration alarm. A consumer that bumps the pin without adding

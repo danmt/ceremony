@@ -154,6 +154,35 @@ expect "an empty SELF_WORKFLOW filters nothing — the same rollup still blocks"
   "$(rollup "[$(run_ a SUCCESS),$(run_ b SUCCESS),\
               $(rec_ CANCELLED 2026-08-01T15:17:56Z 2026-08-01T15:17:59Z)]" | checks_state)"
 
+# -- SELF_GRADED (#644): the housekeeping caller carries the refs guard as a
+#    job of the label machinery's own workflow. The exclusion must keep that
+#    one verdict and still drop the machinery's runs around it.
+hk_() { jq -n --arg n "$1" --arg o "$2" --arg t "${3:-2026-07-20T15:00:00Z}" \
+  '{__typename:"CheckRun", workflowName:"housekeeping", name:$n,
+    conclusion:$o, startedAt:$t, completedAt:$t}'; }
+SELF_WORKFLOW="housekeeping"
+SELF_GRADED="refs-not-closing"
+expect "a red guard in the self workflow still blocks when it is graded" FAILURE \
+  "$(rollup "[$(run_ a SUCCESS),$(hk_ refs-not-closing FAILURE),$(hk_ 'labels / scope' SUCCESS)]" | checks_state)"
+expect "...while the machinery's own cancelled run beside it is still no verdict" SUCCESS \
+  "$(rollup "[$(run_ a SUCCESS),$(hk_ refs-not-closing SUCCESS),$(hk_ 'labels / trigger' CANCELLED)]" | checks_state)"
+expect "a graded name is matched whole, never as a prefix" SUCCESS \
+  "$(rollup "[$(run_ a SUCCESS),$(hk_ refs-not-closing-x FAILURE)]" | checks_state)"
+expect "a newer green guard run supersedes its red one" SUCCESS \
+  "$(rollup "[$(hk_ refs-not-closing FAILURE 2026-07-20T15:00:00Z),$(hk_ refs-not-closing SUCCESS 2026-07-20T15:05:00Z)]" | checks_state)"
+expect "a newer SKIPPED guard entry never stands in for the red one" FAILURE \
+  "$(rollup "[$(run_ a SUCCESS),$(hk_ refs-not-closing FAILURE 2026-07-20T15:00:00Z),$(hk_ refs-not-closing SKIPPED 2026-07-20T16:00:00Z)]" | checks_state)"
+expect "...and a lone skipped guard is no verdict at all" SUCCESS \
+  "$(rollup "[$(run_ a SUCCESS),$(hk_ refs-not-closing SKIPPED)]" | checks_state)"
+SELF_GRADED=""
+expect "with nothing graded the guard leaves with its workflow, as before #644" SUCCESS \
+  "$(rollup "[$(run_ a SUCCESS),$(hk_ refs-not-closing FAILURE)]" | checks_state)"
+SELF_GRADED="  refs-not-closing   other "
+expect "blank runs in SELF_GRADED are separators, not names" FAILURE \
+  "$(rollup "[$(hk_ refs-not-closing FAILURE)]" | checks_state)"
+SELF_GRADED=""
+SELF_WORKFLOW=""
+
 # -- a run still IN FLIGHT. `run_()` cannot express this: it always carries a
 #    real completedAt, which is exactly why the supersede rule shipped dating
 #    runs by completion and nothing caught it. Both spellings of "no

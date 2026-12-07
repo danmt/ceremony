@@ -1,3 +1,4 @@
+# category: housekeeping
 name: labels-sweep
 # Reusable sweep half of the labels automation — the reconcile + issueflow
 # jobs that rode labels.yml until #209. Triggers and permissions live in the
@@ -64,6 +65,19 @@ on:
         type: string
         required: false
         default: labels
+      pr_workflow_graded:
+        description: >-
+          Blank-separated check names inside the pr_workflow_name workflow
+          that ARE graded toward blocker:ci-red (#644). The housekeeping
+          caller runs the refs guard as a job of the same workflow as the
+          label machinery; its verdict is about the PR, so it must keep
+          counting. A name that is not in that workflow changes nothing.
+          Names are whole check names, so one with a blank — a reusable
+          call's `caller / called` — cannot be listed; a skipped entry of a
+          listed name is never graded.
+        type: string
+        required: false
+        default: refs-not-closing
       auto_merge:
         description: >-
           Auto-merge verdict mode: off, merge, squash, or rebase. Off means
@@ -254,6 +268,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           SELF_WORKFLOW: ${{ inputs.pr_workflow_name }}
+          SELF_GRADED: ${{ inputs.pr_workflow_graded }}
       - name: reconcile state + stale (dogfood — the workspace IS ceremony)
         if: github.repository == 'heavy-duty/ceremony'
         uses: ./actions/labels-reconcile
@@ -267,15 +282,18 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           SELF_WORKFLOW: ${{ inputs.pr_workflow_name }}
+          SELF_GRADED: ${{ inputs.pr_workflow_graded }}
       - name: reconcile issue flow
         if: github.repository != 'heavy-duty/ceremony'
         uses: ./.ceremony-src/actions/issueflow-reconcile
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
+          SELF_GRADED: ${{ inputs.pr_workflow_graded }}
       - name: reconcile issue flow (dogfood — the workspace IS ceremony)
         if: github.repository == 'heavy-duty/ceremony'
         uses: ./actions/issueflow-reconcile
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
+          SELF_GRADED: ${{ inputs.pr_workflow_graded }}

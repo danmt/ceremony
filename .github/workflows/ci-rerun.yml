@@ -1,3 +1,4 @@
+# category: housekeeping
 name: ci-rerun
 # Reusable half of the rerun servicing (#424). Triggers and permissions live in
 # the caller; docs/CONSUMERS.md carries the complete caller stub.

@@ -19,7 +19,12 @@ trap 'rm -rf "$TMP"' EXIT
 
 ACTION="$ROOT/actions/ci-rerun/ci-rerun.sh"
 WORKFLOW="$ROOT/.github/workflows/ci-rerun.yml"
-CALLER="$ROOT/.github/workflows/self-ci-rerun.yml"
+# The servicing is the ci-rerun job of the one housekeeping caller (#644).
+CALLER="$ROOT/.github/workflows/self-housekeeping.yml"
+# caller_job FILE — the ci-rerun job's own block in a housekeeping caller.
+caller_job() {
+  awk '/^  ci-rerun:$/ { f = 1; print; next } f && /^  [a-z]/ { exit } f' "$1"
+}
 
 # --- gate 1's roster: who may spend this credential ------------------------
 
@@ -555,12 +560,14 @@ check "isolation: the job grants actions, pull-requests and contents: read" 0 ""
 actions:write
 pull-requests:write"
     [ "$got" = "$want" ] || { printf "%s\n" "$got"; exit 1; }' _ "$WORKFLOW"
-check "isolation: the caller grants no more than the job uses" 0 "" \
-  bash -c 'got="$(sed -n "/^permissions:/,/^jobs:/p" "$1" | grep -E "^  [a-z-]+:" | sed "s/ *#.*//" | tr -d " ")"
+check "isolation: the caller job grants no more than the job uses" 0 "" \
+  bash -c 'got="$(sed -n "/^    permissions:/,/^    [a-z]/p" "$1" | grep -E "^      [a-z-]+:" | sed "s/ *#.*//" | tr -d " ")"
     want="contents:read
 actions:write
 pull-requests:write"
-    [ "$got" = "$want" ] || { printf "%s\n" "$got"; exit 1; }' _ "$CALLER"
+    [ "$got" = "$want" ] || { printf "%s\n" "$got"; exit 1; }' _ <(caller_job "$CALLER")
+check "isolation: the housekeeping caller grants nothing at the top" 0 "permissions: {}" \
+  grep -x "permissions: {}" "$CALLER"
 check "isolation: nothing here can write contents" 0 "" \
   bash -c 'grep -nE "contents: *write|id-token|packages: *write" "$1" "$2" && exit 1; exit 0' \
   _ "$WORKFLOW" "$CALLER"
@@ -568,10 +575,16 @@ check "isolation: nothing here can write contents" 0 "" \
 # D5: no cadence. A sweep that re-attempted a refused rerun turns one bad state
 # into a loop against the API — #109's `edited` runs and #110's draft runs, 75
 # of 76 and 57% of them buying nothing.
-check "cadence: neither workflow carries a schedule" 0 "" \
-  bash -c 'grep -nE "^\s*schedule:|cron:" "$1" "$2" && exit 1; exit 0' _ "$WORKFLOW" "$CALLER"
-check "cadence: the caller triggers on labeled and nothing else" 0 "types: [labeled]" \
-  grep -h "types:" "$CALLER"
+# The housekeeping caller carries the sweep's cron, so the property is the
+# job's routing: the schedule and every event but a rerun-owed label skip it.
+check "cadence: the reusable carries no schedule" 0 "" \
+  bash -c 'grep -nE "^\s*schedule:|cron:" "$1" && exit 1; exit 0' _ "$WORKFLOW"
+check "cadence: the caller job runs on a rerun-owed label and nothing else" 0 \
+  "    if: github.event_name == 'pull_request_target' && github.event.action == 'labeled' && github.event.label.name == 'rerun-owed'" \
+  caller_job "$CALLER"
+check "cadence: a rerun-owed run gets a group no later event cancels" 0 \
+  "github.event.action == 'labeled' && github.event.label.name == 'rerun-owed' && format('rerun-{0}', github.run_id)" \
+  grep -F "group: housekeeping-" "$CALLER"
 check "cadence: the action retries nothing" 0 "" \
   bash -c 'grep -nE "^\s*(sleep|until |while .*(retry|attempt))" "$1" && exit 1; exit 0' _ "$ACTION"
 

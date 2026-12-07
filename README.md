@@ -19,6 +19,8 @@ that keep a release honest — is the operator-facing half, and the runbook
 below is its documentation. The **label and issue-flow machine** —
 [`labels.yml`](.github/workflows/labels.yml) and its detached sweep half
 [`labels-sweep.yml`](.github/workflows/labels-sweep.yml) (split in #209),
+called with rerun servicing and the refs guard from one housekeeping caller
+(#644),
 driving [`labels-scope`](actions/labels-scope/),
 [`labels-reconcile`](actions/labels-reconcile/) and
 [`issueflow-reconcile`](actions/issueflow-reconcile/) — converges PR state
@@ -205,9 +207,9 @@ reusable-workflow references that are not full commit SHAs with readable
 version comments (#399), and [`runner-lanes`](actions/runner-lanes/), which
 holds untrusted-lane jobs to read-only tokens with no secrets and deploy-lane
 jobs to bare `run:` steps (#640) — plus
-[`refs-not-closing`](actions/refs-not-closing/) in its
-own [`refs-guard.yml`](.github/workflows/refs-guard.yml) caller, because
-body edits are load-bearing there (#200, #218), and
+[`refs-not-closing`](actions/refs-not-closing/) as a job of the
+[housekeeping caller](.github/workflows/self-housekeeping.yml), woken by body
+edits because they are load-bearing there (#200, #218), and
 [`docs-sync`](actions/docs-sync/) once the repo adopts the agent team flow.
 The exact steps and their pin-availability rules are in
 [docs/CONSUMERS.md](docs/CONSUMERS.md).

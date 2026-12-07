@@ -1,3 +1,4 @@
+# category: test
 name: CI
 
 on:
@@ -31,6 +32,10 @@ jobs:
         # The pin rules (issue #9; #1 D3): a stale CEREMONY_SELF_REF fails
         # CI here, not a consumer's release.
         run: bash .github/scripts/self-ref-check.sh
+      - name: Workflow categories
+        # Readers classify runs by each workflow's first line (#644), so a
+        # workflow or a guide stub without one fails here.
+        run: bash .github/scripts/category-check.sh
       - name: Documentation availability markers
         # Five stale markers survived the tags that shipped their machinery
         # (#221); #238 makes the release candidate reject that drift.
@@ -49,6 +54,9 @@ jobs:
           # Same contract for the yq-backed labeler.yml parse cases
           # (#130): yq is preinstalled on ubuntu-latest, optional locally.
           CEREMONY_REQUIRE_YQ: 1
+          # And for the housekeeping stub's actionlint case (#644): the step
+          # above installs actionlint, so a skip here is a failure.
+          CEREMONY_REQUIRE_ACTIONLINT: 1
         run: bash test/run.sh
 
   # The release exercise (issue #9's scratch caller) on every PR, so the

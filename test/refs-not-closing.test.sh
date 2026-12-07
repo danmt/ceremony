@@ -11,7 +11,13 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SCRIPT="$ROOT/actions/refs-not-closing/refs-not-closing.sh"
 ACTION="$ROOT/actions/refs-not-closing/action.yml"
 ENTRYPOINT="$ROOT/actions/refs-not-closing/run.sh"
-WORKFLOW="$ROOT/.github/workflows/refs-guard.yml"
+# The guard is the refs-not-closing job of the one housekeeping caller (#644).
+WORKFLOW="$ROOT/.github/workflows/self-housekeeping.yml"
+STUB="$ROOT/docs/CONSUMERS.md"
+# guard_job FILE — the refs-not-closing job's own block, wherever it sits.
+guard_job() {
+  awk '/^  refs-not-closing:$/ { f = 1; print; next } f && /^  [a-z]/ { exit } f && /^```/ { exit } f' "$1"
+}
 BUILDER="$ROOT/BUILDER.md"
 REVIEWER="$ROOT/REVIEWER.md"
 
@@ -366,12 +372,32 @@ check "action performs exactly one GraphQL read" 0 "1" \
 check "composite delegates to the tested entrypoint" 0 "run.sh" \
   grep -F "run: bash \"\$GITHUB_ACTION_PATH/run.sh\"" "$ACTION"
 
-check "workflow wakes on body edits" 0 "types: [opened, edited, reopened, synchronize]" \
-  grep -F "types: [opened, edited, reopened, synchronize]" "$WORKFLOW"
-check "workflow is pull_request-only" 1 "" \
-  grep -E '^  (push|pull_request_target|workflow_dispatch|schedule|issue_comment):' \
-  "$WORKFLOW"
-check "workflow grants read-only pull request access" 0 "pull-requests: read" \
-  grep -F "pull-requests: read" "$WORKFLOW"
+# Body edits wake it (#200 gained its closing keyword in an edit, with no
+# push), and so does every other PR event: a skipped check reads as passing,
+# so the guard must never be the job a PR event skips.
+for file in "$WORKFLOW" "$STUB"; do
+  where="${file##*/}"
+  for t in opened edited reopened synchronize labeled; do
+    # shellcheck disable=SC2016 # the program runs in the nested shell or awk, not here
+    check "$where: the guard's trigger list carries $t" 0 "" \
+      bash -c 'awk "\$1 == \"pull_request_target:\" && NF == 1 {f=1; next} f && /types: /{print; exit}" "$1" | grep -qw "$2"' _ "$file" "$t"
+  done
+  check "$where: the guard runs on every PR event" 0 \
+    "    if: github.event_name == 'pull_request_target'" guard_job "$file"
+  # shellcheck disable=SC2016 # $1 expands in the nested bash, not here
+  check "$where: the guard job grants exactly two reads" 0 "" \
+    bash -c 'got="$(sed -n "/^    permissions:/,/^    [a-z]/p" "$1" | grep -E "^      [a-z-]+:" | tr -d " ")"
+      [ "$got" = "contents:read
+pull-requests:read" ] || { printf "%s\n" "$got"; exit 1; }' _ <(guard_job "$file")
+done
+# Under pull_request_target the token is the base repository's: the job must
+# never check out or run the head. The consumer form checks out nothing.
+# shellcheck disable=SC2016 # the program runs in the nested shell or awk, not here
+check "the stub's guard checks out nothing" 1 "" \
+  bash -c 'guard_job() { awk "/^  refs-not-closing:\$/ {f=1; print; next} f && /^  [a-z]/ {exit} f && /^\`\`\`/ {exit} f" "$1"; }
+    guard_job "$1" | grep -E "actions/checkout|ref:"' _ "$STUB"
+# shellcheck disable=SC2016 # the program runs in the nested shell or awk, not here
+check "the self guard never checks out the head" 0 "" \
+  bash -c 'grep -vE "^\s*#" "$1" | grep -nE "head\.(sha|ref)|pull_request\.head" && exit 1; exit 0' _ "$WORKFLOW"
 
 summary

@@ -163,7 +163,7 @@ types_in_sync() { # $1 = trigger key, $2 = caller, $3 = stub → 0 when both lis
   a="$(event_types "$2" "$1")" b="$(event_types "$3" "$1")"
   [ -n "$a" ] && [ "$a" = "$b" ]
 }
-CALLER="$ROOT/.github/workflows/self-labels.yml"
+CALLER="$ROOT/.github/workflows/self-housekeeping.yml"
 STUB="$ROOT/docs/CONSUMERS.md"
 # event_types anchors on the bare trigger key (NF == 1), so it reads the real
 # types line even though the #199 comments name pull_request_target: and

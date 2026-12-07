@@ -78,7 +78,18 @@ checks_state() { # rollup JSON on stdin → SUCCESS | FAILURE | PENDING | NONE |
   # Actions tab instead of as blocker:ci-red, which is right because no PR
   # edit can fix the label machinery. An empty $self filters nothing — the
   # exclusion must never widen into dropping entries on a guess.
-  jq -r --arg self "$SELF_WORKFLOW" '
+  #
+  # SELF_GRADED narrows that exclusion, never widens it (#644): blank-separated
+  # check names that belong to $SELF_WORKFLOW and are graded anyway. The one
+  # housekeeping caller carries the refs guard as a job of the same workflow
+  # as the label machinery, and the guard is a real verdict about the PR —
+  # dropping it with its neighbours would let a red guard hand a PR to a human.
+  # A name listed here gets no #208 protection, so list only jobs that never
+  # queue in a repo-global group. The guard qualifies: a newer event on the
+  # same PR may cancel its run, but that newer run carries the guard again at
+  # the same head, so a cancelled guard always has a live sibling and the
+  # #139 carve-out drops it.
+  jq -r --arg self "$SELF_WORKFLOW" --arg graded "${SELF_GRADED:-}" '
     if (has("statusCheckRollup") | not) then "UNREADABLE" else
 
     # NEUTRAL and SKIPPED satisfy branch protection — a skipped required check
@@ -123,7 +134,14 @@ checks_state() { # rollup JSON on stdin → SUCCESS | FAILURE | PENDING | NONE |
     # BEFORE the group_by — a self-only context must vanish entirely, never
     # survive as an all-cancelled context that still classifies FAILURE.
     | [ (.statusCheckRollup // [])[]
-        | select($self == "" or (.workflowName // "") != $self)
+        | select($self == "" or (.workflowName // "") != $self
+                 or (((.name // .context // "") as $n
+                      | $graded | split(" ") | map(select(. != "")) | index($n) != null)
+                     # A graded entry the run SKIPPED is no verdict: its job
+                     # was routed away (a run on a commit that is also a PR
+                     # head, an added trigger), and as the newest entry it
+                     # would stand in for a red guard as passing.
+                     and (((.conclusion // .state // "") | ascii_upcase) != "SKIPPED")))
         | { ctx: [.workflowName // "", .name // .context // ""],
             at:  ([.startedAt, .createdAt, .completedAt]
                   | map(select(type == "string" and . != ""

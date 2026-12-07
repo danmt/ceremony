@@ -1,0 +1,98 @@
+# category: housekeeping
+# Ceremony's own housekeeping caller — the dogfood of the stub in
+# docs/CONSUMERS.md, wearing the local-`uses:` deviation of every self-*
+# caller: consumers must NEVER copy the local form (it rides main, unpinned —
+# correct only for the repo that IS the source). Consumers write
+#   uses: heavy-duty/ceremony/.github/workflows/<file>@<pinned-tag>
+# and test/housekeeping.test.sh holds this file to that stub.
+name: housekeeping
+# The one bookkeeping caller (#644): the labels automation, the sweep, rerun
+# servicing and the refs guard, routed by event so one event makes one run.
+# The trigger job still wakes the sweep with a dispatch of THIS file, which
+# is a second run on purpose: a sweep displaced in its shared queue then
+# cancels on the Actions tab, attached to no PR (#209).
+on:
+  pull_request_target:
+    # Fork PRs: the head/draft/review facts state:* derives from. labeled and
+    # unlabeled are the handoff wake; synchronize re-derives on every push;
+    # review_requested/review_request_removed clear blocker:unrequested;
+    # edited wakes the refs guard alone, because a closing keyword can arrive
+    # in a body edit with no push (#218).
+    types: [opened, reopened, ready_for_review, converted_to_draft, synchronize, labeled, unlabeled, review_requested, review_request_removed, edited]
+  issues:
+    # The actions carrying a queue-state change the hourly cron cannot wait
+    # one cadence for (#199).
+    types: [opened, closed, edited, reopened]
+  # The sweep's cadence, which the consumer owns (#203). Hourly is the cron's
+  # floor for the four transitions no event carries; do not delete it.
+  schedule: [{cron: "0 * * * *"}]
+  # A manual full-board sweep; a bare dispatch also bootstraps the taxonomy.
+  # The trigger job dispatches with bootstrap=no, so the input is part of the
+  # contract: a dispatch naming an undeclared input is refused.
+  workflow_dispatch:
+    inputs:
+      bootstrap:
+        description: Bootstrap the label taxonomy before sweeping
+        type: choice
+        options: ["yes", "no"]
+        default: "yes"
+# Every job names its own grant, so no job holds another's.
+permissions: {}
+# A burst of events on one PR or issue collapses to its newest run of the
+# same kind, and never across kinds: a push or open (which derives scope:*),
+# a label or review event (the handoff wake), and a body edit (the guard
+# alone) each queue apart, so no event cancels work its own run would not
+# redo. A rerun-owed label gets a group of its own and is never cancelled:
+# its servicing acts once, and a cancelled one leaves the label forever.
+# Sweeps never cancel here; they serialize in the sweep's own queue.
+concurrency:
+  group: housekeeping-${{ github.event.pull_request.number || github.event.issue.number || github.run_id }}-${{ github.event_name != 'pull_request_target' && github.event_name || github.event.action == 'labeled' && github.event.label.name == 'rerun-owed' && format('rerun-{0}', github.run_id) || contains(fromJSON('["opened","reopened","synchronize","ready_for_review","converted_to_draft"]'), github.event.action) && 'scope' || github.event.action == 'edited' && 'edited' || 'label' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request_target' || github.event_name == 'issues' }}
+jobs:
+  labels:
+    if: github.event_name == 'issues' || (github.event_name == 'pull_request_target' && github.event.action != 'edited')
+    permissions:
+      contents: read
+      checks: read          # mergeability/check-rollup read for PR state
+      statuses: read        # commit-status rollup read for PR state
+      actions: write        # the trigger job's dispatch of this file's sweep
+      issues: write
+      pull-requests: write
+    uses: ./.github/workflows/labels.yml
+    with:
+      sweep_workflow: self-housekeeping.yml
+  ci-rerun:
+    if: github.event_name == 'pull_request_target' && github.event.action == 'labeled' && github.event.label.name == 'rerun-owed'
+    permissions:
+      contents: read        # .github/labels.conf (the fleet roster) — never the head
+      actions: write        # the rerun no fork PR author can start
+      pull-requests: write  # remove rerun-owed, post the outcome
+    uses: ./.github/workflows/ci-rerun.yml
+  sweep:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    permissions:
+      contents: read
+      checks: read          # mergeability/check-rollup read for PR state
+      statuses: read        # commit-status rollup read for PR state
+      actions: read         # workflow-run nodes inside the check rollup — private repos do not imply it
+      issues: write
+      pull-requests: write
+    uses: ./.github/workflows/labels-sweep.yml
+    with:
+      pr_workflow_name: housekeeping
+  refs-not-closing:
+    # On every PR event, never skipped there: a skipped check reads as
+    # passing, so a label event must not stand in for a red guard. It reads
+    # the closing-issue graph through the API; the dogfood checks out the
+    # base branch only, to run the action from it (consumers check out
+    # nothing).
+    if: github.event_name == 'pull_request_target'
+    permissions:
+      contents: read
+      pull-requests: read
+    runs-on: ubuntu-latest
+    steps:
+      # The implementation under test is the base branch's: pull_request_target
+      # checks out the base, never the head.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: ./actions/refs-not-closing
