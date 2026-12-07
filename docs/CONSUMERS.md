@@ -823,9 +823,9 @@ The line is the first line of the file, exactly `# category: ` followed by
 one word from the table, and a file carries one. A file whose jobs span two
 kinds takes the kind of most of its runs: `ci.yml` is `test` even with a
 guard step in it, and the housekeeping caller is `housekeeping` though it
-carries the refs guard, whose check keeps its own name. Readers — crew, Fleet World, any dashboard — classify a
-run by this line and never by a list of file names, so a new workflow is
-classified the moment it lands. Every caller stub in this guide carries its
+carries the refs guard, whose check keeps its own name. Readers — crew,
+Fleet World, any dashboard — classify a run by this line and never by a
+list of file names, so a new workflow is classified the moment it lands. Every caller stub in this guide carries its
 line, and so does every workflow ceremony ships, reusable ones included.
 
 ## Housekeeping caller
@@ -873,14 +873,15 @@ on:
         default: "yes"
 # Every job names its own grant, so no job holds another's.
 permissions: {}
-# A burst of events on one PR or issue collapses to its newest run. A
-# rerun-owed label gets a group of its own and is never cancelled: its
-# servicing acts once, and a cancelled one leaves the label forever. A PR
-# body edit runs only the guard, so it queues apart and never cancels the
-# label work of the push before it. Sweeps never cancel here; they
-# serialize in the sweep's own queue.
+# A burst of events on one PR or issue collapses to its newest run of the
+# same kind, and never across kinds: a push or open (which derives scope:*),
+# a label or review event (the handoff wake), and a body edit (the guard
+# alone) each queue apart, so no event cancels work its own run would not
+# redo. A rerun-owed label gets a group of its own and is never cancelled:
+# its servicing acts once, and a cancelled one leaves the label forever.
+# Sweeps never cancel here; they serialize in the sweep's own queue.
 concurrency:
-  group: housekeeping-${{ github.event_name }}-${{ github.event.pull_request.number || github.event.issue.number || github.run_id }}${{ github.event.label.name == 'rerun-owed' && format('-{0}', github.run_id) || '' }}${{ github.event_name == 'pull_request_target' && github.event.action == 'edited' && '-edited' || '' }}
+  group: housekeeping-${{ github.event.pull_request.number || github.event.issue.number || github.run_id }}-${{ github.event_name != 'pull_request_target' && github.event_name || github.event.action == 'labeled' && github.event.label.name == 'rerun-owed' && format('rerun-{0}', github.run_id) || contains(fromJSON('["opened","reopened","synchronize","ready_for_review","converted_to_draft"]'), github.event.action) && 'scope' || github.event.action == 'edited' && 'edited' || 'label' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request_target' || github.event_name == 'issues' }}
 jobs:
   labels:
@@ -947,7 +948,11 @@ four files made it three runs.
 
 **The check names are the ones the four files produced**: `labels / scope`,
 `labels / trigger`, `ci-rerun / service`, `sweep / bootstrap`,
-`sweep / reconcile` and `refs-not-closing`. Keep the job ids as shown — a
+`sweep / reconcile` and `refs-not-closing`. A job its event does not
+route to shows as skipped under its bare job id — `sweep` and `ci-rerun` on
+most PR runs, `labels` on a body edit, `refs-not-closing` on a scheduled
+run on the default branch; the sweep never grades its own workflow's
+skipped entries, and none of them stands in for a check that ran. Keep the job ids as shown — a
 check's name is its caller job id, then the called job's. What changes is
 the workflow they sit in, so a reader that keys on the workflow name as well
 as the check name reads them under `housekeeping` from this tag on.
@@ -964,17 +969,20 @@ privileged token never meets PR code. The sweep grades it toward
 `pr_workflow_graded`, whose default is `refs-not-closing`, names it — and
 the rest of that workflow stays out of the grade as before.
 
-**Bursts collapse.** Each PR and each issue has one concurrency group, and a
-newer event cancels the older run still in it. The run a `rerun-owed` label
-starts is the exception: it gets a group of its own and is never cancelled,
-because its servicing acts once on one label event. A PR body edit is the
-other: its run carries the guard alone, so it queues in a group of its own
-and never cancels the label work of the push or label event before it.
-Scheduled and dispatched sweeps never cancel here; they wait in the sweep's
-own queue. A run cancelled by a newer one on the same PR leaves a cancelled
-`labels / scope` beside the newer run's verdict on the same head, as the
-per-PR `scope` job always has — never the cross-PR displacement the
-dispatched sweep exists to avoid.
+**Bursts collapse, by kind.** Each PR and each issue has its concurrency
+groups, and a newer event cancels the older run still in the same group.
+A PR's events fall in three groups that never cancel one another: the
+events that derive `scope:*` (`opened`, `reopened`, `synchronize`,
+`ready_for_review`, `converted_to_draft`), the label and review events
+that wake the handoff, and a body edit, whose run carries the guard alone.
+So a label written seconds after a push cannot take that push's `scope`
+work with it, and a cancelled run's `labels / scope` always sits beside the
+same kind of run's newer verdict on the same head, as the per-PR `scope`
+job always has — never the cross-PR displacement the dispatched sweep
+exists to avoid. The run a `rerun-owed` label starts gets a group of its
+own and is never cancelled, because its servicing acts once on one label
+event. Scheduled and dispatched sweeps never cancel here; they wait in the
+sweep's own queue.
 
 **Permissions are per job** — `permissions: {}` at the top, and each job
 names exactly the grant its four-file caller held — so the sweep never

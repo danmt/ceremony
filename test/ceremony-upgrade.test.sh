@@ -1486,6 +1486,26 @@ hk_consumer hk-doc
 sed -i '1i ---' "$TMP/hk-doc/.github/workflows/ci-rerun.yml"
 hk_refuses "a document marker is a refusal that says so" "a YAML document marker" hk-doc
 
+# A tab anywhere in a carried line is a refusal (review round 2): the reader's
+# records are tab-separated, and a value cut at the tab would still verify
+# against its own cut bytes. One row per kind of line the step carries.
+hk_consumer hk-tab-perm
+sed -i 's|^  actions: write        # the dispatch$|  actions:\twrite|' "$TMP/hk-tab-perm/.github/workflows/labels.yml"
+check "the permission-tab fixture carries the tab" 0 "actions:	write" \
+  cat "$TMP/hk-tab-perm/.github/workflows/labels.yml"
+hk_refuses "a tab inside a permission line is a refusal" "a tab character" hk-tab-perm
+hk_consumer hk-tab-with
+sed -i "s|^      runner: \${{ vars.LANE_TRUSTED \(.*\)\$|      runner:\t\${{ vars.LANE_TRUSTED \1|" \
+  "$TMP/hk-tab-with/.github/workflows/labels-sweep.yml"
+check "the with-tab fixture carries the tab" 0 "runner:	" \
+  cat "$TMP/hk-tab-with/.github/workflows/labels-sweep.yml"
+hk_refuses "a tab inside a with: value is a refusal" "a tab character" hk-tab-with
+hk_consumer hk-tab-runson
+sed -i 's|^      ) }}$|      )\t}}|' "$TMP/hk-tab-runson/.github/workflows/refs-guard.yml"
+check "the runs-on-tab fixture carries the tab" 0 ")	}}" \
+  cat "$TMP/hk-tab-runson/.github/workflows/refs-guard.yml"
+hk_refuses "a tab inside a carried runs-on is a refusal" "a tab character" hk-tab-runson
+
 hk_consumer hk-only-guard
 rm "$TMP/hk-only-guard/.github/workflows/"{labels,labels-sweep,ci-rerun}.yml
 hk_refuses "a guard caller with no labels automation is a refusal" \

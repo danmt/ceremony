@@ -583,7 +583,7 @@ check "cadence: the caller job runs on a rerun-owed label and nothing else" 0 \
   "    if: github.event_name == 'pull_request_target' && github.event.action == 'labeled' && github.event.label.name == 'rerun-owed'" \
   caller_job "$CALLER"
 check "cadence: a rerun-owed run gets a group no later event cancels" 0 \
-  "github.event.label.name == 'rerun-owed' && format('-{0}', github.run_id)" \
+  "github.event.action == 'labeled' && github.event.label.name == 'rerun-owed' && format('rerun-{0}', github.run_id)" \
   grep -F "group: housekeeping-" "$CALLER"
 check "cadence: the action retries nothing" 0 "" \
   bash -c 'grep -nE "^\s*(sleep|until |while .*(retry|attempt))" "$1" && exit 1; exit 0' _ "$ACTION"

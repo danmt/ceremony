@@ -1742,6 +1742,9 @@ hk_read() {
       if (r ~ /\r$/) { rec("ERR", NR, "a carriage return (CRLF line endings)"); next }
       if (line ~ /^[ \t]*$/) { next }
       if (line ~ /^ *\t/) { rec("ERR", NR, "a tab in the indentation"); next }
+      # The records are tab-separated, so a tab anywhere else would cut a
+      # carried value short and still verify against the cut bytes.
+      if (r ~ /\t/) { rec("ERR", NR, "a tab character, which the step cannot carry"); next }
       if (line ~ /^(---|\.\.\.)/) { rec("ERR", NR, "a YAML document marker"); next }
       if (line ~ /^[^ ]/) {
         key = line; sub(/:.*$/, "", key)

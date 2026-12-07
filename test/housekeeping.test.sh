@@ -95,9 +95,35 @@ check "actions: write is held by the labels and ci-rerun jobs only" 0 "labels: c
 check "bursts collapse per PR or issue" 0 \
   "github.event.pull_request.number || github.event.issue.number || github.run_id" \
   grep -F "group: housekeeping-" "$TMP/stub.yml"
-check "a PR body edit queues apart from the label path" 0 \
-  "github.event_name == 'pull_request_target' && github.event.action == 'edited' && '-edited' || ''" \
-  grep -F "group: housekeeping-" "$TMP/stub.yml"
+# Kinds never cancel one another (review rounds 1 and 2): the scope-bearing
+# actions, the label/review wake and a body edit each have a group, and a
+# rerun-owed label one of its own — on its labeled action only.
+group_expr() { sed -n 's/^  group: //p' "$TMP/stub.yml"; }
+check "the scope-bearing actions are one kind" 0 \
+  "contains(fromJSON('[\"opened\",\"reopened\",\"synchronize\",\"ready_for_review\",\"converted_to_draft\"]'), github.event.action) && 'scope'" \
+  group_expr
+check "a body edit is its own kind" 0 "github.event.action == 'edited' && 'edited'" group_expr
+check "label and review events are the remaining kind" 0 "|| 'label' }}" group_expr
+check "a rerun-owed label gets a group no later event shares" 0 \
+  "github.event.action == 'labeled' && github.event.label.name == 'rerun-owed' && format('rerun-{0}', github.run_id)" \
+  group_expr
+check "non-PR events are grouped by their event name" 0 \
+  "github.event_name != 'pull_request_target' && github.event_name ||" group_expr
+# Every scope-bearing action in the trigger list is in the scope kind, and
+# none of the label/review actions is: the lists cannot drift apart.
+scope_kind_matches_triggers() {
+  local types kinds t
+  types="$(awk '$1 == "pull_request_target:" && NF == 1 {f=1; next} f && /types: /{sub(/.*\[/, ""); sub(/\].*/, ""); print; exit}' "$TMP/stub.yml" | tr -d ' ' | tr ',' '\n')"
+  kinds="$(group_expr | sed -n "s/.*fromJSON('\[\([^]]*\)\]').*/\1/p" | tr -d '"' | tr ',' '\n')"
+  for t in $kinds; do
+    grep -qx "$t" <<<"$types" || { echo "scope kind names $t, which the trigger list lacks"; return 1; }
+  done
+  for t in labeled unlabeled review_requested review_request_removed edited; do
+    ! grep -qx "$t" <<<"$kinds" || { echo "$t is in the scope kind"; return 1; }
+  done
+  echo consistent
+}
+check "the scope kind and the trigger list agree" 0 "consistent" scope_kind_matches_triggers
 check "the guide says the migration PR runs no refs guard of its own" 0 \
   "The PR that makes this move runs no refs guard of its own." \
   grep -F "The PR that makes this move runs no refs guard of its own." "$GUIDE"

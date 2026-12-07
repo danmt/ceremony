@@ -38,14 +38,15 @@ on:
         default: "yes"
 # Every job names its own grant, so no job holds another's.
 permissions: {}
-# A burst of events on one PR or issue collapses to its newest run. A
-# rerun-owed label gets a group of its own and is never cancelled: its
-# servicing acts once, and a cancelled one leaves the label forever. A PR
-# body edit runs only the guard, so it queues apart and never cancels the
-# label work of the push before it. Sweeps never cancel here; they
-# serialize in the sweep's own queue.
+# A burst of events on one PR or issue collapses to its newest run of the
+# same kind, and never across kinds: a push or open (which derives scope:*),
+# a label or review event (the handoff wake), and a body edit (the guard
+# alone) each queue apart, so no event cancels work its own run would not
+# redo. A rerun-owed label gets a group of its own and is never cancelled:
+# its servicing acts once, and a cancelled one leaves the label forever.
+# Sweeps never cancel here; they serialize in the sweep's own queue.
 concurrency:
-  group: housekeeping-${{ github.event_name }}-${{ github.event.pull_request.number || github.event.issue.number || github.run_id }}${{ github.event.label.name == 'rerun-owed' && format('-{0}', github.run_id) || '' }}${{ github.event_name == 'pull_request_target' && github.event.action == 'edited' && '-edited' || '' }}
+  group: housekeeping-${{ github.event.pull_request.number || github.event.issue.number || github.run_id }}-${{ github.event_name != 'pull_request_target' && github.event_name || github.event.action == 'labeled' && github.event.label.name == 'rerun-owed' && format('rerun-{0}', github.run_id) || contains(fromJSON('["opened","reopened","synchronize","ready_for_review","converted_to_draft"]'), github.event.action) && 'scope' || github.event.action == 'edited' && 'edited' || 'label' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request_target' || github.event_name == 'issues' }}
 jobs:
   labels:
