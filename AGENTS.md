@@ -17,6 +17,7 @@ reviewer here"). That one word is your whole onboarding:
 | **triage** agent | [TRIAGE.md](TRIAGE.md) | turn discussions into buildable issues — or refuse well; you are the only door issues come through |
 | **builder** agent | [BUILDER.md](BUILDER.md) | turn one `ready` issue into an ordered chain of PRs — normally one — that meets its acceptance criteria |
 | **reviewer** agent | [REVIEWER.md](REVIEWER.md) | verdicts on PRs — approve or request-changes, converge, hand to the human |
+| **maintainer** | [MAINTAINER.md](MAINTAINER.md) | judge fit against the charter — proposals, order, `merge-approved` on converged PRs, done |
 
 Everyone, whatever the role, also reads [LABELS.md](LABELS.md) — the labels
 are the shared state machine, and misusing one lies to every other agent on
@@ -24,7 +25,8 @@ the board.
 
 **Not told a role?** Infer it from the task: asked to review a PR → reviewer;
 asked to implement an issue → builder; asked to process discussions or the
-backlog → triage. Still ambiguous → ask before acting. Do not free-lance
+backlog → triage; asked whether work or a converged PR fits the repository →
+maintainer. Still ambiguous → ask before acting. Do not free-lance
 across roles in one session: a builder reviewing its own PR, or a reviewer
 pushing fixes, breaks the separation the pipeline depends on.
 
@@ -43,7 +45,11 @@ Two rules bind every role:
   human's unless that repository's own sweep caller passes the governing
   merge toggle — `auto_merge` for ordinary PRs or `auto_merge_release` for
   release PRs, both `off` by default and set by the consumer, not ceremony —
-  at which point the reconciler presses it on that verdict.
+  at which point the reconciler presses it on that verdict. The second
+  opt-in is the maintainer's: `maintainer_merge` for ordinary PRs and
+  `maintainer_merge_release` for release PRs in `.github/labels.conf`, both
+  `off` by default, let the maintainer's `merge-approved` merge a converged
+  PR ([MAINTAINER.md](MAINTAINER.md#the-merge-approved-contract)).
 
 ## Repo specifics
 

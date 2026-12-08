@@ -27,12 +27,17 @@ check "the stub's first line is its category" 0 "# category: housekeeping" head 
 
 # The dogfood is the stub with exactly three deviations: every reusable call
 # is local and unpinned, the sweep it dispatches is its own filename, and the
-# guard runs the action from the base branch's checkout. Comments are free.
+# guards run their actions from the base branch's checkout. Comments are free.
 as_dogfood() {
   awk '
     /^      - uses: heavy-duty\/ceremony\/actions\/refs-not-closing@<pinned-tag>$/ {
       print "      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0"
       print "      - uses: ./actions/refs-not-closing"
+      next
+    }
+    /^      - uses: heavy-duty\/ceremony\/actions\/release-label@<pinned-tag>$/ {
+      print "      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0"
+      print "      - uses: ./actions/release-label"
       next
     }
     { sub(/uses: heavy-duty\/ceremony\/\.github\/workflows\//, "uses: ./.github/workflows/")
@@ -56,10 +61,12 @@ check "...and a trigger dropped from one side only goes red" 1 "" \
 # the four files' names were labels / *, ci-rerun / *, sweep / * and the bare
 # refs-not-closing. Renaming a job id renames a check readers key on.
 job_ids() { awk '/^jobs:/ { on = 1; next } on && /^  [a-z][a-z-]*:$/ { sub(/:$/, ""); sub(/^  /, ""); print }' "$1" | tr '\n' ' '; }
-check "the stub's job ids are the four files' check-name prefixes" 0 \
-  "labels ci-rerun sweep refs-not-closing " job_ids "$TMP/stub.yml"
+# release-label (#652) is the release guard's check name, the same name crew's
+# engine posts in a driver=crew repository.
+check "the stub's job ids are the four files' check-name prefixes, plus release-label" 0 \
+  "labels ci-rerun sweep refs-not-closing release-label " job_ids "$TMP/stub.yml"
 check "the dogfood's job ids are the same" 0 \
-  "labels ci-rerun sweep refs-not-closing " job_ids "$SELF"
+  "labels ci-rerun sweep refs-not-closing release-label " job_ids "$SELF"
 
 # The sweep's SELF_WORKFLOW is this file's own name, and the trigger
 # dispatches this file — the two inputs this layout fixes.

@@ -53,7 +53,7 @@ mirror, checked by the same guard.
   checklists, the caller stubs, the pin-bump procedure.
 - **Working in this repo as an agent** → [AGENTS.md](AGENTS.md) routes you
   to your role file ([TRIAGE.md](TRIAGE.md), [BUILDER.md](BUILDER.md),
-  [REVIEWER.md](REVIEWER.md)); [CONTRIBUTING.md](CONTRIBUTING.md) carries
+  [REVIEWER.md](REVIEWER.md), [MAINTAINER.md](MAINTAINER.md)); [CONTRIBUTING.md](CONTRIBUTING.md) carries
   this repo's own specifics — the review panel roster, the `scope:*` set,
   the code and doctrine conventions.
 - **The board: what a label means, and who may set it** →
