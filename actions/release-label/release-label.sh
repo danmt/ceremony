@@ -16,10 +16,14 @@ set -euo pipefail
 # checks out the pull request's head, so a privileged token never meets PR
 # code.
 #
-# The version files are labels.conf's version_file= (VERSION when absent),
-# read at the MERGE BASE and at the head: the merge base, not the base
-# branch's tip, because a branch that never touched VERSION does not change
-# it on merge however far main has moved since.
+# The version files are labels.conf's version_file= (VERSION when absent).
+# The comparison reads each at the MERGE BASE and at the head: the merge
+# base, not the base branch's tip, because a branch that never touched
+# VERSION does not change it on merge however far main has moved since. Each
+# is also read at the base branch's tip, the tree labels.conf came from, for
+# one question only — does the file exist? A file on neither the tip nor the
+# head is a typo; one on the tip but at neither end of the PR is a track the
+# PR does not reach, and releases nothing.
 #
 # Exit codes: 0 the check passes, 1 it fails, 2 no verdict for now (a usage
 # error or a transient unreadable fact). On 0 and 1, --format json prints the
@@ -31,11 +35,11 @@ set -euo pipefail
 #
 # A fault in the repository's configuration is exit 1, not 2: a missing
 # labels.conf, a malformed version_file=, a listed file missing from both the
-# base branch's tip (the tree labels.conf came from) and the PR's head, a
-# path naming a directory,
-# a package.json with no version field, a version holding a separator. A retry never fixes one, so the check goes red with the title
-# "no verdict: configuration error" and the fault in its summary — visible on
-# the PR, and never a pass.
+# base branch's tip and the PR's head, a path naming a directory or a
+# symlink, a package.json with no version field, a version holding a
+# separator. A retry never fixes one, so the check goes red with the title
+# "no verdict: configuration error" and the fault in its summary — visible
+# on the PR, and never a pass.
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib/release-guard.sh
