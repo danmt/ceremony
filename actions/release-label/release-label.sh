@@ -30,9 +30,10 @@ set -euo pipefail
 # check blocks the merge just as a red one does.
 #
 # A fault in the repository's configuration is exit 1, not 2: a missing
-# labels.conf, a malformed version_file=, a listed file at neither the merge
-# base nor the head, a package.json with no version field, a version holding
-# a separator. A retry never fixes one, so the check goes red with the title
+# labels.conf, a malformed version_file=, a listed file missing from both the
+# base branch's tip (the tree labels.conf came from) and the PR's head, a
+# path naming a directory,
+# a package.json with no version field, a version holding a separator. A retry never fixes one, so the check goes red with the title
 # "no verdict: configuration error" and the fault in its summary — visible on
 # the PR, and never a pass.
 
@@ -119,15 +120,33 @@ version_at() { # $1 = path, $2 = sha → VER, empty when the file is absent
   # Not a command substitution, so a transient read failure (nope, exit 2)
   # and a configuration fault (config_error, a red check) both end the
   # script from here.
-  local path="$1" sha="$2" raw
+  local path="$1" sha="$2" body kind
   VER=""
-  if ! guarded_read raw gh api -H "Accept: application/vnd.github.raw+json" "repos/$repo/contents/$path?ref=$sha"; then
-    # Absent is a fact (a new or deleted file); every other failure is not.
+  if ! guarded_read body gh api "repos/$repo/contents/$path?ref=$sha"; then
+    # Absent is a fact (a new or deleted file) only when GitHub says the
+    # PATH is not found. Every other failure is not — a 404 that says
+    # "No commit found for the ref" is a replica that has not seen a fresh
+    # push yet, and reading it as a deleted file would pass an unlabelled
+    # release.
     case "$READ_FAILURE_STDERR" in
-      *"HTTP 404"*) return 0 ;;
+      *"Not Found (HTTP 404)"*) return 0 ;;
     esac
     nope "cannot read $path at $sha: $(read_failure_reason "$READ_FAILURE_STDERR")"
   fi
+  # The JSON form, not the raw one, so a path naming a directory (a listing),
+  # a symlink or a submodule is refused instead of read as a version.
+  kind="$(jq -r 'if type == "object" then (.type // "unknown") else "directory" end' <<<"$body" 2>/dev/null)" ||
+    nope "cannot read $path at $sha: the contents API answered something other than JSON"
+  case "$kind" in
+    file) ;;
+    dir | directory) config_error "$path at $sha is a directory, not a version file; fix version_file= in $conf" ;;
+    *) config_error "$path at $sha is a $kind, not a version file; fix version_file= in $conf" ;;
+  esac
+  [ "$(jq -r '.encoding // ""' <<<"$body")" = base64 ] ||
+    config_error "$path at $sha is too large for a version file"
+  local raw
+  raw="$(jq -r '.content' <<<"$body" | base64 -d 2>/dev/null)" ||
+    nope "cannot decode $path at $sha"
   case "$path" in
     package.json | */package.json)
       # The version field through a JSON parser, never a regex (lib/version.sh).
@@ -146,15 +165,22 @@ version_at() { # $1 = path, $2 = sha → VER, empty when the file is absent
 
 pairs=""
 for f in "${version_files[@]}"; do
+  # A typo is judged against the base branch's tip — the tree labels.conf
+  # came from — not against the PR: a version file a later merge added to
+  # main and to version_file= is absent from an older branch's merge base
+  # and head alike, and that branch must not go red for it.
+  version_at "$f" "$base_sha"
+  tip_ver="$VER"
   version_at "$f" "$merge_base"
   base_ver="$VER"
   version_at "$f" "$head_sha"
   head_ver="$VER"
-  # A listed file on neither side is a typo, not a pass: a misspelt track
-  # path, or a package.json repository with no version_file= line, would
-  # otherwise stay green on every release forever.
-  [ -n "$base_ver" ] || [ -n "$head_ver" ] ||
-    config_error "$f exists at neither the merge base nor the head of #$pr; name the right file with version_file= in $conf"
+  # Missing from the tip is a typo unless this PR is the one adding it.
+  [ -n "$tip_ver" ] || [ -n "$head_ver" ] ||
+    config_error "$f exists neither on the base branch at $base_sha nor at the head of #$pr; name the right file with version_file= in $conf"
+  # On the base branch but at neither end of this PR: a track the PR does
+  # not reach, so it releases nothing.
+  [ -n "$base_ver" ] || [ -n "$head_ver" ] || continue
   pairs+="$f|$base_ver|$head_ver"$'\n'
 done
 

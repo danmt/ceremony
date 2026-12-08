@@ -1125,9 +1125,12 @@ version_file=package.json
 ```
 
 When the line is absent the guard reads `VERSION`. Every listed file must
-exist at the merge base or at the head; one that exists at neither is a
-configuration error, so a misspelt track path never leaves that track
-unguarded.
+exist on the base branch, the tree labels.conf is read from, unless the PR
+is the one adding it; one that exists in neither place is a configuration
+error, so a misspelt track path never leaves that track unguarded. A track
+on the base branch that is at neither end of the PR — added to `main`
+after the PR branched — is one the PR does not reach, and releases
+nothing.
 
 **What the command reads.** It reads the PR, its merge base and each
 version file through the API with `GH_TOKEN`, plus `.github/labels.conf`
@@ -1154,12 +1157,14 @@ poster adds nothing: `name`, `head_sha`, `status: completed`,
 The two kinds of fault are reported differently, because only one of them
 fixes itself:
 
-- **A transient fault** — the API failed to answer, a read other than a
-  404 — exits `2`. A driver posts nothing and tries again on its next pass;
+- **A transient fault** — the API failed to answer, or answered anything
+  but "Not Found" for a file (a 404 for a ref it cannot resolve yet
+  included) — exits `2`. A driver posts nothing and tries again on its next pass;
   meanwhile the missing required check blocks the merge.
 - **A configuration fault** — a missing labels.conf, a malformed
-  `version_file=`, a listed file at neither the merge base nor the head, a
-  `package.json` with no `version` field, a version holding a `|`, tab or
+  `version_file=`, a listed file on neither the base branch nor the PR's
+  head, a path naming a directory or a symlink, a `package.json` with no
+  `version` field, a version holding a `|`, tab or
   line break — exits `1` with a failing check titled
   `no verdict: configuration error` and the fault in its summary. No retry
   would fix it, so it shows on the PR instead of leaving the check

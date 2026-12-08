@@ -124,7 +124,14 @@ scenario() { # $1 = name, $2 = labels JSON array → a fixture dir with PR 7 and
   fix "$d" "repos/$R/compare/TIP1...HEAD1" '{"merge_base_commit":{"sha":"MB1"}}'
   printf '%s\n' "$d"
 }
-version() { fix "$1" "repos/$R/contents/$2?ref=$3" "$4"; }
+version() { # $1 = dir, $2 = path, $3 = sha, $4 = file bytes → the contents API's JSON for that file
+  # A file at the merge base is also on the base branch's tip unless a row
+  # writes the tip itself (after this call, which then overrides it).
+  local json
+  json="$(jq -n --arg c "$(printf '%s' "$4" | base64 -w0)" '{type: "file", encoding: "base64", content: $c}')"
+  fix "$1" "repos/$R/contents/$2?ref=$3" "$json"
+  if [ "$3" = MB1 ]; then fix "$1" "repos/$R/contents/$2?ref=TIP1" "$json"; fi
+}
 
 guard() { # $1 = fixture dir, rest = args
   local d="$1"
@@ -166,8 +173,6 @@ version "$d" VERSION TIP1 $'0.8.1-dev\n'
 version "$d" VERSION HEAD1 $'0.8.0\n'
 check "the version is compared with the merge base, not the base tip" 0 "success: no release" \
   guard "$d" --repo "$R" --pr 7
-check_absent "...and the base tip is never read" 0 "ref=TIP1" \
-  bash -c 'cat "$1/calls"' _ "$d"
 
 d="$(scenario whitespace '[]')"
 version "$d" VERSION MB1 $' 0.8.0-dev \n\n'
@@ -185,8 +190,45 @@ check "no version file on either side is a configuration error: red, never a pas
 cfg_json() { guard "$d" --repo "$R" --pr 7 --format json 2>/dev/null | jq -r "$1"; }
 check "...posted as a failing check run" 0 "failure" cfg_json .conclusion
 check "...titled no verdict" 0 "no verdict: configuration error" cfg_json .output.title
-check "...with the fault in its summary" 0 "VERSION exists at neither the merge base nor the head" cfg_json .output.summary
+check "...with the fault in its summary" 0 "VERSION exists neither on the base branch at TIP1 nor at the head of #7" cfg_json .output.summary
 check "...on the PR's head" 0 "HEAD1" cfg_json .head_sha
+
+# A track a later merge added to main and to version_file= is on the base
+# branch's tip but at neither end of an older PR: that PR does not reach it.
+conf "version_file=VERSION apps/new/VERSION"
+d="$(scenario older-pr '[]')"
+version "$d" VERSION MB1 $'0.8.0-dev\n'
+version "$d" VERSION HEAD1 $'0.8.0-dev\n'
+version "$d" apps/new/VERSION TIP1 $'1.0.0-dev\n'
+check "a track added on main after the PR branched is not this PR's to release" 0 "success: no release" \
+  guard "$d" --repo "$R" --pr 7
+version "$d" VERSION HEAD1 $'0.8.0\n'
+check "...while the tracks it does reach are still guarded" 1 "VERSION 0.8.0-dev → 0.8.0" \
+  guard "$d" --repo "$R" --pr 7
+conf
+
+# Only a PATH not found is an absent file. A ref GitHub cannot resolve yet —
+# a replica behind a fresh push — is a 404 too, and must never read as a
+# deleted version file (a false green) or a missing base (a false red).
+d="$(scenario lagging-head '[]')"
+version "$d" VERSION MB1 $'0.8.0-dev\n'
+fixerr "$d" "repos/$R/contents/VERSION?ref=HEAD1" "gh: No commit found for the ref HEAD1 (HTTP 404)"
+check "a 404 for an unresolvable head ref is no verdict, not a deleted file" 2 "No commit found for the ref HEAD1" \
+  guard "$d" --repo "$R" --pr 7
+d="$(scenario lagging-base '[]')"
+version "$d" VERSION HEAD1 $'0.8.0-dev\n'
+fixerr "$d" "repos/$R/contents/VERSION?ref=TIP1" "gh: No commit found for the ref TIP1 (HTTP 404)"
+check "...nor, at the base, a missing file" 2 "No commit found for the ref TIP1" \
+  guard "$d" --repo "$R" --pr 7
+
+d="$(scenario directory '[]')"
+fix "$d" "repos/$R/contents/VERSION?ref=TIP1" '[{"name":"x","type":"file"}]'
+fix "$d" "repos/$R/contents/VERSION?ref=MB1" '[{"name":"x","type":"file"}]'
+fix "$d" "repos/$R/contents/VERSION?ref=HEAD1" '[{"name":"x","type":"file"}]'
+check "a version_file= naming a directory is a configuration error" 1 "VERSION at TIP1 is a directory, not a version file" \
+  guard "$d" --repo "$R" --pr 7
+fix "$d" "repos/$R/contents/VERSION?ref=TIP1" '{"type":"symlink","target":"x"}'
+check "...and so is one naming a symlink" 1 "is a symlink, not a version file" guard "$d" --repo "$R" --pr 7
 
 d="$(scenario unreadable '[]')"
 version "$d" VERSION MB1 $'0.8.0-dev\n'
@@ -233,7 +275,7 @@ check "every release track's version file is guarded" 1 "apps/admin/VERSION 2.0.
   guard "$d" --repo "$R" --pr 7
 
 conf "version_file=VERSION apps/admn/VERSION"
-check "a mistyped track path is a configuration error, not an unguarded track" 1 "apps/admn/VERSION exists at neither the merge base nor the head" \
+check "a mistyped track path is a configuration error, not an unguarded track" 1 "apps/admn/VERSION exists neither on the base branch" \
   guard "$d" --repo "$R" --pr 7
 conf "version_file=../VERSION"
 check "a malformed version_file= is a configuration error" 1 "malformed version_file path" guard "$d" --repo "$R" --pr 7
