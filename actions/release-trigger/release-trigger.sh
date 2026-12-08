@@ -66,10 +66,16 @@ fi
 
 QUOTE_CLASS="[\"'\`]" # a JavaScript string's delimiters
 # One `gh workflow run` flag before the name: -x or --long, its value joined
-# by `=` or as the next word (quoted, or a bare word that is no flag). No
-# part of it may be a shell separator, so the match ends at the command.
-GH_WORD="(\"[^\"]*\"|'[^']*'|[^-[:space:];&|()][^[:space:];&|()]*)"
-GH_FLAG="[[:space:]]+-{1,2}[[:alnum:]][[:alnum:]-]*(=${GH_WORD}?)?([[:space:]]+${GH_WORD})?"
+# by `=` or as the next word. A word is built from segments, so quotes, an
+# Actions expression `${{ … }}` and a command substitution `$( … )` can sit
+# inside one word (`-f notes="a b"`, `--ref ${{ github.ref_name }}`,
+# `-f sha=$(git rev-parse HEAD)`). No segment may be a bare shell separator,
+# so the match ends at the command. SEG is a segment that may open a word
+# (no leading `-`, so a value is never the next flag); SEGB any segment.
+SEGB="(\"[^\"]*\"|'[^']*'|\\$\\{\\{[^}]*\\}\\}|\\$\\([^()]*\\)|[^[:space:];&|()\"'\$]|\\$)"
+SEG="(\"[^\"]*\"|'[^']*'|\\$\\{\\{[^}]*\\}\\}|\\$\\([^()]*\\)|[^-[:space:];&|()\"'\$]|\\$)"
+GH_WORD="(${SEG}${SEGB}*)"
+GH_FLAG="[[:space:]]+-{1,2}[[:alnum:]][[:alnum:]-]*(=${SEGB}*)?([[:space:]]+${GH_WORD})?"
 RELEASE_USES='^(heavy-duty/ceremony/\.github/workflows/release\.yml@.+|\./\.github/workflows/release\.yml)$'
 
 # glob_match PATTERN NAME → 0 when GitHub's filter glob matches: `*` within a

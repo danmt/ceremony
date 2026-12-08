@@ -337,6 +337,19 @@ EOF
 check "driver=crew: a caller's name after &&, ; or | is no dispatch" 0 "ok:" guard chained
 after_steps quoted-flag '      - run: gh workflow run -f "note=a b" --ref=main release.yml'
 check "driver=crew: quoted and =-joined flag values before the caller still fail" 1 "a step runs \`gh workflow run release.yml\`" guard quoted-flag
+# Real flag values: an Actions expression, a command substitution and a
+# quote inside one word. Each is one value, and the caller after it is still
+# a dispatch.
+after_steps expr-ref '      - run: gh workflow run --ref ${{ github.ref_name }} release.yml'
+check "driver=crew: --ref \${{ … }} before the caller still fails" 1 "a step runs \`gh workflow run release.yml\`" guard expr-ref
+after_steps expr-field '      - run: gh workflow run -f version=${{ inputs.version }} release.yml'
+check "driver=crew: -f k=\${{ … }} before the caller still fails" 1 "a step runs \`gh workflow run release.yml\`" guard expr-field
+after_steps subst-field '      - run: gh workflow run -f sha=$(git rev-parse HEAD) release.yml'
+check "driver=crew: -f k=\$( … ) before the caller still fails" 1 "a step runs \`gh workflow run release.yml\`" guard subst-field
+after_steps midquote-field '      - run: gh workflow run -f notes="hello world" -R "$GITHUB_REPOSITORY" release.yml'
+check "driver=crew: -f k=\"a b\" (a quote mid-word) before the caller still fails" 1 "a step runs \`gh workflow run release.yml\`" guard midquote-field
+after_steps expr-chained '      - run: gh workflow run --ref ${{ github.ref_name }} ci.yml && echo release.yml'
+check "driver=crew: an expression value does not carry the match past &&" 0 "ok:" guard expr-chained
 after_steps script-mention "      - uses: actions/github-script@v7
         with:
           script: |
