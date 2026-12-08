@@ -287,7 +287,7 @@ check "the sweep grades the release guard by default" 0 "default: refs-not-closi
 
 # --- labels.conf settings never read as label rows ----------------------------
 
-conf "version_file=VERSION" "maintainer=m" "maintainer_merge=squash" "maintainer_merge_release=off" "driver=actions" "planning=crew" \
+conf "version_file=VERSION" "maintainer=m" "maintainer_merge=squash" "maintainer_merge_release=off" "driver=actions" "planning=crew" "auto_merge=off" "auto_merge_release=off" \
   "scope:x|C5DEF5|An x"
 reconcile_load() {
   bash -c '. "$1"; load_config "$2" && configured_label_rows "$2"' _ \
