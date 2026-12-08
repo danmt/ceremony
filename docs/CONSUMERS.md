@@ -1341,7 +1341,7 @@ carries it. It never checks out a PR head. Its inputs are a GitHub token
 | environment | meaning |
 | --- | --- |
 | `GH_TOKEN` | required: a token whose writes raise events |
-| `CEREMONY_ACTOR` | the login that token writes as. An App installation token cannot ask GitHub who it is, so its driver passes the App's bot login, `<slug>[bot]` (the `[bot]` suffix may be left off: both spellings match); a user token falls back to asking. Rerun outcomes count when this login or any Bot account posted them (the comments `github-actions[bot]` posted before the move to `driver=crew` included), never when a user did |
+| `CEREMONY_ACTOR` | the login that token writes as. An App installation token cannot ask GitHub who it is, so its driver passes the App's bot login, `<slug>[bot]` (the `[bot]` suffix may be left off and case does not matter: logins match case-insensitively); a user token falls back to asking. Rerun outcomes count when this login or any Bot account posted them (the comments `github-actions[bot]` posted before the move to `driver=crew` included), never when a user did |
 
 The merge policy is not an argument: it is `auto_merge=` and
 `auto_merge_release=` in the tree's `.github/labels.conf`.
@@ -1444,9 +1444,10 @@ style do not change its answer. It fails when:
   non-empty `release_workflow` or `post_merge_workflow` in any job's
   `with:`; a step that runs `gh workflow run` on a release caller, by file
   name or workflow name, with or without flags such as `-R` or `--ref`
-  before it, and over continued lines; a step's `run:` or `with:` that
-  calls the caller's `dispatches` API or `createWorkflowDispatch` for it
-  (github-script); or a dispatch action (a `uses:` whose name contains
+  before it, and over continued lines (a name in a later command after
+  `&&`, `;` or `|` is not a dispatch); a step's `run:` or `with:` that
+  calls the caller's `dispatches` API, or a `createWorkflowDispatch` call
+  whose own `workflow_id` names it (github-script); or a dispatch action (a `uses:` whose name contains
   `dispatch`) handed the caller's file or name.
 
 A repository with no release caller passes. The default branch is the

@@ -65,6 +65,11 @@ if [ -f "$conf" ]; then
 fi
 
 QUOTE_CLASS="[\"'\`]" # a JavaScript string's delimiters
+# One `gh workflow run` flag before the name: -x or --long, its value joined
+# by `=` or as the next word (quoted, or a bare word that is no flag). No
+# part of it may be a shell separator, so the match ends at the command.
+GH_WORD="(\"[^\"]*\"|'[^']*'|[^-[:space:];&|()][^[:space:];&|()]*)"
+GH_FLAG="[[:space:]]+-{1,2}[[:alnum:]][[:alnum:]-]*(=${GH_WORD}?)?([[:space:]]+${GH_WORD})?"
 RELEASE_USES='^(heavy-duty/ceremony/\.github/workflows/release\.yml@.+|\./\.github/workflows/release\.yml)$'
 
 # glob_match PATTERN NAME → 0 when GitHub's filter glob matches: `*` within a
@@ -256,15 +261,19 @@ if [ "$driver" = crew ]; then
     [ "${#caller_tokens[@]}" -gt 0 ] || continue
     for token in "${caller_tokens[@]}"; do
       quoted="$(printf '%s' "$token" | sed 's/[][\.*^$+?(){}|/]/\\&/g')"
-      # `gh workflow run`, with any flags (-R, --ref, -f) before the name.
-      if grep -qE "gh[[:space:]]+workflow[[:space:]]+run([[:space:]]+[^[:space:]]+)*[[:space:]]+[\"']?$quoted([\"'[:space:];&|)]|$)" <<<"$runs"; then
+      # `gh workflow run`, with flags (-R, --ref, -f) and their values before
+      # the name — never past a shell separator, so `gh workflow run ci.yml
+      # && echo Release done` is not a dispatch of a caller named Release.
+      if grep -qE "gh[[:space:]]+workflow[[:space:]]+run(${GH_FLAG})*[[:space:]]+[\"']?$quoted([\"'[:space:];&|)]|$)" <<<"$runs"; then
         fail "$file: a step runs \`gh workflow run $token\` — under driver=crew the merge's push already starts that release caller"
       fi
       if grep -qE "actions/workflows/[\"']?${quoted}[\"']?/dispatches" <<<"$runs"$'\n'"$withs"; then
         fail "$file: a step calls the dispatches API for $token — under driver=crew the merge's push already starts that release caller"
       fi
-      # github-script and its kin: createWorkflowDispatch naming the caller.
-      if grep -qE "createWorkflowDispatch.*${QUOTE_CLASS}${quoted}${QUOTE_CLASS}" <<<"$withs"; then
+      # github-script and its kin: createWorkflowDispatch whose own argument
+      # (the object literal, up to its first brace) names the caller as
+      # workflow_id — not a mention anywhere else on the script's line.
+      if grep -qE "createWorkflowDispatch[[:space:]]*\\([[:space:]]*\\{[^{}]*workflow_id[\"']?[[:space:]]*:[[:space:]]*${QUOTE_CLASS}${quoted}${QUOTE_CLASS}" <<<"$withs"; then
         fail "$file: a step's script calls createWorkflowDispatch for $token — under driver=crew the merge's push already starts that release caller"
       fi
       # A dispatch action handed the caller's file or name.

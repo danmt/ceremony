@@ -318,6 +318,38 @@ jobs:
 EOF
 check "driver=crew: a caller name with a space is matched whole" 1 "a step runs \`gh workflow run Release Train\`" guard spaced
 
+# The flag group stops at the command: a caller named in a later command on
+# the same line is no dispatch of it, and consumer CI cannot waive a false red.
+tree chained driver=crew
+release_caller "$TMP/chained/.github/workflows/release.yml" "$PUSH" ""
+sed -i 's/^name: release$/name: Release/' "$TMP/chained/.github/workflows/release.yml"
+cat >"$TMP/chained/.github/workflows/after.yml" <<'EOF'
+name: after
+on: workflow_dispatch
+jobs:
+  go:
+    runs-on: ubuntu-latest
+    steps:
+      - run: gh workflow run ci.yml --ref main && echo Release done
+      - run: gh workflow run --ref main ci.yml; echo Release
+      - run: gh workflow run -R "$GITHUB_REPOSITORY" ci.yml | tee Release
+EOF
+check "driver=crew: a caller's name after &&, ; or | is no dispatch" 0 "ok:" guard chained
+after_steps quoted-flag '      - run: gh workflow run -f "note=a b" --ref=main release.yml'
+check "driver=crew: quoted and =-joined flag values before the caller still fail" 1 "a step runs \`gh workflow run release.yml\`" guard quoted-flag
+after_steps script-mention "      - uses: actions/github-script@v7
+        with:
+          script: |
+            await github.rest.actions.createWorkflowDispatch({ owner: 'o', repo: 'r', workflow_id: 'ci.yml', ref: 'main' })
+            const next = 'release.yml'; core.info(next)"
+check "driver=crew: a script naming the caller outside the dispatch call passes" 0 "ok:" guard script-mention
+after_steps script-two "      - uses: actions/github-script@v7
+        with:
+          script: |
+            await github.rest.actions.createWorkflowDispatch({ owner: 'o', repo: 'r', workflow_id: 'ci.yml', ref: 'main' })
+            await github.rest.actions.createWorkflowDispatch({ owner: 'o', repo: 'r', ref: 'main', workflow_id: \"release.yml\" })"
+check "driver=crew: a second createWorkflowDispatch naming the caller still fails" 1 "createWorkflowDispatch for release.yml" guard script-two
+
 # The optional shapes: a gated release job, path spelling, YAML anchors.
 tree gated
 release_caller "$TMP/gated/.github/workflows/release.yml" "$PUSH" ""

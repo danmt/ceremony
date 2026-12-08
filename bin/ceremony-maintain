@@ -333,7 +333,8 @@ maintain_login() {
 # user can type is not evidence the service ran, and trusting it would let
 # any commenter suppress a rerun. "This driver" is LOGIN in either spelling,
 # `name` or `name[bot]` — an App's comments come from `<slug>[bot]`, and a
-# CEREMONY_ACTOR set without the suffix must not leave every ask owed, or the
+# CEREMONY_ACTOR set without the suffix, or in another case (logins are
+# case-insensitive), must not leave every ask owed, or the
 # refusal it posts each tick re-nominates the PR forever. Any Bot author
 # also counts: the outcomes github-actions[bot] posted before a repository
 # moved to driver=crew are the same service's answers. Only a GitHub App can
@@ -343,10 +344,12 @@ rerun_ask() {
   labeled="$(gh api --paginate "repos/$REPO/issues/$n/timeline?per_page=100" \
     --jq '.[] | select(.event == "labeled" and .label.name == "rerun-owed")
       | [.created_at, .actor.login] | @tsv' | tail -n 1)" || return 1
+  # shellcheck disable=SC2016 # $me and $by are jq's
   outcome="$(MAINTAIN_LOGIN="$login" gh api --paginate "repos/$REPO/issues/$n/comments?per_page=100" \
-    --jq '.[] | select(.user.login == env.MAINTAIN_LOGIN
-        or ((env.MAINTAIN_LOGIN | endswith("[bot]") | not)
-            and .user.login == env.MAINTAIN_LOGIN + "[bot]")
+    --jq '(env.MAINTAIN_LOGIN | ascii_downcase) as $me
+      | .[] | (.user.login // "" | ascii_downcase) as $by
+      | select($by == $me
+        or (($me | endswith("[bot]") | not) and $by == $me + "[bot]")
         or .user.type == "Bot")
       | select(.body | startswith("🔁 rerun started at head ") or startswith("🚫 rerun refused at head "))
       | .created_at' | tail -n 1)" || return 1

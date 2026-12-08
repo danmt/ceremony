@@ -36,7 +36,7 @@ case "$args" in
     # is the real one under test.
     jq_expr=""; prev=""
     for a in "$@"; do [ "$prev" = --jq ] && jq_expr="$a"; prev="$a"; done
-    printf '%s' "${STUB_COMMENTS:-[]}" | jq -r "$jq_expr" ;;
+    printf '%s' "${STUB_COMMENTS:-[]}" | "${STUB_JQ:-jq}" -r "$jq_expr" ;;
   "api user --jq .login") [ -n "${STUB_USER:-}" ] || exit 1; printf '%s\n' "$STUB_USER" ;;
   *"/issues/"*) printf '%s\n' "${STUB_ITEM:-}" ;;
   "api repos/"*" --jq .default_branch") [ -z "${STUB_FAIL_BRANCH:-}" ] || exit 1; printf 'main\n' ;;
@@ -248,6 +248,11 @@ check_absent "...and no PR" 0 "STEP labels" printf '%s' "$out"
 check "--issue on a PR is a usage error" 2 "use --pr" env STUB_ITEM=pr bash "$MAINTAIN" --repo o/r --issue 9 --tree "$TMP/crew"
 
 # ---- rerun asks ---------------------------------------------------------------
+# The comment author filter runs as gh would run it: through gojq when there
+# is one (ci.yml installs it and sets CEREMONY_REQUIRE_GOJQ; the gojq rows
+# at the end fail there if it is missing), else jq.
+STUB_JQ="${CEREMONY_GOJQ:-$(command -v gojq || command -v jq)}"
+export STUB_JQ
 REC_RERUN="$(printf '%s\n' "8	$(iso $((NOW - 60)))	rerun-owed	MERGEABLE	-	-")"
 comment() { # $1 = author, $2 = created epoch, $3 = body, $4 = user type (User)
   jq -n --arg u "$1" --arg t "$(iso "$2")" --arg b "$3" --arg k "${4:-User}" \
@@ -285,6 +290,14 @@ check "a user whose login merely ends like the driver's does not count" 0 "PR_NU
   answered_by crew-app 'crew-app-fan' User
 check "with the suffix given, a user holding the bare name does not count" 0 "PR_NUMBER=8 ACTOR=fleet-builder" \
   answered_by 'crew-app[bot]' crew-app User
+# GitHub logins are case-insensitive: a CEREMONY_ACTOR in another case must
+# still match its own comments, or the refusal loop comes back.
+check "a mis-cased CEREMONY_ACTOR matches its user token's comments" 0 "#8: rerun-owed already answered" \
+  answered_by Pat-User pat-user User
+check "...and the App's <slug>[bot] comments, in either case" 0 "#8: rerun-owed already answered" \
+  answered_by Crew-App 'crew-app[BOT]' User
+check "a mis-cased actor given with [bot] still refuses a user holding the bare name" 0 "PR_NUMBER=8 ACTOR=fleet-builder" \
+  answered_by 'Crew-App[bot]' crew-app User
 out="$(env -u CEREMONY_ACTOR STUB_USER=pat-user STUB_PRS="$REC_RERUN" STUB_TIMELINE="$(iso $((NOW - 600)))	fleet-builder" \
   STUB_COMMENTS="[$(comment pat-user $((NOW - 300)) '🔁 rerun started at head abc')]" \
   bash -c '. "$1"; shift; run_step() { printf "STEP %s %s\n" "$1" "$*"; }; main "$@"' _ "$MAINTAIN" --repo o/r --tree "$TMP/crew" 2>&1)"
