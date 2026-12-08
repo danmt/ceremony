@@ -100,6 +100,9 @@ jobs:
       - uses: ./actions/sha-pinned
         with:
           actions-dir: actions
+      # One release merge, one release run (#652's trigger audit), on this
+      # repository's own workflows — the check consumers add beside theirs.
+      - uses: ./actions/release-trigger
       # The record's round trip (issue #373), keyed on a bare version exactly
       # as drill-recorded is, and deliberately NOT inside it: that action is
       # vendored into box, rig and cast, and those consumers have no

@@ -622,6 +622,40 @@ check "the coexisting comments keep distinct markers" 0 "" \
   bash -c 'grep -qF "<!-- issueflow:release-init-due -->" "$1" && grep -qF "<!-- issueflow:epic-complete -->" "$1"' \
   _ "$TMP/posted-55"
 
+# planning=crew (#652): the plan lives in crew, so the same epic that drew
+# both nudges above draws neither, and says why in the log.
+printf '[]\n' >"$(cfix 652)"
+rm -f "$TMP/posted-652"
+planned_out="$(PLANNING=crew issue_probe 652 $'epic\nrelease' 0 false "" \
+  $'Blocked by #201.\n\n## Task list\n- [x] #202 complete')"
+check "planning=crew: a completed release epic draws no nudge" 1 "" test -f "$TMP/posted-652"
+check "planning=crew: the log says the epic sweep is off" 0 "#652: epic sweep off (planning=crew)" \
+  printf '%s\n' "$planned_out"
+# shellcheck disable=SC2016 # positional parameter belongs to the isolated shell
+check "planning=ceremony is the default: the same epic still nudges" 0 "" \
+  bash -c 'grep -qF "<!-- issueflow:epic-complete -->" "$1"' _ "$TMP/posted-55"
+check "planning= is read through the shared reader, default ceremony" 0 "ceremony" \
+  conf_planning "$TMP/good.conf"
+printf '%s\n' 'panel=one' 'triage-actors=t' 'planning=crew' 'driver=crew' >"$TMP/planned.conf"
+check "planning=crew and driver=crew leave the issue-flow loader working" 0 "" \
+  load_issueflow_config "$TMP/planned.conf"
+check "planning=crew is read" 0 "crew" conf_planning "$TMP/planned.conf"
+
+# ISSUE_NUMBERS (#652): unset is the whole board; set is ceremony-maintain's
+# nomination; set but empty is none.
+# shellcheck disable=SC2016 # positional parameter belongs to the isolated shell
+check "no ISSUE_NUMBERS: every issue is in scope" 0 "" bash -c 'unset ISSUE_NUMBERS; . "$1"; issue_in_scope 7' _ \
+  "$ROOT/actions/issueflow-reconcile/issueflow-reconcile.sh"
+# shellcheck disable=SC2016 # positional parameter belongs to the isolated shell
+check "a nominated issue is in scope" 0 "" env ISSUE_NUMBERS="3 7 12" bash -c '. "$1"; issue_in_scope 7' _ \
+  "$ROOT/actions/issueflow-reconcile/issueflow-reconcile.sh"
+# shellcheck disable=SC2016 # positional parameter belongs to the isolated shell
+check "an issue not nominated is out of scope" 1 "" env ISSUE_NUMBERS="3 17 12" bash -c '. "$1"; issue_in_scope 7' _ \
+  "$ROOT/actions/issueflow-reconcile/issueflow-reconcile.sh"
+# shellcheck disable=SC2016 # positional parameter belongs to the isolated shell
+check "an empty nomination is no issue at all" 1 "" env ISSUE_NUMBERS="" bash -c '. "$1"; issue_in_scope 7' _ \
+  "$ROOT/actions/issueflow-reconcile/issueflow-reconcile.sh"
+
 for n in 56 57 58 59; do printf '[]\n' >"$(cfix "$n")"; done
 issue_probe 56 $'epic\nrelease' 0 false "" 'No dependency declaration.' >/dev/null
 check "a release epic without a Blocked by declaration stays silent" 1 "" \

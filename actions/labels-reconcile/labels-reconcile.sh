@@ -156,6 +156,18 @@ HUMAN_REQUEST_MARK=NONE
 # GitHub's own checks is a guess this script cannot keep current.
 POST_MERGE_WORKFLOW="${POST_MERGE_WORKFLOW-}"
 RELEASE_WORKFLOW="${RELEASE_WORKFLOW-}"
+# Whether the token this sweep merges with raises `push` (#652's trigger
+# audit). GITHUB_TOKEN does not, which is the whole reason the two dispatches
+# above exist; crew's App token does, like a human's merge, so under it every
+# hand dispatch would start the next door a SECOND time — two release runs for
+# one merge. `yes` is what ceremony-maintain passes: release auto-merge then
+# needs no RELEASE_WORKFLOW, and neither dispatch is ever made. `no`, the
+# default, is the Actions sweep exactly as before.
+MERGE_RAISES_PUSH="${MERGE_RAISES_PUSH-no}"
+# Where the auto-merge toggle was set, for the provenance comment. The Actions
+# sweep's is its caller's `with:` line; ceremony-maintain names its flags.
+AUTO_MERGE_SOURCE_DEFAULT="this repository's labels caller"
+AUTO_MERGE_SOURCE="${AUTO_MERGE_SOURCE:-$AUTO_MERGE_SOURCE_DEFAULT}"
 
 # The needs-ruling invariants (#52) — one implementation for both surfaces.
 # shellcheck source=lib/ruling.sh
@@ -398,7 +410,7 @@ auto_merge_verdict() { # $1 = this pass's decide_state conclusion (#459, #468)
   method="$(auto_merge_method)"
   [ "$method" != off ] || { echo SKIP:off; return; }
   [ "$1" = state:needs-human ] || { echo SKIP:state; return; }
-  if has_label release && [ -z "$RELEASE_WORKFLOW" ]; then
+  if has_label release && [ -z "$RELEASE_WORKFLOW" ] && [ "$MERGE_RAISES_PUSH" != yes ]; then
     echo SKIP:no-release-dispatch
     return
   fi
@@ -416,6 +428,26 @@ validate_auto_merge() {
     off | merge | squash | rebase) ;;
     *) echo "auto_merge_release must be one of: off, merge, squash, rebase" >&2; return 2 ;;
   esac
+}
+
+validate_merge_raises_push() { # validate_auto_merge's shape (#652)
+  case "$MERGE_RAISES_PUSH" in
+    yes | no) ;;
+    *) echo "MERGE_RAISES_PUSH must be 'yes' or 'no'" >&2; return 2 ;;
+  esac
+}
+
+sweep_pr_numbers() { # → the PRs this pass reconciles, one per line (#652)
+  # PR_NUMBERS unset is every open PR, as the Actions sweep has always read
+  # them; set, it is ceremony-maintain's nominated list (blank-separated), and
+  # set but empty is none. A nominated PR that is no longer open is walked
+  # away from inside the loop, never reconciled.
+  if [ -n "${PR_NUMBERS+x}" ]; then
+    local n
+    for n in $PR_NUMBERS; do printf '%s\n' "$n"; done
+    return 0
+  fi
+  gh pr list -R "$REPO" --state open --limit 100 --json number --jq '.[].number'
 }
 
 validate_bootstrap() { # validate_auto_merge's shape, for the same reason (#472)
@@ -1557,7 +1589,15 @@ reconcile_auto_merge() { # $1 = PR number, $2 = this pass's decide_state conclus
   # pass graded and pinned. Dispatch stays after the successful merge gate;
   # failure is loud but cannot undo the merge or stop the sweep.
   local release_dispatch_line=""
-  if [ "$path" = release ]; then
+  if [ "$path" = release ] && [ "$MERGE_RAISES_PUSH" = yes ]; then
+    # The trigger audit (#652): this merge raised `push` to the default
+    # branch, and the consumer's release caller runs on that push exactly as
+    # it does for a human's merge. A dispatch here would be the second run.
+    release_dispatch_line="
+- **Release:** no dispatch — this merge raised \`push\`, which starts the
+  release caller once, as a human merge does."
+    log "#$n: release merged with a push-raising token — no release dispatch"
+  elif [ "$path" = release ]; then
     local release_err release_err_file
     release_err_file="$(mktemp)"
     release_dispatch_line="
@@ -1585,8 +1625,8 @@ reconcile_auto_merge() { # $1 = PR number, $2 = this pass's decide_state conclus
 - **Head merged:** \`$HEAD_SHA\` — the commit this pass graded, and the one
   the merge call was pinned to.
 - **Method:** \`$method\`.
-- **Authorised by:** \`$([ "$path" = release ] && printf auto_merge_release || printf auto_merge)=$method\` on this repository's labels
-  caller. The toggle is closed by default; this repository opted in.
+- **Authorised by:** \`$([ "$path" = release ] && printf auto_merge_release || printf auto_merge)=$method\` on $AUTO_MERGE_SOURCE.
+  The toggle is closed by default; this repository opted in.
 - **Trigger:** this sweep's own \`decide_state\` conclusion —
   \`state:needs-human\`, re-derived from the round, the blockers and the
   checks in this pass — and *not* the \`state:needs-human\` label, which the
@@ -1624,6 +1664,12 @@ turned that default off deliberately (heavy-duty/ceremony#458)."; then
   # No `--ref`: `gh` targets the repository's default branch, which is the
   # branch the merge just landed on and the only branch this could mean.
   [ -n "$POST_MERGE_WORKFLOW" ] || return 0
+  # ...and none at all under a push-raising token (#652): the push this merge
+  # raised wakes the consumer's push-triggered workflows itself.
+  if [ "$MERGE_RAISES_PUSH" = yes ]; then
+    log "#$n: post_merge_workflow ignored — this merge raised push"
+    return 0
+  fi
   local dispatch_err dispatch_err_file
   dispatch_err_file="$(mktemp)"
   if run gh workflow run "$POST_MERGE_WORKFLOW" -R "$REPO" 2>"$dispatch_err_file"; then
@@ -1940,6 +1986,7 @@ reconcile_pr() { # $1 = PR number; relies on the globals set from its fetch
 main() {
   validate_auto_merge || return $?
   validate_bootstrap || return $?
+  validate_merge_raises_push || return $?
   REPO="${REPO:?set REPO to owner/name}"
   LABELS_CONF="${LABELS_CONF:-.github/labels.conf}"
   load_config "$LABELS_CONF"
@@ -1982,6 +2029,11 @@ main() {
     output="$(
       (
       PR_JSON="$(gh api "repos/$REPO/pulls/$n")"
+      # Only a nominated list can name a closed PR; the open list never does.
+      if [ "$(jq -r '.state // "open"' <<<"$PR_JSON")" != open ]; then
+        log "#$n: not open — nothing to reconcile"
+        exit 0
+      fi
       DRAFT="$(jq -r '.draft' <<<"$PR_JSON")"
       AUTHOR="$(jq -r '.user.login' <<<"$PR_JSON")"
       set_required_bots "$AUTHOR"
@@ -2116,7 +2168,7 @@ main() {
     elif [ "$status" -ne 0 ]; then
       log "#$n: reconcile failed — continuing with the remaining PRs"
     fi
-  done < <(gh pr list -R "$REPO" --state open --limit 100 --json number --jq '.[].number')
+  done < <(sweep_pr_numbers)
   blind_sweep_warning "$unreadable" "$total" "$sampled_reason"
   log "reconciled."
 }

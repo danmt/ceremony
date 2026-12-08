@@ -3052,6 +3052,59 @@ expect "...and narrates both exact mutations" yes \
     && grep -q 'DRY_RUN: gh workflow run release.yml -R owner/repo -f merged-sha=amhead1' <<<"$am_release_dry" \
     && echo yes || echo no)"
 
+# -- #652's trigger audit: a push-raising merge dispatches nothing. Crew's App
+# token raises `push` like a human merge, so the release caller runs once on
+# that push; a dispatch on top would be a second release run for one merge.
+# These rows are the per-merge half of "one release merge, one release run";
+# .github/scripts/release-trigger-check.sh is the per-repository half.
+am_push_release="$(MERGE_RAISES_PUSH=yes AUTO_MERGE_SOURCE="ceremony-maintain's --auto-merge flags" \
+  am_probe 980 off amhead1 open '[{"name":"release"}]' 0 "" "" 0 "" "" merge "" release)"
+expect "push-raising: a release merges with no release_workflow configured" \
+  "pr merge 980 -R owner/repo --merge --match-head-commit amhead1" \
+  "$(cat "$AM/merges-980" 2>/dev/null)"
+expect "...exactly once" 1 "$(am_merges 980)"
+expect "...and dispatches nothing" 0 "$(am_dispatches 980)"
+expect "...saying why in the log" yes \
+  "$(grep -q '#980: release merged with a push-raising token — no release dispatch' <<<"$am_push_release" && echo yes || echo no)"
+expect "...and in the provenance, which names where the toggle was set" yes \
+  "$(grep -qF 'no dispatch — this merge raised' "$AM/posted-980" \
+    && grep -qF "auto_merge_release=merge\` on ceremony-maintain's --auto-merge flags" "$AM/posted-980" \
+    && echo yes || echo no)"
+MERGE_RAISES_PUSH=yes am_probe 981 off amhead1 open '[{"name":"release"}]' 0 "" "" 0 "" "" merge release.yml release >/dev/null
+expect "push-raising: a configured release_workflow is never dispatched" 0 "$(am_dispatches 981)"
+expect "...while the merge still lands once" 1 "$(am_merges 981)"
+am_push_post="$(MERGE_RAISES_PUSH=yes am_probe 982 merge amhead1 open "$NO_LABELS" 0 "" ci.yml 0)"
+expect "push-raising: post_merge_workflow is never dispatched" 0 "$(am_dispatches 982)"
+expect "...and the log says it was ignored" yes \
+  "$(grep -q '#982: post_merge_workflow ignored — this merge raised push' <<<"$am_push_post" && echo yes || echo no)"
+am_probe 983 off amhead1 open '[{"name":"release"}]' 0 "" "" 0 "" "" merge release.yml release >/dev/null
+expect "the Actions sweep (MERGE_RAISES_PUSH unset) still dispatches its release caller" 1 "$(am_dispatches 983)"
+expect "MERGE_RAISES_PUSH defaults to no at the script boundary" no \
+  "$(bash -c 'unset MERGE_RAISES_PUSH; . actions/labels-reconcile/labels-reconcile.sh; printf %s "$MERGE_RAISES_PUSH"')"
+expect "MERGE_RAISES_PUSH outside yes|no is refused" 2 \
+  "$(MERGE_RAISES_PUSH=maybe; validate_merge_raises_push 2>/dev/null; echo $?)"
+expect "push-raising: release auto-merge needs no release_workflow" MERGE \
+  "$(LABELS=$'state:needs-human\nrelease' AUTO_MERGE_RELEASE=merge RELEASE_WORKFLOW="" MERGE_RAISES_PUSH=yes \
+    AUTHOR="$FIXTURE_AUTHOR" MERGEABLE=MERGEABLE auto_merge_verdict state:needs-human)"
+
+# -- PR_NUMBERS (#652): ceremony-maintain's nomination replaces the open list.
+expect "PR_NUMBERS names the PRs a pass reconciles" "4 9" \
+  "$(PR_NUMBERS="4 9"; sweep_pr_numbers | paste -sd ' ' -)"
+expect "PR_NUMBERS set but empty is none" "" \
+  "$(PR_NUMBERS=""; sweep_pr_numbers)"
+expect "PR_NUMBERS unset lists the open PRs" "pr list -R owner/repo --state open --limit 100 --json number --jq .[].number" \
+  "$(unset PR_NUMBERS; REPO=owner/repo; gh() { printf '%s' "$*"; }; sweep_pr_numbers)"
+
+# -- driver= and planning= (#652) are settings, not label rows
+SETTINGS_CONF="$RTMP/settings-labels.conf"
+printf '%s\n' "panel=$BOT1 $BOT2" 'driver=crew' 'planning=crew' 'scope:x|C5DEF5|A scope' >"$SETTINGS_CONF"
+expect "driver= and planning= lines parse beside the panel" 0 \
+  "$(load_config "$SETTINGS_CONF" >/dev/null 2>&1; echo $?)"
+expect "...and the bootstrap never makes labels of them" "scope:x|C5DEF5|A scope" \
+  "$(configured_label_rows "$SETTINGS_CONF")"
+load_config "$FIXTURE_CONF"
+set_required_bots "$FIXTURE_AUTHOR"
+
 # -- a refused merge is loud, local and non-fatal (D5)
 am_fail="$(am_probe 907 merge amhead1 open "$NO_LABELS" 1)"
 am_fail_rc=0

@@ -63,6 +63,13 @@ SELF_WORKFLOW="${SELF_WORKFLOW:-${GITHUB_WORKFLOW:-}}"
 # repairs (#440 D2).
 # shellcheck source=lib/checks.sh
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../../lib/checks.sh"
+# planning= in labels.conf (#652), read by main through the shared reader.
+# shellcheck source=lib/driver.sh
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../../lib/driver.sh"
+# Who holds the plan: ceremony (the default) or crew, which turns the epic
+# sweep and its nudges off. Initialized for the pure fixtures, which never
+# reach main.
+PLANNING="${PLANNING:-ceremony}"
 
 # The status a per-issue subshell exits with when it walked away from an
 # unreadable fact (#247 D4). Distinguished from every other non-zero status so
@@ -1726,6 +1733,12 @@ itself, so a parse unchanged since the last echo never re-posts.*" >/dev/null
         concluded_queue_state=ready
         log "#$n: blockers closed -> ready" ;;
     esac
+  elif has_issue_label epic && [ "$PLANNING" = crew ]; then
+    # planning=crew (#652): the plan lives in crew, so ceremony's epic sweep
+    # and its two nudges — release-init-due and epic-complete — stand down.
+    # The epic keeps its queue label and every other duty below; the parser
+    # itself is untouched (frozen: bug fixes only).
+    log "#$n: epic sweep off (planning=crew)"
   elif has_issue_label epic; then
     if has_issue_label release && ! issue_comment_has_marker "$n" release-init-due; then
       release_doctrine_path=.ceremony/RELEASES.md
@@ -1928,14 +1941,37 @@ reconcile_issue_pass() { # $1 = issue, $2 = open|closed (default open)
   fi
 }
 
+# issue_in_scope N → 0 when this pass reconciles issue N (#652). ISSUE_NUMBERS
+# unset is the whole board, as every Actions sweep has always been; set, it is
+# the blank-separated issues ceremony-maintain nominated, and set but empty is
+# none. The board itself is still read whole either way: the board flags and
+# the window are decided over every open issue, and a partial read would be a
+# second, smaller board.
+issue_in_scope() {
+  [ -n "${ISSUE_NUMBERS+x}" ] || return 0
+  case " $(tr '\n\t' '  ' <<<"$ISSUE_NUMBERS") " in
+    *" $1 "*) return 0 ;;
+  esac
+  return 1
+}
+
 main() {
   local owner name
   REPO="${REPO:?set REPO to owner/name}"
   LABELS_CONF="${LABELS_CONF:-.github/labels.conf}"
   load_issueflow_config "$LABELS_CONF"
+  PLANNING="$(conf_planning "$LABELS_CONF")" || return 2
   if [ "${EVENT_NAME:-}" = issues ] && [ "${EVENT_ACTION:-}" = opened ]; then
     reconcile_opened_issue "${EVENT_ISSUE:?set EVENT_ISSUE for issues:opened}"
   fi
+  # The same opened-issue rule for a driver with no event (#652):
+  # ceremony-maintain names the issues created since its last pass, the
+  # window an `issues: opened` run would have seen.
+  local opened
+  for opened in ${OPENED_ISSUES:-}; do
+    reconcile_opened_issue "$opened" ||
+      log "#$opened: the opened-issue check failed — continuing"
+  done
   owner="${REPO%%/*}"
   name="${REPO#*/}"
   # crew#321 released a live claim because the open side read only closing
@@ -2035,7 +2071,7 @@ main() {
   fi
   closed_numbers="$(jq -r '.[] | select(has("pull_request") | not) | .number' <<<"$closed_json")"
   while IFS= read -r n; do
-    [ -n "$n" ] && reconcile_issue_pass "$n" closed
+    [ -n "$n" ] && issue_in_scope "$n" && reconcile_issue_pass "$n" closed
   done <<<"$closed_numbers"
 
   # A command substitution in a for list suppresses errexit. Capture and
@@ -2173,7 +2209,7 @@ main() {
     log "no open issues."
   else
     while IFS= read -r n; do
-      [ -n "$n" ] && reconcile_issue_pass "$n"
+      [ -n "$n" ] && issue_in_scope "$n" && reconcile_issue_pass "$n"
     done <<<"$issue_numbers"
   fi
   log "reconciled."

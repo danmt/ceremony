@@ -83,8 +83,16 @@ jobs:
           path: .ceremony-src
       # Two steps with mutually exclusive `if:`s, because a `uses:` path must be
       # a literal — the same fork labels-sweep.yml wears.
+      # The single-driver guard (#652): under driver=crew in
+      # .github/labels.conf crew's engine services rerun asks, so this job
+      # stands down and a caller not yet rewritten cannot rerun twice.
+      - name: driver gate
+        id: driver
+        env:
+          CEREMONY_DIR: ${{ github.repository == 'heavy-duty/ceremony' && '.' || '.ceremony-src' }}
+        run: bash "$CEREMONY_DIR/lib/driver.sh" gate rerun
       - name: service rerun-owed
-        if: github.repository != 'heavy-duty/ceremony'
+        if: steps.driver.outputs.run == 'yes' && github.repository != 'heavy-duty/ceremony'
         uses: ./.ceremony-src/actions/ci-rerun
         env:
           GH_TOKEN: ${{ github.token }}
@@ -93,7 +101,7 @@ jobs:
           ACTOR: ${{ github.event.sender.login }}
           EVENT_LABEL: ${{ github.event.label.name }}
       - name: service rerun-owed (dogfood — the workspace IS ceremony)
-        if: github.repository == 'heavy-duty/ceremony'
+        if: steps.driver.outputs.run == 'yes' && github.repository == 'heavy-duty/ceremony'
         uses: ./actions/ci-rerun
         env:
           GH_TOKEN: ${{ github.token }}

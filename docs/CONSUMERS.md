@@ -1180,6 +1180,221 @@ release PR is re-checked on every push.
 
 The release guard is available at `0.8.0` and later.
 
+## Engine tools: the driver and ceremony-maintain
+
+Ceremony states the rules; a driver runs them. Each repository names its
+driver in `.github/labels.conf`, and exactly one driver sweeps it, because
+the reconciler assumes it never races itself. The engine tools are
+available at `0.8.0` and later, and every part of them is opt-in.
+
+### `driver=` and `planning=`
+
+Two optional lines in `.github/labels.conf`:
+
+| line | meaning | no line |
+| --- | --- | --- |
+| `driver=actions` | the Actions sweep runs the board, as it always has | this is the default |
+| `driver=crew` | crew's engine runs the board with `bin/ceremony-maintain`; the Actions sweep and rerun service stand down | — |
+| `planning=crew` | crew holds the plan: the epic sweep and its two nudges (`release-init-due`, `epic-complete`) are off | `planning=ceremony`: ceremony's epic sweep runs |
+
+Any other value, or a line written twice, fails the run that reads it: a
+typo that silently meant `actions` would put two sweepers on one board.
+There is no automatic fallback and no heartbeat. When crew's engine is
+down, crew alerts; a human dispatches the sweep by hand from the Actions
+tab, or sets `driver=actions` to hand the repository back.
+
+**The single-driver guard.** Under `driver=crew`, the sweep in
+`labels-sweep.yml` runs on a `workflow_dispatch` by a person and on
+nothing else: a schedule, or a dispatch by a bot (the `trigger` job of a
+caller not yet rewritten), stands down at its first step. The rerun
+service in `ci-rerun.yml` always stands down, because the engine services
+rerun asks. `lib/driver.sh` decides; `test/driver.test.sh` pins each step to
+it. So a repository that sets `driver=crew` before rewriting its caller
+runs empty jobs, never a second sweeper.
+
+`planning=crew` changes nothing else. Epics keep their queue label and
+every other duty, `blocked` keeps its dependency rule, and the epic parser
+is unchanged.
+
+### The housekeeping caller under `driver=crew`
+
+Under `driver=crew` the housekeeping caller keeps no PR or issue
+trigger and no schedule: only a sweep and a taxonomy bootstrap a human
+dispatches by hand. The engine's own label writes then start no runs.
+
+The complete housekeeping caller for a `driver=crew` repository:
+
+```yaml
+# category: housekeeping
+name: housekeeping
+# driver=crew (#652): crew's engine runs this repository's bookkeeping with
+# bin/ceremony-maintain. This caller is the hand-operated fallback and
+# nothing else: no PR or issue trigger, no schedule. Dispatch it from the
+# Actions tab while the engine is down; a bare dispatch also bootstraps the
+# label taxonomy.
+on:
+  workflow_dispatch:
+    inputs:
+      bootstrap:
+        description: Bootstrap the label taxonomy before sweeping
+        type: choice
+        options: ["yes", "no"]
+        default: "yes"
+permissions: {}
+jobs:
+  sweep:
+    permissions:
+      contents: read
+      checks: read          # mergeability/check-rollup read for PR state
+      statuses: read        # commit-status rollup read for PR state
+      actions: read         # workflow-run nodes inside the check rollup — private repos do not imply it
+      issues: write
+      pull-requests: write
+    uses: heavy-duty/ceremony/.github/workflows/labels-sweep.yml@<pinned-tag>
+    with:
+      pr_workflow_name: housekeeping
+```
+
+It passes no `post_merge_workflow` or `release_workflow`: see
+[The trigger audit](#the-trigger-audit-one-release-merge-one-release-run).
+A `runner:` line routes the sweep as in
+[Housekeeping caller](#housekeeping-caller).
+
+**The refs guard moves into CI.** With no PR trigger left in the
+housekeeping caller, `refs-not-closing` runs as a job of the repository's
+own CI workflow, on `pull_request`. It reads the closing-issue graph
+through the API and checks out nothing, so the read-only token of a fork
+PR is enough:
+
+```yaml
+  refs-not-closing:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: heavy-duty/ceremony/actions/refs-not-closing@<pinned-tag>
+```
+
+CI's `pull_request` trigger runs on `opened`, `synchronize` and `reopened`,
+so a closing keyword added by a body edit alone is caught at the next push.
+Adding `edited` to CI's types would re-run every CI job on every body edit,
+and a skipped job reads as passing; so keep the default types.
+
+**Moving a repository to `driver=crew`** is one PR, made once crew's
+engine drives the repository: add `driver=crew` to `.github/labels.conf`,
+replace `housekeeping.yml` with the stub above (keeping your `runner:`
+routing), and add the guard job to CI. Branch protection keeps requiring
+`refs-not-closing`; the check name is unchanged.
+
+### `ceremony-maintain`
+
+One entry point for every bookkeeping and housekeeping script, outside
+Actions. Crew's engine runs it from a checkout of the repository's pinned
+ceremony, with the repository's default branch checked out beside it:
+
+```sh
+# the tick: the whole board, from the cursor the last pass printed
+GH_TOKEN=… ceremony/bin/ceremony-maintain --repo owner/name --tree ./checkout --cursor v1.1765190000.1765188000
+# an outbox message: one item, now
+GH_TOKEN=… ceremony/bin/ceremony-maintain --repo owner/name --tree ./checkout --pr 412
+GH_TOKEN=… ceremony/bin/ceremony-maintain --repo owner/name --tree ./checkout --issue 398
+```
+
+It runs ceremony's own scripts, the ones the Actions sweep runs:
+`labels-scope`, `ci-rerun`, `labels-reconcile` (with auto-merge) and
+`issueflow-reconcile`, plus the release guard where the pinned ceremony
+carries it. It never checks out a PR head. Its inputs are a GitHub token
+(`GH_TOKEN`) and the checked-out default branch, for `.github/labels.conf`;
+`.github/labeler.yml` is read through the API at the default branch.
+
+**The interface is stable from `0.8.0`.** Arguments, exit codes and the
+`maintain:` lines change only with a major version.
+
+| argument | meaning |
+| --- | --- |
+| `--repo OWNER/NAME` | required: the repository |
+| `--pr N` | one pull request: scope, rerun ask, state, release guard |
+| `--issue N` | one issue: the issue flow |
+| `--cursor TOKEN` | a `--repo` pass resumes from the cursor the previous pass printed |
+| `--full` | a full `--repo` pass whatever the cursor says |
+| `--tree DIR` | the checked-out default branch (default `.`) |
+| `--auto-merge MODE` | `off` (default), `merge`, `squash` or `rebase`, as the sweep's `auto_merge` |
+| `--auto-merge-release MODE` | the same, for release PRs, as `auto_merge_release` |
+| `--dry-run` | narrate every write instead of making it |
+
+| exit | meaning |
+| --- | --- |
+| `0` | the pass ran and every step succeeded or had nothing to do |
+| `1` | the pass ran to the end and a step failed; its `step <name> failed` line names it. Retry next tick |
+| `2` | usage or configuration error; nothing was written |
+| `3` | the repository's driver is not `crew`; nothing was read or written |
+
+Every output line is `<component>: <text>`, the components being
+`maintain` and the scripts it runs. The lines a driver may parse:
+
+```text
+maintain: pass <full|incremental> repo=<owner/name> scope=<repo|pr:N|issue:N>
+maintain: step <name> <ok|failed|skipped> [— <reason>]
+maintain: cursor <token>
+```
+
+`cursor` is the last line of a `--repo` pass that exits `0` or `1`. The
+token is opaque: store it and hand it back. A pass whose board read failed
+hands back the cursor it was given, so nothing it missed falls out of the
+next window.
+
+**Incremental, safe every five minutes.** With a cursor, a pass reads only
+what moved: PRs updated since the last pass, PRs whose head's checks
+started or finished, and PRs whose mergeability disagrees with
+`blocker:conflict` or is still being computed; issues updated, every open
+`blocked` issue (a blocker closing moves the blocked issue without touching
+it) and, unless `planning=crew`, every open `epic`. Issues opened since the
+last pass get the opened-issue rule an `issues: opened` run applied. With
+no cursor, with `--full`, and once an hour whatever the cursor says, the
+pass is full: staleness, claim reclaim and the weekly nudges are judged
+there. Every step converges, and a `rerun-owed` ask is serviced once: a
+pass services it only when the label is newer than the last rerun outcome
+posted, so a refused rerun is never retried.
+
+**The token must raise events.** Crew's App installation token does, as a
+personal token does; Actions' `GITHUB_TOKEN` does not. An auto-merge made
+by `ceremony-maintain` raises `push` like a human's merge, so it dispatches
+nothing by hand (next section).
+
+### The trigger audit: one release merge, one release run
+
+A merge made with Actions' `GITHUB_TOKEN` raises no `push`, which is why
+the sweep's auto-merge dispatches `release_workflow` and
+`post_merge_workflow` by hand. A merge made with crew's App token raises
+`push` like a human's, so in an engine-driven repository each hand
+dispatch would start its workflow a second time: two release runs for one
+merge. So:
+
+- `ceremony-maintain` never dispatches either workflow, and merges a
+  release PR under `--auto-merge-release` without one: the release caller
+  runs once, on the push the merge raised.
+- A `driver=crew` caller passes neither input. Under `driver=actions` both
+  keep their meaning, because there the merge is `GITHUB_TOKEN`'s.
+
+`actions/release-trigger` checks the repository's side of this. Add it to
+CI beside the other guards:
+
+```yaml
+      - uses: heavy-duty/ceremony/actions/release-trigger@<pinned-tag>
+```
+
+It fails when no caller of ceremony's `release.yml` is started by `push`
+(a release merge would ship nothing), when two callers start on one push
+for the same release track (it would ship twice), and, under
+`driver=crew`, when anything dispatches a release run by hand: a
+non-empty `release_workflow:` or `post_merge_workflow:`, or a
+`gh workflow run` of a release caller. A repository with no release caller
+passes. Together with `ceremony-maintain`'s own rule (pinned in
+`test/labels-reconcile.test.sh`), that is one release merge, one release
+run.
+
 ## Labels automation
 
 The labels automation is two reusable workflows since #209, adopted
