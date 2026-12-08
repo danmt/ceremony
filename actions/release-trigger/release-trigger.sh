@@ -11,16 +11,24 @@
 # What makes "exactly one" hold is two facts about the repository's tree, and
 # this script reads both:
 #   1. each release track has exactly one caller of ceremony's release.yml
-#      that `push` starts — zero and a merge ships nothing, two and it ships
-#      twice; a caller nothing pushes (a scratch exercise) starts no run;
+#      that a push to the default branch is guaranteed to start — zero and a
+#      merge ships nothing, two and it ships twice. A push trigger counts only
+#      when its branch filter admits the default branch; a `paths` filter can
+#      skip the release merge, so it is a failure, not a guess; a caller no
+#      push starts (a scratch exercise) starts no run.
 #   2. under driver=crew nothing dispatches a release run by hand.
 # The per-merge half — a push-raising merge dispatches nothing — is
 # labels-reconcile's, pinned in test/labels-reconcile.test.sh.
 #
-# Line-based on purpose, like the repository's other workflow guards: comments
-# are stripped, and a shape it cannot read is reported rather than guessed.
+# PARSED WITH yq (mikefarah v4, preinstalled on GitHub's Ubuntu runners), not
+# by line shape: indentation, flow mappings and inline trigger lists all read
+# the same. Whatever yq cannot attribute — a release.yml reference in the
+# text that no job's `uses:` accounts for — fails rather than passes, because
+# this guard's whole failure mode is silence.
 #
 # Usage: release-trigger.sh [workflows-dir] [labels-conf]
+#   DEFAULT_BRANCH — the branch a release merge pushes to (the action passes
+#   the repository's; without it, origin/HEAD, then a usage error).
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -32,61 +40,102 @@ conf="${2:-${LABELS_CONF:-.github/labels.conf}}"
 
 say() { printf 'release-trigger: %s\n' "$*"; }
 
+# Herestrings, never `| grep -q`, throughout: grep -q exits at its first
+# match, the writer takes EPIPE, and `pipefail` turns a match into a failure
+# (#364) — a push trigger read as no trigger, at random.
+yq_version="$(yq --version 2>/dev/null || true)"
+if ! grep -q 'mikefarah' <<<"$yq_version"; then
+  say "yq (mikefarah, v4) is required to read the workflows — it is preinstalled on GitHub's Ubuntu runners" >&2
+  exit 2
+fi
+
+default_branch="${DEFAULT_BRANCH:-}"
+if [ -z "$default_branch" ]; then
+  default_branch="$(git symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null || true)"
+  default_branch="${default_branch#origin/}"
+fi
+[ -n "$default_branch" ] || {
+  say "set DEFAULT_BRANCH: the branch a release merge pushes to is unknown" >&2
+  exit 2
+}
+
 driver=actions
 if [ -f "$conf" ]; then
   driver="$(conf_driver "$conf")" || exit 2
 fi
 
-# strip_comments FILE → the file with YAML comments removed, line-aligned. A
-# `#` opens a comment at the start of a line or after a blank; quoted `#`s in
-# this family's workflows do not occur in the keys read here.
-strip_comments() {
-  sed -e 's/^[[:space:]]*#.*$//' -e 's/[[:space:]]#.*$//' "$1"
+RELEASE_USES='^(heavy-duty/ceremony/\.github/workflows/release\.yml@.+|\./\.github/workflows/release\.yml)$'
+
+# glob_match PATTERN NAME → 0 when GitHub's filter glob matches: `*` within a
+# path segment, `**` across them, `?` one character; everything else literal.
+glob_match() {
+  local glob="$1" name="$2" re="" c i=0 n="${#1}"
+  while [ "$i" -lt "$n" ]; do
+    c="${glob:i:1}"
+    case "$c" in
+      \*)
+        if [ "${glob:i:2}" = '**' ]; then re="$re.*"; i=$((i + 2)); continue; fi
+        re="${re}[^/]*" ;;
+      \?) re="${re}[^/]" ;;
+      [][\\.^\$+\(\)\{\}\|]) re="$re\\$c" ;;
+      *) re="$re$c" ;;
+    esac
+    i=$((i + 1))
+  done
+  [[ "$name" =~ ^$re$ ]]
 }
 
-# triggers FILE → the workflow's trigger names, one per line, whatever the
-# spelling: `on: push`, `on: [push, pull_request]`, or a block.
-triggers() {
-  strip_comments "$1" | awk '
-    /^on:/ || /^"on":/ || /^true:/ {
-      rest = $0; sub(/^[^:]*:[ \t]*/, "", rest)
-      if (rest != "") {
-        gsub(/[\[\]{} \t]/, "", rest)
-        n = split(rest, parts, ",")
-        for (i = 1; i <= n; i++) { k = parts[i]; sub(/:.*/, "", k); if (k != "") print k }
-        exit
-      }
-      on = 1; next
-    }
-    on && /^[^ \t]/ { exit }
-    on && /^  [A-Za-z_]/ { k = $0; sub(/^  /, "", k); sub(/:.*/, "", k); print k }
-  '
+# branch_admitted FILTER-KIND PATTERNS... → 0 when a push to the default
+# branch passes. `branches`: the last matching pattern decides, a `!` pattern
+# excluding; `branches-ignore`: any match excludes.
+branch_admitted() {
+  local kind="$1" admitted=no p
+  shift
+  if [ "$kind" = branches-ignore ]; then
+    for p in "$@"; do glob_match "$p" "$default_branch" && return 1; done
+    return 0
+  fi
+  for p in "$@"; do
+    case "$p" in
+      '!'*) glob_match "${p#!}" "$default_branch" && admitted=no ;;
+      *) glob_match "$p" "$default_branch" && admitted=yes ;;
+    esac
+  done
+  [ "$admitted" = yes ]
 }
 
-# release_tracks FILE → one line per job that calls ceremony's release.yml:
-# its track, `path=<path> tag-prefix=<prefix>` (the inputs' defaults: `.` and
-# empty). A release track is what a caller per app is for (0.7.9), so two
-# callers are a defect only when they release the same track.
-release_tracks() {
-  strip_comments "$1" | awk '
-    function flush() {
-      if (caller) printf "path=%s tag-prefix=%s\n", (path == "" ? "." : path), prefix
-      caller = 0; path = ""; prefix = ""
-    }
-    /^jobs:/ { jobs = 1; next }
-    jobs && /^[^ \t]/ { flush(); jobs = 0 }
-    !jobs { next }
-    /^  [A-Za-z0-9_-]+:[ \t]*$/ { flush(); next }
-    /^    uses:[ \t]*/ {
-      u = $0; sub(/^    uses:[ \t]*/, "", u); gsub(/["\047]/, "", u)
-      if (u ~ /^heavy-duty\/ceremony\/\.github\/workflows\/release\.yml@/ || u == "./.github/workflows/release.yml") caller = 1
-      next
-    }
-    /^      path:[ \t]*/ { v = $0; sub(/^      path:[ \t]*/, "", v); gsub(/["\047]/, "", v); path = v; next }
-    /^      tag-prefix:[ \t]*/ { v = $0; sub(/^      tag-prefix:[ \t]*/, "", v); gsub(/["\047]/, "", v); prefix = v; next }
-    END { flush() }
-  '
+# push_verdict FILE → ADMITTED | NONE (no push trigger) | FILTERED:<why> |
+# PATHS:<key> — what a push of a merge to the default branch does to FILE.
+push_verdict() {
+  local file="$1" kind keys k
+  kind="$(yq -r '.on | type' "$file")"
+  case "$kind" in
+    '!!str') [ "$(yq -r '.on' "$file")" = push ] && echo ADMITTED || echo NONE; return ;;
+    '!!seq') grep -qx push <<<"$(yq -r '.on[]' "$file")" && echo ADMITTED || echo NONE; return ;;
+    '!!map') ;;
+    *) echo NONE; return ;;
+  esac
+  [ "$(yq -r '.on | has("push")' "$file")" = true ] || { echo NONE; return; }
+  [ "$(yq -r '.on.push | type' "$file")" = '!!map' ] || { echo ADMITTED; return; }
+  keys="$(yq -r '.on.push | keys | .[]' "$file")"
+  for k in paths paths-ignore; do
+    if grep -qx "$k" <<<"$keys"; then echo "PATHS:$k"; return; fi
+  done
+  local -a pats=()
+  for k in branches branches-ignore; do
+    grep -qx "$k" <<<"$keys" || continue
+    mapfile -t pats < <(yq -r ".on.push.\"$k\" | (select(type == \"!!seq\") | .[]), (select(type == \"!!str\"))" "$file")
+    if branch_admitted "$k" ${pats[@]+"${pats[@]}"}; then echo ADMITTED; else echo "FILTERED:$k excludes $default_branch"; fi
+    return
+  done
+  if grep -qxE 'tags|tags-ignore' <<<"$keys"; then
+    echo "FILTERED:a tags filter with no branches filter starts no branch push"
+    return
+  fi
+  echo ADMITTED
 }
+
+strip_comments() { sed -e 's/^[[:space:]]*#.*$//' -e 's/[[:space:]]#.*$//' "$1"; }
 
 shopt -s nullglob
 files=()
@@ -95,28 +144,51 @@ files=()
 failures=0
 fail() { say "FAIL: $*"; failures=$((failures + 1)); }
 
-on_push=() # "<track>\t<file>" for every release caller push starts
+on_push=() # "<track>\t<file>" for every release caller a merge's push starts
 callers=0
-caller_names=()
+caller_tokens=() # every release caller's file name and workflow name
 for file in "${files[@]}"; do
-  tracks="$(release_tracks "$file")"
+  if ! yq -e '.' "$file" >/dev/null 2>&1; then
+    fail "$file: yq cannot read it, so its release calls cannot be counted"
+    continue
+  fi
+  tracks="$(RELEASE_USES="$RELEASE_USES" yq -r '
+    (.jobs // {}) | to_entries | .[]
+    | select((.value.uses // "") | test(env(RELEASE_USES)))
+    | "path=" + ((.value.with.path // ".") | tostring) + " tag-prefix=" + ((.value.with."tag-prefix" // "") | tostring)' "$file")"
+  attributed=0
+  [ -z "$tracks" ] || attributed="$(grep -c . <<<"$tracks")"
+  # Every `uses:` of ceremony's release.yml in the text, in block or flow
+  # style, wherever it sits. One that no job's uses: accounts for — a step,
+  # a misindented job — is a call yq read differently from GitHub, or not at
+  # all; either way the count below would be a guess.
+  mentioned="$(strip_comments "$file" | grep -cE "(^|[{,])[[:space:]]*(-[[:space:]]+)?uses:[[:space:]]*[\"']?(heavy-duty/ceremony/\.github/workflows/release\.yml@|\./\.github/workflows/release\.yml)" || true)"
+  if [ "$mentioned" -gt "$attributed" ]; then
+    fail "$file: names ceremony's release.yml $mentioned time(s) but $attributed job uses: line(s) account for it — a call this check cannot attribute to a job"
+  fi
   [ -n "$tracks" ] || continue
   callers=$((callers + 1))
-  if triggers "$file" | grep -qx push; then
-    caller_names+=("$(basename "$file")")
-    while IFS= read -r track; do
-      on_push+=("$track"$'\t'"$file")
-      say "$file: a release caller started by push ($track)"
-    done <<<"$tracks"
-  else
-    say "$file: calls release.yml but no push starts it — no release run on a merge"
-  fi
+  caller_tokens+=("$(basename "$file")")
+  name="$(yq -r '.name // ""' "$file")"
+  [ -z "$name" ] || caller_tokens+=("$name")
+  verdict="$(push_verdict "$file")"
+  case "$verdict" in
+    ADMITTED)
+      while IFS= read -r track; do
+        on_push+=("$track"$'\t'"$file")
+        say "$file: a release caller a push to $default_branch starts ($track)"
+      done <<<"$tracks"
+      ;;
+    NONE) say "$file: calls release.yml but no push starts it — no release run on a merge" ;;
+    FILTERED:*) say "$file: calls release.yml but its push trigger does not admit $default_branch (${verdict#FILTERED:}) — no release run on a merge" ;;
+    PATHS:*) fail "$file: a ${verdict#PATHS:} filter on its push trigger can skip a release merge — a release caller must not filter by path" ;;
+  esac
 done
 
 if [ "$callers" -eq 0 ]; then
   say "no caller of ceremony's release.yml under $workflows_dir — nothing to release, nothing to check"
 elif [ "${#on_push[@]}" -eq 0 ]; then
-  fail "no release caller is started by push, so a release merge starts no release run"
+  fail "no release caller is started by a push to $default_branch, so a release merge starts no release run"
 else
   dupes="$(printf '%s\n' "${on_push[@]}" | cut -f1 | sort | uniq -d)"
   while IFS= read -r track; do
@@ -128,18 +200,26 @@ fi
 # The hand dispatches, forbidden where the merge raises push.
 if [ "$driver" = crew ]; then
   for file in "${files[@]}"; do
-    while IFS=: read -r line_number text; do
-      key="${text#"${text%%[![:space:]]*}"}"
-      key="${key%%:*}"
-      value="${text#*:}"
-      value="$(sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' <<<"$value")"
-      case "$value" in "" | '""' | "''") continue ;; esac
-      fail "$file:$line_number: $key: $value — under driver=crew the merge raises push, so this hand dispatch starts its workflow a second time; remove it"
-    done < <(strip_comments "$file" | grep -nE '^[[:space:]]+(release_workflow|post_merge_workflow):' || true)
-    for name in ${caller_names[@]+"${caller_names[@]}"}; do
-      while IFS=: read -r line_number _; do
-        fail "$file:$line_number: dispatches the release caller $name by hand — under driver=crew the merge's push already starts it"
-      done < <(strip_comments "$file" | grep -nE "gh[[:space:]]+workflow[[:space:]]+run[[:space:]]+[\"']?$name([\"'[:space:]]|$)" || true)
+    yq -e '.' "$file" >/dev/null 2>&1 || continue
+    # shellcheck disable=SC2016 # $job is yq's
+    while IFS= read -r found; do
+      [ -n "$found" ] || continue
+      fail "$file: $found — under driver=crew the merge raises push, so this hand dispatch starts its workflow a second time; remove it"
+    done < <(yq -r '
+      (.jobs // {}) | to_entries | .[] | .key as $job
+      | (.value.with // {}) | to_entries | .[]
+      | select(.key == "release_workflow" or .key == "post_merge_workflow")
+      | select((.value // "") | tostring | length > 0)
+      | "job " + $job + " passes " + .key + ": " + (.value | tostring)' "$file")
+    runs="$(yq -r '(.jobs // {}) | .[] | (.steps // [])[] | (.run // "")' "$file")"
+    for token in ${caller_tokens[@]+"${caller_tokens[@]}"}; do
+      quoted="$(printf '%s' "$token" | sed 's/[][\.*^$+?(){}|/]/\\&/g')"
+      if grep -qE "gh[[:space:]]+workflow[[:space:]]+run[[:space:]]+[\"']?$quoted([\"'[:space:]]|$)" <<<"$runs"; then
+        fail "$file: a step runs \`gh workflow run $token\` — under driver=crew the merge's push already starts that release caller"
+      fi
+      if grep -qE "actions/workflows/[\"']?${quoted}[\"']?/dispatches" <<<"$runs"; then
+        fail "$file: a step calls the dispatches API for $token — under driver=crew the merge's push already starts that release caller"
+      fi
     done
   done
 fi

@@ -7,6 +7,8 @@
 #   driver=crew | driver=actions     — the one sweeper. No line means actions.
 #   planning=crew | planning=ceremony — who holds the plan. No line means
 #                                      ceremony; crew turns the epic sweep off.
+#   auto_merge= / auto_merge_release= — off | merge | squash | rebase, read
+#                                      by ceremony-maintain. No line means off.
 #
 # EXACTLY ONE DRIVER SWEEPS A REPOSITORY, because the reconciler assumes it
 # never races itself ("request the human once"). So the Actions sweep asks
@@ -68,6 +70,19 @@ conf_driver() { # $1 = labels.conf → crew | actions (no line: actions)
 
 conf_planning() { # $1 = labels.conf → crew | ceremony (no line: ceremony)
   conf_one_setting "$1" planning ceremony crew ceremony
+}
+
+# The merge policy where crew's engine presses merge (#652). Ceremony states
+# the policy and the engine presses: these are the sweep's auto_merge and
+# auto_merge_release inputs, moved into the repository's own conf so a
+# repository on the driver=crew caller keeps them. Same closed set, same
+# default: off, the human merges.
+conf_auto_merge() { # $1 = labels.conf → off | merge | squash | rebase
+  conf_one_setting "$1" auto_merge off off merge squash rebase
+}
+
+conf_auto_merge_release() { # $1 = labels.conf → off | merge | squash | rebase
+  conf_one_setting "$1" auto_merge_release off off merge squash rebase
 }
 
 # driver_gate ROLE DRIVER EVENT ACTOR → yes | no — may this Actions job run?

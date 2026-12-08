@@ -641,6 +641,46 @@ check "planning=crew and driver=crew leave the issue-flow loader working" 0 "" \
   load_issueflow_config "$TMP/planned.conf"
 check "planning=crew is read" 0 "crew" conf_planning "$TMP/planned.conf"
 
+# The opened-issue rule for a driver with no event (#652): it fires once per
+# issue, never over triage. Two consecutive passes name the same issue (an
+# overlapping window); the second must stand down.
+load_issueflow_config "$TMP/good.conf"
+ev() { # $1 = label, $2 = actor → one labeled timeline event
+  jq -n --arg l "$1" --arg a "$2" '{event: "labeled", label: {name: $l}, actor: {login: $a}}'
+}
+check "a fresh issue's empty timeline: the rule is owed" 0 "OPEN" opened_rule_settled <<<'[]'
+check "a needs-triage label event: the rule already ran" 0 "SETTLED" \
+  opened_rule_settled <<<"[$(ev needs-triage github-actions)]"
+check "triage's ready: triage has acted" 0 "SETTLED" \
+  opened_rule_settled <<<"[$(ev ready triage-two)]"
+check "an outsider's own ready is no triage: the rule is owed" 0 "OPEN" \
+  opened_rule_settled <<<"[$(ev ready outsider)]"
+check "an unrelated label event is no triage" 0 "OPEN" \
+  opened_rule_settled <<<"[$(ev scope:one triage-two)]"
+opened_passes() { # $1 = timeline JSON served for issue 77 → what the loop did
+  (
+    REPO=owner/repo
+    served="$1"
+    # shellcheck disable=SC2317,SC2329 # invoked indirectly by reconcile_opened_issues
+    gh() { printf '%s\n' "$served"; }
+    # shellcheck disable=SC2317,SC2329 # invoked indirectly by reconcile_opened_issues
+    reconcile_opened_issue() { printf 'APPLIED #%s\n' "$1"; }
+    reconcile_opened_issues 77 2>&1
+  )
+}
+check "pass one: the opened rule applies to a fresh issue" 0 "APPLIED #77" opened_passes '[]'
+check "pass two, after the rule added needs-triage: it stands down" 0 "#77: opened-issue check already settled" \
+  opened_passes "[$(ev needs-triage maintain-bot)]"
+check_absent "...and does not apply again" 0 "APPLIED" opened_passes "[$(ev needs-triage maintain-bot)]"
+check_absent "after triage swapped needs-triage for ready: ready survives" 0 "APPLIED" \
+  opened_passes "[$(ev needs-triage maintain-bot), $(ev ready triage-one)]"
+check_absent "a paginated timeline (two pages) is read whole" 0 "APPLIED" \
+  opened_passes "[] [$(ev needs-triage maintain-bot)]"
+# shellcheck disable=SC2016 # positional parameter belongs to the isolated shell
+check "an unreadable timeline skips the rule, never guesses" 0 "opened-issue check skipped" \
+  bash -c '. "$1"; REPO=o/r; gh() { echo boom >&2; return 1; }; reconcile_opened_issue() { echo APPLIED; }; reconcile_opened_issues 5' _ \
+  "$ROOT/actions/issueflow-reconcile/issueflow-reconcile.sh"
+
 # ISSUE_NUMBERS (#652): unset is the whole board; set is ceremony-maintain's
 # nomination; set but empty is none.
 # shellcheck disable=SC2016 # positional parameter belongs to the isolated shell

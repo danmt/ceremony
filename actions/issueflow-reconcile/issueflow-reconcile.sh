@@ -1941,6 +1941,45 @@ reconcile_issue_pass() { # $1 = issue, $2 = open|closed (default open)
   fi
 }
 
+# opened_rule_settled → SETTLED | OPEN — the issue's timeline events (a JSON
+# array) on stdin, the triage actors loaded. The opened-issue rule is not
+# idempotent: it adds needs-triage whenever the label is absent and strips the
+# queue labels with it. An `issues: opened` event fires it once; a driver with
+# no event names "issues opened since my last pass", and an overlapping or
+# repeated window would fire it again — re-adding needs-triage over triage's
+# `ready`. So for that driver the rule stands down once the issue's history
+# shows it already happened (a needs-triage label event) or triage already
+# acted (a queue label set by a triage actor) (#652).
+opened_rule_settled() {
+  local actors
+  actors="$(printf '%s\n' ${TRIAGE_ACTORS[@]+"${TRIAGE_ACTORS[@]}"} | jq -R . | jq -s .)"
+  jq -r --argjson actors "$actors" '
+    [ .[]? | select(.event == "labeled")
+      | select(.label.name == "needs-triage"
+               or ((.label.name | IN("epic", "ready", "claimed", "blocked"))
+                   and ((.actor.login // "") | IN($actors[])))) ]
+    | if length > 0 then "SETTLED" else "OPEN" end'
+}
+
+# reconcile_opened_issues N... — the opened-issue rule for issues a driver
+# with no event names, each behind opened_rule_settled.
+reconcile_opened_issues() {
+  local opened opened_timeline
+  for opened in "$@"; do
+    if ! guarded_read opened_timeline gh api --paginate \
+        "repos/$REPO/issues/$opened/timeline?per_page=100"; then
+      log "#$opened: opened-issue check skipped — the timeline was unreadable: $(read_failure_reason "$READ_FAILURE_STDERR")"
+      continue
+    fi
+    if [ "$(jq -s 'add // []' <<<"$opened_timeline" | opened_rule_settled)" = SETTLED ]; then
+      log "#$opened: opened-issue check already settled — triage has seen it"
+      continue
+    fi
+    reconcile_opened_issue "$opened" ||
+      log "#$opened: the opened-issue check failed — continuing"
+  done
+}
+
 # issue_in_scope N → 0 when this pass reconciles issue N (#652). ISSUE_NUMBERS
 # unset is the whole board, as every Actions sweep has always been; set, it is
 # the blank-separated issues ceremony-maintain nominated, and set but empty is
@@ -1967,11 +2006,9 @@ main() {
   # The same opened-issue rule for a driver with no event (#652):
   # ceremony-maintain names the issues created since its last pass, the
   # window an `issues: opened` run would have seen.
-  local opened
-  for opened in ${OPENED_ISSUES:-}; do
-    reconcile_opened_issue "$opened" ||
-      log "#$opened: the opened-issue check failed — continuing"
-  done
+  local -a opened_issues=()
+  read -r -a opened_issues <<<"${OPENED_ISSUES:-}"
+  reconcile_opened_issues ${opened_issues[@]+"${opened_issues[@]}"}
   owner="${REPO%%/*}"
   name="${REPO#*/}"
   # crew#321 released a live claim because the open side read only closing

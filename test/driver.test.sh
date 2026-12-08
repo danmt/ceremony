@@ -34,6 +34,12 @@ check "no planning line means ceremony" 0 "ceremony" conf_planning "$(conf none)
 check "planning=crew is read" 0 "crew" conf_planning "$(conf planned planning=crew)"
 check "an unknown planning is refused" 2 "planning=jira" conf_planning "$(conf badplan planning=jira)"
 check "a key that only starts the same is not the setting" 0 "actions" conf_driver "$(conf prefix drivers=crew)"
+check "no auto_merge line means off" 0 "off" conf_auto_merge "$(conf none)"
+check "auto_merge=squash is read" 0 "squash" conf_auto_merge "$(conf am auto_merge=squash)"
+check "auto_merge_release=merge is read, apart from auto_merge" 0 "merge" \
+  conf_auto_merge_release "$(conf amr auto_merge=squash auto_merge_release=merge)"
+check "auto_merge_release= is not read as auto_merge=" 0 "off" conf_auto_merge "$(conf amr2 auto_merge_release=merge)"
+check "auto_merge outside its closed set is refused" 2 "auto_merge=yes" conf_auto_merge "$(conf ambad auto_merge=yes)"
 
 # ---- the gate --------------------------------------------------------------------
 check "driver=actions: the sweep runs on a schedule" 0 "yes" driver_gate sweep actions schedule github-actions

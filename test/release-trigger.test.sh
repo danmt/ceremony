@@ -19,7 +19,7 @@ tree() { # $1 = name, rest = labels.conf lines
   mkdir -p "$TMP/$name/.github/workflows"
   printf '%s\n' 'panel=a b' 'triage-actors=t' "$@" >"$TMP/$name/.github/labels.conf"
 }
-guard() { (cd "$TMP/$1" && bash "$SCRIPT"); }
+guard() { (cd "$TMP/$1" && DEFAULT_BRANCH=main bash "$SCRIPT"); }
 
 release_caller() { # $1 = file, $2 = trigger block lines, $3 = extra with: lines
   cat >"$1" <<EOF
@@ -45,11 +45,11 @@ PUSH='  push:
 tree one driver=crew
 release_caller "$TMP/one/.github/workflows/release.yml" "$PUSH" ""
 check "the guide's release caller passes under driver=crew" 0 "ok: one release merge starts exactly one release run (driver=crew)" guard one
-check "...naming the caller and its track" 0 "a release caller started by push (path=. tag-prefix=)" guard one
+check "...naming the caller and its track" 0 "a release caller a push to main starts (path=. tag-prefix=)" guard one
 
 # ---- this repository's own tree --------------------------------------------------
 check "ceremony's own workflows pass" 0 "ok: one release merge" \
-  bash -c 'cd "$1" && bash "$2"' _ "$ROOT" "$SCRIPT"
+  bash -c 'cd "$1" && DEFAULT_BRANCH=main bash "$2"' _ "$ROOT" "$SCRIPT"
 
 # ---- no release at all --------------------------------------------------------
 tree none
@@ -60,7 +60,7 @@ tree dispatch-only driver=crew
 release_caller "$TMP/dispatch-only/.github/workflows/release.yml" '  workflow_dispatch:
     inputs:
       merged-sha: {type: string}' ""
-check "a release caller only a dispatch starts fails" 1 "no release caller is started by push" guard dispatch-only
+check "a release caller only a dispatch starts fails" 1 "no release caller is started by a push to main" guard dispatch-only
 
 # ---- two runs: two callers on one track ------------------------------------------
 tree two
@@ -82,7 +82,7 @@ check "one caller per release track passes" 0 "ok: one release merge" guard trac
 tree inline
 release_caller "$TMP/inline/.github/workflows/release.yml" "" ""
 sed -i 's/^on:$/on: [push, workflow_dispatch]/' "$TMP/inline/.github/workflows/release.yml"
-check "on: [push, ...] counts as started by push" 0 "a release caller started by push" guard inline
+check "on: [push, ...] counts as started by push" 0 "a release caller a push to main starts" guard inline
 
 # ---- a commented-out caller is not a caller ------------------------------------
 tree commented
@@ -109,7 +109,7 @@ tree crew-dispatch driver=crew
 release_caller "$TMP/crew-dispatch/.github/workflows/release.yml" "$PUSH" ""
 sweep_caller "$TMP/crew-dispatch/.github/workflows/housekeeping.yml" "      auto_merge_release: merge
       release_workflow: release.yml"
-check "driver=crew: release_workflow on the sweep fails" 1 "housekeeping.yml:11: release_workflow: release.yml" guard crew-dispatch
+check "driver=crew: release_workflow on the sweep fails" 1 "job sweep passes release_workflow: release.yml" guard crew-dispatch
 tree crew-post driver=crew
 release_caller "$TMP/crew-post/.github/workflows/release.yml" "$PUSH" ""
 sweep_caller "$TMP/crew-post/.github/workflows/housekeeping.yml" "      post_merge_workflow: ci.yml"
@@ -129,7 +129,7 @@ jobs:
     steps:
       - run: gh workflow run release.yml -f merged-sha=abc
 EOF
-check "driver=crew: a gh workflow run of the release caller fails" 1 "after.yml:7: dispatches the release caller release.yml by hand" guard crew-gh
+check "driver=crew: a gh workflow run of the release caller fails" 1 "after.yml: a step runs \`gh workflow run release.yml\`" guard crew-gh
 tree actions-dispatch driver=actions
 release_caller "$TMP/actions-dispatch/.github/workflows/release.yml" "$PUSH" ""
 sweep_caller "$TMP/actions-dispatch/.github/workflows/housekeeping.yml" "      auto_merge_release: merge
@@ -139,6 +139,122 @@ tree no-driver
 release_caller "$TMP/no-driver/.github/workflows/release.yml" "$PUSH" ""
 sweep_caller "$TMP/no-driver/.github/workflows/housekeeping.yml" "      release_workflow: release.yml"
 check "no driver line is driver=actions" 0 "(driver=actions)" guard no-driver
+# ---- round 1: the shapes a line reader missed ----------------------------------
+# Four-space indentation: two callers still count as two.
+tree four
+for f in release.yml ship.yml; do
+  cat >"$TMP/four/.github/workflows/$f" <<'EOF'
+name: release
+on:
+    push:
+        branches: [main]
+jobs:
+    release:
+        uses: heavy-duty/ceremony/.github/workflows/release.yml@0.8.0
+        with:
+            version-source: file
+EOF
+done
+check "four-space indentation: two callers on one push still fail" 1 "two release callers start on one push for the same track" guard four
+# Push filters that start no run on a merge to the default branch.
+filtered() { # $1 = name, $2 = push block
+  tree "$1"
+  release_caller "$TMP/$1/.github/workflows/release.yml" "$2" ""
+}
+filtered tags-only '  push:
+    tags: ["v*"]'
+check "a tags-only push filter starts no run on a merge: fail" 1 "a tags filter with no branches filter" guard tags-only
+filtered other-branch '  push:
+    branches: [release/*]'
+check "a branches filter excluding the default branch: fail" 1 "branches excludes main" guard other-branch
+filtered ignored '  push:
+    branches-ignore: [main]'
+check "branches-ignore naming the default branch: fail" 1 "branches-ignore excludes main" guard ignored
+filtered negated '  push:
+    branches: ["**", "!main"]'
+check "a negated pattern after a match excludes: fail" 1 "branches excludes main" guard negated
+filtered globbed '  push:
+    branches: ["ma*"]'
+check "a glob admitting the default branch passes" 0 "ok:" guard globbed
+filtered paths '  push:
+    branches: [main]
+    paths: ["src/**"]'
+check "a paths filter can skip a release merge: fail" 1 "a paths filter on its push trigger can skip a release merge" guard paths
+filtered bare '  push:'
+check "a bare push trigger admits every branch" 0 "ok:" guard bare
+# A release.yml call no job accounts for.
+tree stray
+release_caller "$TMP/stray/.github/workflows/release.yml" "$PUSH" ""
+cat >"$TMP/stray/.github/workflows/odd.yml" <<'EOF'
+name: odd
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: heavy-duty/ceremony/.github/workflows/release.yml@0.8.0
+EOF
+check "a release.yml uses: no job accounts for fails" 1 "odd.yml: names ceremony's release.yml 1 time(s) but 0 job uses: line(s)" guard stray
+tree mention
+release_caller "$TMP/mention/.github/workflows/release.yml" "$PUSH" ""
+cat >"$TMP/mention/.github/workflows/ci.yml" <<'EOF'
+name: ci
+on: pull_request
+jobs:
+  fixture:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          printf '%s\n' '    uses: heavy-duty/ceremony/.github/workflows/release.yml@0.0.0' > x.yml
+EOF
+check "a release.yml inside a run string is not a call" 0 "ok:" guard mention
+tree broken
+release_caller "$TMP/broken/.github/workflows/release.yml" "$PUSH" ""
+printf 'name: [unclosed\n' >"$TMP/broken/.github/workflows/bad.yml"
+check "a workflow yq cannot read fails, never passes silently" 1 "bad.yml: yq cannot read it" guard broken
+# driver=crew hand dispatches in the shapes a line reader missed.
+tree flow driver=crew
+release_caller "$TMP/flow/.github/workflows/release.yml" "$PUSH" ""
+cat >"$TMP/flow/.github/workflows/housekeeping.yml" <<'EOF'
+name: housekeeping
+on: workflow_dispatch
+jobs:
+  sweep:
+    uses: heavy-duty/ceremony/.github/workflows/labels-sweep.yml@0.8.0
+    with: {pr_workflow_name: housekeeping, release_workflow: release.yml}
+EOF
+check "driver=crew: a flow-mapping release_workflow fails" 1 "job sweep passes release_workflow: release.yml" guard flow
+tree by-name driver=crew
+release_caller "$TMP/by-name/.github/workflows/ship.yml" "$PUSH" ""
+cat >"$TMP/by-name/.github/workflows/after.yml" <<'EOF'
+name: after
+on: workflow_dispatch
+jobs:
+  go:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          echo next
+          gh workflow run "release" --ref main
+EOF
+check "driver=crew: gh workflow run by the caller's name fails" 1 "a step runs \`gh workflow run release\`" guard by-name
+tree api driver=crew
+release_caller "$TMP/api/.github/workflows/release.yml" "$PUSH" ""
+cat >"$TMP/api/.github/workflows/after.yml" <<'EOF'
+name: after
+on: workflow_dispatch
+jobs:
+  go:
+    runs-on: ubuntu-latest
+    steps:
+      - run: gh api -X POST repos/o/r/actions/workflows/release.yml/dispatches -f ref=main
+EOF
+check "driver=crew: the dispatches API on the caller fails" 1 "calls the dispatches API for release.yml" guard api
+tree no-branch
+release_caller "$TMP/no-branch/.github/workflows/release.yml" "$PUSH" ""
+check "no DEFAULT_BRANCH and no origin/HEAD is a usage error" 2 "set DEFAULT_BRANCH" \
+  bash -c 'cd "$1" && env -u DEFAULT_BRANCH bash "$2"' _ "$TMP/no-branch" "$SCRIPT"
+
 tree bad-driver driver=both
 check "a malformed driver= is refused" 2 "driver=both" guard bad-driver
 

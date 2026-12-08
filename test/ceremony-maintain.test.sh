@@ -31,9 +31,15 @@ case "$args" in
   *"labels=blocked"*) printf '%s' "${STUB_BLOCKED:-}" ;;
   *"labels=epic"*) printf '%s' "${STUB_EPIC:-}" ;;
   *"/timeline"*) printf '%s' "${STUB_TIMELINE:-}" ;;
-  *"/comments"*) printf '%s' "${STUB_OUTCOME:-}" ;;
+  *"/comments"*)
+    # Applies the caller's own --jq to a JSON fixture, so the author filter
+    # is the real one under test.
+    jq_expr=""; prev=""
+    for a in "$@"; do [ "$prev" = --jq ] && jq_expr="$a"; prev="$a"; done
+    printf '%s' "${STUB_COMMENTS:-[]}" | jq -r "$jq_expr" ;;
+  "api user --jq .login") [ -n "${STUB_USER:-}" ] || exit 1; printf '%s\n' "$STUB_USER" ;;
   *"/issues/"*) printf '%s\n' "${STUB_ITEM:-}" ;;
-  "api repos/"*" --jq .default_branch") printf 'main\n' ;;
+  "api repos/"*" --jq .default_branch") [ -z "${STUB_FAIL_BRANCH:-}" ] || exit 1; printf 'main\n' ;;
   *) echo "gh stub: unexpected: $args" >&2; exit 9 ;;
 esac
 STUB
@@ -59,6 +65,10 @@ tree "$TMP/actions" driver=actions
 tree "$TMP/none"
 tree "$TMP/typo" driver=crw
 tree "$TMP/twice" driver=crew driver=crew
+tree "$TMP/merging" driver=crew auto_merge=squash auto_merge_release=merge
+tree "$TMP/bad-merge" driver=crew auto_merge=yes
+export XDG_RUNTIME_DIR="$TMP"
+export CEREMONY_ACTOR=maintain-bot
 
 # maintain ARGS... — the command with every step recorded, never run: one
 # `STEP <name> <env and argv>` line per call.
@@ -85,7 +95,9 @@ check "--pr and --issue together are refused" 2 "exclusive" maintain --repo o/r 
 check "--pr must be a number" 2 "--pr must be a number" maintain --repo o/r --pr x --tree "$TMP/crew"
 check "--cursor with --pr is refused" 2 "belong to a --repo pass" maintain --repo o/r --pr 1 --cursor v1.1.1 --tree "$TMP/crew"
 check "an unknown flag is refused" 2 "unknown argument: --bogus" maintain --repo o/r --bogus
-check "a bad --auto-merge mode is refused" 2 "--auto-merge must be" maintain --repo o/r --auto-merge yes --tree "$TMP/crew"
+check "the --auto-merge flag is gone: policy is the repository's" 2 "unknown argument: --auto-merge" maintain --repo o/r --auto-merge squash --tree "$TMP/crew"
+check "a bad auto_merge= in labels.conf is a configuration error" 2 "auto_merge=yes" maintain --repo o/r --tree "$TMP/bad-merge"
+check "--lock-wait must be a number" 2 "--lock-wait must be a number" maintain --repo o/r --lock-wait soon --tree "$TMP/crew"
 check "no GH_TOKEN is refused" 2 "GH_TOKEN is not set" env GH_TOKEN= bash "$MAINTAIN" --repo o/r --tree "$TMP/crew"
 check "driver=crw is a configuration error" 2 "driver=crw" maintain --repo o/r --tree "$TMP/typo"
 check "a second driver= line is a configuration error" 2 "duplicate driver= line" maintain --repo o/r --tree "$TMP/twice"
@@ -117,17 +129,21 @@ check "the cursor renders as v1.<start>.<full>" 0 "v1.10.4" cursor_render 10 4
 SINCE=$((NOW - 600))
 # Empty fields are `-`, as open_pr_records writes them.
 RECORDS="$(printf '%s\n' \
-  "1	$(iso $((NOW - 60)))	-	MERGEABLE	-" \
-  "2	$(iso $((NOW - 9000)))	-	MERGEABLE	$(iso $((NOW - 30)))" \
-  "3	$(iso $((NOW - 9000)))	scope:docs	CONFLICTING	-" \
-  "4	$(iso $((NOW - 9000)))	blocker:conflict	MERGEABLE	-" \
-  "5	$(iso $((NOW - 9000)))	blocker:conflict	CONFLICTING	-" \
-  "6	$(iso $((NOW - 9000)))	-	UNKNOWN	-" \
-  "7	$(iso $((NOW - 9000)))	-	MERGEABLE	$(iso $((NOW - 9000)))")"
+  "1	$(iso $((NOW - 60)))	-	MERGEABLE	-	50" \
+  "2	$(iso $((NOW - 9000)))	-	MERGEABLE	$(iso $((NOW - 30)))	51,52" \
+  "3	$(iso $((NOW - 9000)))	scope:docs	CONFLICTING	-	-" \
+  "4	$(iso $((NOW - 9000)))	blocker:conflict	MERGEABLE	-	-" \
+  "5	$(iso $((NOW - 9000)))	blocker:conflict	CONFLICTING	-	-" \
+  "6	$(iso $((NOW - 9000)))	-	UNKNOWN	-	-" \
+  "7	$(iso $((NOW - 9000)))	-	MERGEABLE	$(iso $((NOW - 9000)))	53")"
 nominated() { nominate_prs "$1" "$SINCE" <<<"$RECORDS" | paste -sd ' ' -; }
 check "a full pass nominates every open PR" 0 "1 2 3 4 5 6 7" nominated full
 check "incremental: updated, checked, conflict disagreements and unknown mergeability" 0 "1 2 3 4 6" nominated incremental
 check_absent "incremental: a quiet PR whose labels agree is left alone" 0 "7" nominated incremental
+check "the issues a nominated PR links come with it" 0 "50 51 52" \
+  bash -c '. "$1"; linked_issues 1 2 3 <<<"$2" | paste -sd " " -' _ "$MAINTAIN" "$RECORDS"
+check_absent "...and not those of a PR left alone" 0 "53" \
+  bash -c '. "$1"; linked_issues 1 2 3 <<<"$2" | paste -sd " " -' _ "$MAINTAIN" "$RECORDS"
 
 # ---- the rerun ask: one service per label event (pure) -----------------------
 check "a label with no outcome is owed" 0 yes rerun_service_owed 100 ""
@@ -148,8 +164,10 @@ check_absent "...without narrowing the issues" 0 "ISSUE_NUMBERS=" printf '%s' "$
 check "...and prints a cursor dating this full pass" 0 "maintain: cursor v1.$NOW.$NOW" printf '%s' "$out"
 check "the cursor is the last line" 0 "maintain: cursor v1.$NOW.$NOW" bash -c 'tail -n 1 <<<"$1"' _ "$out"
 check "a full pass reads the board from the default branch's labeler" 0 "CONFIG_REF=main" printf '%s' "$out"
-check "--auto-merge flags pass through" 0 "AUTO_MERGE=squash AUTO_MERGE_RELEASE=merge" \
-  maintain --repo o/r --tree "$TMP/crew" --auto-merge squash --auto-merge-release merge
+check "auto_merge= and auto_merge_release= in labels.conf pass through" 0 "AUTO_MERGE=squash AUTO_MERGE_RELEASE=merge" \
+  maintain --repo o/r --tree "$TMP/merging"
+check "...and the provenance names labels.conf as their source" 0 "AUTO_MERGE_SOURCE=this repository's .github/labels.conf" \
+  maintain --repo o/r --tree "$TMP/merging"
 check "--dry-run narrates every step's writes" 0 "DRY_RUN=1" maintain --repo o/r --tree "$TMP/crew" --dry-run
 
 # ---- an incremental --repo pass -----------------------------------------------
@@ -161,8 +179,14 @@ export STUB_EPIC=40
 out="$(maintain --repo o/r --tree "$TMP/crew" --cursor "$CURSOR" 2>&1)"
 check "a fresh cursor runs an incremental pass" 0 "maintain: pass incremental" printf '%s' "$out"
 check "...reconciling only the PRs that moved" 0 "PR_NUMBERS=1 2 3 4 6 " printf '%s' "$out"
-check "...and the issues that moved, every blocked issue and every epic" 0 "ISSUE_NUMBERS=21 22 30 31 40" printf '%s' "$out"
-check "...with the opened-issue rule for the issues opened since" 0 "OPENED_ISSUES=21 " printf '%s' "$out"
+check "...and the issues that moved, every blocked issue, every epic and the moved PRs' linked issues" 0 "ISSUE_NUMBERS=21 22 30 31 40 50 51 52" printf '%s' "$out"
+check "...with the opened-issue rule for the issues opened since the last pass" 0 "OPENED_ISSUES=21 " printf '%s' "$out"
+# Two consecutive passes: an issue opened just before the first pass's start
+# is inside the second's lookback window, but it is not "opened" again.
+MOVED_BEFORE="$(printf '%s\n' "23	open	$(iso $((NOW - 300)))")"
+out="$(STUB_MOVED="$MOVED_BEFORE" maintain --repo o/r --tree "$TMP/crew" --cursor "$CURSOR" 2>&1)"
+check "the second pass still reconciles an issue opened before it began" 0 "ISSUE_NUMBERS=23 " printf '%s' "$out"
+check "...but does not re-apply the opened-issue rule to it" 0 "OPENED_ISSUES= " printf '%s' "$out"
 check "...keeping the last full pass in the new cursor" 0 "maintain: cursor v1.$NOW.$((NOW - 1200))" printf '%s' "$out"
 out="$(maintain --repo o/r --tree "$TMP/crew-planned" --cursor "$CURSOR" 2>&1)"
 check "planning=crew leaves epics out of the nomination" 0 "ISSUE_NUMBERS=21 22 30 31 " printf '%s' "$out"
@@ -178,6 +202,12 @@ rc=$?
 check "an unreadable PR list exits 1" 0 "" test "$rc" -eq 1
 check "...naming the failed read" 0 "maintain: step read failed" printf '%s' "$out"
 check "...and handing back the old cursor, so nothing it missed falls out" 0 "maintain: cursor $CURSOR" printf '%s' "$out"
+out="$(STUB_FAIL_BRANCH=1 maintain --repo o/r --tree "$TMP/crew" --cursor "$CURSOR" 2>&1)"
+check "an unreadable default branch exits 1 and still prints the held cursor" 0 "maintain: cursor $CURSOR" printf '%s' "$out"
+out="$(STUB_FAIL_BRANCH=1 maintain --repo o/r --tree "$TMP/crew" 2>&1)"
+check "...or, with no cursor, one that makes the next pass full" 0 "maintain: cursor v1.$NOW.0" printf '%s' "$out"
+out="$(STUB_FAIL_BRANCH=1 maintain --repo o/r --pr 3 --tree "$TMP/crew" 2>&1)"
+check_absent "...but --pr prints no cursor" 0 "maintain: cursor" printf '%s' "$out"
 out="$(STUB_FAIL_GRAPHQL=1 maintain --repo o/r --tree "$TMP/crew" 2>&1)"
 check "with no cursor to hand back, the next pass is made full" 0 "maintain: cursor v1.$NOW.0" printf '%s' "$out"
 out="$(STUB_STEP_RC=1 maintain --repo o/r --tree "$TMP/crew" 2>&1)"
@@ -202,14 +232,44 @@ check_absent "...and no PR" 0 "STEP labels" printf '%s' "$out"
 check "--issue on a PR is a usage error" 2 "use --pr" env STUB_ITEM=pr bash "$MAINTAIN" --repo o/r --issue 9 --tree "$TMP/crew"
 
 # ---- rerun asks ---------------------------------------------------------------
-REC_RERUN="$(printf '%s\n' "8	$(iso $((NOW - 60)))	rerun-owed	MERGEABLE	-")"
-out="$(STUB_PRS="$REC_RERUN" STUB_TIMELINE="$(iso $((NOW - 60)))	fleet-builder" STUB_OUTCOME="" \
+REC_RERUN="$(printf '%s\n' "8	$(iso $((NOW - 60)))	rerun-owed	MERGEABLE	-	-")"
+comment() { # $1 = author, $2 = created epoch, $3 = body
+  jq -n --arg u "$1" --arg t "$(iso "$2")" --arg b "$3" '{user: {login: $u}, created_at: $t, body: $b}'
+}
+out="$(STUB_PRS="$REC_RERUN" STUB_TIMELINE="$(iso $((NOW - 60)))	fleet-builder" STUB_COMMENTS="[]" \
   maintain --repo o/r --tree "$TMP/crew" 2>&1)"
 check "an unanswered rerun-owed is serviced, as the login that set it" 0 "PR_NUMBER=8 ACTOR=fleet-builder EVENT_LABEL=rerun-owed" printf '%s' "$out"
-out="$(STUB_PRS="$REC_RERUN" STUB_TIMELINE="$(iso $((NOW - 600)))	fleet-builder" STUB_OUTCOME="$(iso $((NOW - 300)))" \
+out="$(STUB_PRS="$REC_RERUN" STUB_TIMELINE="$(iso $((NOW - 600)))	fleet-builder" \
+  STUB_COMMENTS="[$(comment maintain-bot $((NOW - 300)) '🚫 rerun refused at head abc')]" \
   maintain --repo o/r --tree "$TMP/crew" 2>&1)"
-check "an answered rerun-owed is not serviced again" 0 "#8: rerun-owed already answered" printf '%s' "$out"
+check "a rerun-owed this login already answered is not serviced again" 0 "#8: rerun-owed already answered" printf '%s' "$out"
 check_absent "...no rerun step runs" 0 "ACTOR=fleet-builder" printf '%s' "$out"
+out="$(STUB_PRS="$REC_RERUN" STUB_TIMELINE="$(iso $((NOW - 600)))	fleet-builder" \
+  STUB_COMMENTS="[$(comment drive-by $((NOW - 300)) '🚫 rerun refused at head abc')]" \
+  maintain --repo o/r --tree "$TMP/crew" 2>&1)"
+check "a refusal marker typed by anyone else does not suppress the rerun" 0 "PR_NUMBER=8 ACTOR=fleet-builder" printf '%s' "$out"
+out="$(env -u CEREMONY_ACTOR STUB_USER=pat-user STUB_PRS="$REC_RERUN" STUB_TIMELINE="$(iso $((NOW - 600)))	fleet-builder" \
+  STUB_COMMENTS="[$(comment pat-user $((NOW - 300)) '🔁 rerun started at head abc')]" \
+  bash -c '. "$1"; shift; run_step() { printf "STEP %s %s\n" "$1" "$*"; }; main "$@"' _ "$MAINTAIN" --repo o/r --tree "$TMP/crew" 2>&1)"
+check "without CEREMONY_ACTOR a user token's own login is asked of GitHub" 0 "#8: rerun-owed already answered" printf '%s' "$out"
+out="$(env -u CEREMONY_ACTOR STUB_PRS="$REC_RERUN" STUB_TIMELINE="$(iso $((NOW - 600)))	fleet-builder" \
+  bash -c '. "$1"; shift; run_step() { printf "STEP %s %s\n" "$1" "$*"; }; main "$@"' _ "$MAINTAIN" --repo o/r --tree "$TMP/crew" 2>&1)"
+check "an App token with no CEREMONY_ACTOR services nothing and says why" 0 "set CEREMONY_ACTOR" printf '%s' "$out"
+check "...as a failed step" 0 "maintain: step rerun failed" printf '%s' "$out"
+
+# ---- one invocation per repository at a time ------------------------------------
+LOCK="$TMP/held.lock"
+: >"$GH_LOG"
+check "a held lock makes a second invocation wait, then exit 4" 4 "another invocation held $LOCK" \
+  bash -c 'exec 9>>"$2"; flock 9; . "$1"; run_step() { :; }; main --repo o/r --tree "$3" --lock "$2" --lock-wait 0' _ "$MAINTAIN" "$LOCK" "$TMP/crew"
+check "...touching nothing on GitHub" 0 "" test ! -s "$GH_LOG"
+check "a free lock is taken and the pass runs" 0 "maintain: cursor" maintain --repo o/r --tree "$TMP/crew" --lock "$LOCK" --lock-wait 0
+check "the default lock is one file per repository" 0 "$TMP/ceremony-maintain.o.r.lock" \
+  bash -c '. "$1"; default_lock_path o/r' _ "$MAINTAIN"
+maintain --repo o/r --tree "$TMP/crew" >/dev/null 2>&1
+check "...and a default pass takes it" 0 "" test -e "$TMP/ceremony-maintain.o.r.lock"
+check "driver=actions exits 3 before taking any lock" 3 "" \
+  bash -c 'exec 9>>"$2"; flock 9; . "$1"; main --repo o/r --tree "$3" --lock "$2" --lock-wait 0' _ "$MAINTAIN" "$LOCK" "$TMP/actions"
 
 # ---- the release guard's check run ---------------------------------------------
 GUARD="$TMP/release-label.sh"

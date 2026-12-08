@@ -3097,8 +3097,8 @@ expect "PR_NUMBERS unset lists the open PRs" "pr list -R owner/repo --state open
 
 # -- driver= and planning= (#652) are settings, not label rows
 SETTINGS_CONF="$RTMP/settings-labels.conf"
-printf '%s\n' "panel=$BOT1 $BOT2" 'driver=crew' 'planning=crew' 'scope:x|C5DEF5|A scope' >"$SETTINGS_CONF"
-expect "driver= and planning= lines parse beside the panel" 0 \
+printf '%s\n' "panel=$BOT1 $BOT2" 'driver=crew' 'planning=crew' 'auto_merge=squash' 'auto_merge_release=off' 'scope:x|C5DEF5|A scope' >"$SETTINGS_CONF"
+expect "driver=, planning= and auto_merge= lines parse beside the panel" 0 \
   "$(load_config "$SETTINGS_CONF" >/dev/null 2>&1; echo $?)"
 expect "...and the bootstrap never makes labels of them" "scope:x|C5DEF5|A scope" \
   "$(configured_label_rows "$SETTINGS_CONF")"

@@ -24,10 +24,26 @@
 #                              printed; absent, the pass is full
 #   --full                     a full pass whatever the cursor says
 #   --tree DIR                 the checked-out default branch (default: .)
-#   --auto-merge MODE          off | merge | squash | rebase (default off)
-#   --auto-merge-release MODE  off | merge | squash | rebase (default off)
+#   --lock FILE                the per-repository lock (default: one file per
+#                              repository under $XDG_RUNTIME_DIR or $TMPDIR)
+#   --lock-wait SECONDS        how long to wait for that lock (default 600)
 #   --dry-run                  narrate every write instead of making it
 #   -h, --help                 this text
+#
+# Environment:
+#   GH_TOKEN         required: a token whose writes raise events
+#   CEREMONY_ACTOR   the login that token writes as. Needed for an App token,
+#                    which cannot ask GitHub who it is; a user token falls back
+#                    to `gh api user`. Only this login's rerun outcomes count.
+#
+# Settings read from --tree's .github/labels.conf: driver= (must be crew),
+# planning=, and auto_merge= / auto_merge_release= (off | merge | squash |
+# rebase, default off) — the merge policy is the repository's, never the
+# driver's.
+#
+# ONE INVOCATION PER REPOSITORY AT A TIME. The reconciler assumes it never
+# races itself, so every invocation takes the repository's lock first and a
+# second one waits for it: an outbox --pr run never overlaps a tick.
 #
 # Exit codes:
 #   0  the pass ran and every step succeeded (or had nothing to do)
@@ -35,6 +51,8 @@
 #      `maintain: step <name> failed` line names it. Retry next tick.
 #   2  usage or configuration error; nothing was written
 #   3  this repository's driver is not crew; nothing was read or written
+#   4  another invocation held the repository's lock past --lock-wait;
+#      nothing was read or written. Retry next tick.
 #
 # Output: every line is `<component>: <text>`. The components are this
 # command (`maintain`) and the scripts it runs (`labels`, `labels-scope`,
@@ -49,7 +67,8 @@
 # the last one: PRs updated, whose head's checks ran, or whose mergeability
 # disagrees with blocker:conflict; issues updated, plus every open `blocked`
 # issue (a blocker closing moves the blocked issue's state without touching
-# it) and, unless planning=crew, every open `epic`. With no cursor, with
+# it), the issues the moved PRs link, and, unless planning=crew, every open
+# `epic`. With no cursor, with
 # --full, and once an hour whatever the cursor says, the pass is full. It is
 # safe to run every five minutes: every step converges, and none acts twice
 # on one ask.
@@ -101,7 +120,6 @@ usage_error() {
   exit 2
 }
 
-valid_mode() { case "$1" in off | merge | squash | rebase) return 0 ;; esac; return 1; }
 valid_number() { [[ "$1" =~ ^[1-9][0-9]*$ ]]; }
 valid_repo() { [[ "$1" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; }
 
@@ -120,6 +138,23 @@ cursor_parse() { # $1 = token → "<pass start> <last full>"; rc 1 when unreadab
   [[ "$start" =~ ^[0-9]+$ ]] && [[ "$full" =~ ^[0-9]+$ ]] || return 1
   [ "$full" -le "$start" ] || return 1
   printf '%s %s\n' "$start" "$full"
+}
+
+# cursor_held CURSOR NOW → the cursor a pass that could not read the board
+# prints: the one it was given, so nothing it missed falls out of the next
+# window; with none readable, one that dates no full pass, so the next is full.
+cursor_held() {
+  if [ -n "$1" ] && cursor_parse "$1" >/dev/null; then
+    printf '%s\n' "$1"
+  else
+    cursor_render "$2" 0
+  fi
+}
+
+# default_lock_path OWNER/NAME → one lock file per repository.
+default_lock_path() {
+  local dir="${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}"
+  printf '%s/ceremony-maintain.%s.lock\n' "$dir" "${1//\//.}"
 }
 
 # pass_mode NOW CURSOR FORCE → "full <since>" | "incremental <since>"
@@ -151,7 +186,8 @@ epoch_to_iso() { date -u -d "@$1" +%Y-%m-%dT%H:%M:%SZ; }
 # ---- nomination (pure) --------------------------------------------------------
 
 # nominate_prs MODE SINCE — PR records on stdin, one per line, tab-separated:
-#   number, updatedAt, labels (comma-joined), mergeable, newest check time
+#   number, updatedAt, labels (comma-joined), mergeable, newest check time,
+#   linked issues (comma-joined: closing references and `Refs #N`)
 # An empty field is written `-`: a tab is IFS whitespace, so two in a row
 # would collapse and shift every field after them.
 # → the PR numbers this pass reconciles. A full pass takes every open PR. An
@@ -161,7 +197,7 @@ epoch_to_iso() { date -u -d "@$1" +%Y-%m-%dT%H:%M:%SZ; }
 # touching this PR), or whose mergeability GitHub is still computing.
 nominate_prs() {
   local mode="$1" since="$2" number updated labels mergeable checked at
-  while IFS=$'\t' read -r number updated labels mergeable checked; do
+  while IFS=$'\t' read -r number updated labels mergeable checked _; do
     [ -n "$number" ] || continue
     if [ "$mode" = full ]; then
       printf '%s\n' "$number"
@@ -183,6 +219,18 @@ nominate_prs() {
       *) printf '%s\n' "$number"; continue ;;
     esac
   done
+}
+
+# linked_issues PRS... — PR records on stdin → the issues those PRs link,
+# one per line. A PR's facts move its issues' board flags (a red head stalls
+# a chain) without touching the issues, so an issue linked to a nominated PR
+# is nominated with it.
+linked_issues() {
+  local number linked
+  while IFS=$'\t' read -r number _ _ _ _ linked; do
+    case "$number,$linked" in ,* | *, | *,-) continue ;; esac
+    case " $* " in *" $number "*) tr ',' '\n' <<<"$linked" ;; esac
+  done | awk 'NF' | sort -nu
 }
 
 # rerun_service_owed LABELED_AT OUTCOME_AT → yes | no
@@ -209,8 +257,9 @@ open_pr_records() {
       repository(owner: $owner, name: $name) {
         pullRequests(first: 100, states: OPEN, after: $endCursor) {
           nodes {
-            number updatedAt mergeable
+            number updatedAt mergeable body
             labels(first: 100) { nodes { name } }
+            closingIssuesReferences(first: 50) { nodes { number } }
             commits(last: 1) { nodes { commit { statusCheckRollup {
               contexts(first: 100) { nodes {
                 __typename
@@ -226,7 +275,14 @@ open_pr_records() {
       | [ (.number | tostring), (.updatedAt // ""),
           ([.labels.nodes[]?.name] | join(",")), (.mergeable // "UNKNOWN"),
           ([.commits.nodes[0].commit.statusCheckRollup.contexts.nodes[]?
-            | (.completedAt // .startedAt // .createdAt // empty)] | max // "") ]
+            | (.completedAt // .startedAt // .createdAt // empty)] | max // ""),
+          ([ (.closingIssuesReferences.nodes[]?.number | tostring),
+             ((.body // "") | split("\n")[] | ascii_downcase
+               | select(test("(^|[^[:alnum:]_-])refs[[:space:]:]+#"))
+               | sub("^.*?(^|[^[:alnum:]_-])refs[[:space:]:]+"; "")
+               | sub("[.(;].*$"; "")
+               | scan("(?<![[:alnum:]_./-])#([0-9]+)") | .[0]) ]
+            | unique | join(",")) ]
       | map(if . == "" then "-" else . end) | @tsv'
 }
 
@@ -243,16 +299,33 @@ open_issues_labeled() { # $1 = label → open issue numbers carrying it
     --jq '.[] | select(has("pull_request") | not) | .number'
 }
 
-# rerun_ask PR AUTHOR → "<labeled epoch>\t<actor>\t<outcome epoch>", fields
+# maintain_login → the login this token writes as: CEREMONY_ACTOR, or what
+# GitHub answers for a user token. An App installation token cannot ask, so
+# its driver passes the App's bot login.
+maintain_login() {
+  if [ -n "${CEREMONY_ACTOR:-}" ]; then
+    printf '%s\n' "$CEREMONY_ACTOR"
+    return 0
+  fi
+  local login
+  login="$(gh api user --jq '.login' 2>/dev/null)" && [ -n "$login" ] || return 1
+  printf '%s\n' "$login"
+}
+
+# rerun_ask PR LOGIN → "<labeled epoch>\t<actor>\t<outcome epoch>", fields
 # empty when absent. The actor is whoever set the newest `rerun-owed` — the
-# login gate 1 measures, as the Actions service read it off its event.
+# login gate 1 measures, as the Actions service read it off its event. An
+# outcome counts only when LOGIN posted it: a marker anyone can type is not
+# evidence the service ran, and trusting it would let any commenter suppress
+# a rerun.
 rerun_ask() {
-  local n="$1" labeled outcome
+  local n="$1" login="$2" labeled outcome
   labeled="$(gh api --paginate "repos/$REPO/issues/$n/timeline?per_page=100" \
     --jq '.[] | select(.event == "labeled" and .label.name == "rerun-owed")
       | [.created_at, .actor.login] | @tsv' | tail -n 1)" || return 1
-  outcome="$(gh api --paginate "repos/$REPO/issues/$n/comments?per_page=100" \
-    --jq '.[] | select(.body | startswith("🔁 rerun started at head ") or startswith("🚫 rerun refused at head "))
+  outcome="$(MAINTAIN_LOGIN="$login" gh api --paginate "repos/$REPO/issues/$n/comments?per_page=100" \
+    --jq '.[] | select(.user.login == env.MAINTAIN_LOGIN)
+      | select(.body | startswith("🔁 rerun started at head ") or startswith("🚫 rerun refused at head "))
       | .created_at' | tail -n 1)" || return 1
   local at actor out_epoch="" lab_epoch=""
   IFS=$'\t' read -r at actor <<<"$labeled"
@@ -307,12 +380,17 @@ step_scope() { # $@ = PR numbers
 }
 
 step_rerun() { # $@ = PR numbers carrying rerun-owed
-  local n rc=0 one ask labeled actor outcome
+  local n rc=0 one ask labeled actor outcome login
   if [ $# -eq 0 ]; then say "step rerun skipped — no rerun-owed ask"; return 0; fi
+  if ! login="$(maintain_login)"; then
+    say "could not tell which login this token writes as — set CEREMONY_ACTOR; no rerun ask serviced"
+    step_report rerun 1
+    return 0
+  fi
   local -a envs
   mapfile -t envs < <(common_env)
   for n in "$@"; do
-    if ! ask="$(rerun_ask "$n")"; then
+    if ! ask="$(rerun_ask "$n" "$login")"; then
       say "#$n: rerun ask unreadable — not serviced this pass"
       rc=1
       continue
@@ -338,7 +416,7 @@ step_labels() { # $@ = PR numbers
   mapfile -t envs < <(common_env)
   run_step labels "${envs[@]}" "PR_NUMBERS=$*" "BOOTSTRAP=no" "BOOTSTRAP_ONLY=no" \
     "AUTO_MERGE=$AUTO_MERGE_MODE" "AUTO_MERGE_RELEASE=$AUTO_MERGE_RELEASE_MODE" \
-    "AUTO_MERGE_SOURCE=ceremony-maintain's --auto-merge flags" \
+    "AUTO_MERGE_SOURCE=this repository's .github/labels.conf" \
     "MERGE_RAISES_PUSH=yes" "POST_MERGE_WORKFLOW=" "RELEASE_WORKFLOW=" \
     "SELF_WORKFLOW=$MAINTAIN_SELF_WORKFLOW" "SELF_GRADED=$MAINTAIN_SELF_GRADED" \
     -- "$MAINTAIN_ROOT/actions/labels-reconcile/labels-reconcile.sh" || rc=$?
@@ -398,10 +476,10 @@ step_release_label() { # $@ = PR numbers
 main() {
   REPO="" TREE="." CURSOR="" FORCE_FULL=no DRY_RUN_FLAG=""
   AUTO_MERGE_MODE=off AUTO_MERGE_RELEASE_MODE=off
-  local pr="" issue=""
+  local pr="" issue="" lock="" lock_wait=600
   while [ $# -gt 0 ]; do
     case "$1" in
-      --repo | --pr | --issue | --cursor | --tree | --auto-merge | --auto-merge-release)
+      --repo | --pr | --issue | --cursor | --tree | --lock | --lock-wait)
         [ $# -ge 2 ] || usage_error "$1 needs a value"
         case "$1" in
           --repo) REPO="$2" ;;
@@ -409,8 +487,8 @@ main() {
           --issue) issue="$2" ;;
           --cursor) CURSOR="$2" ;;
           --tree) TREE="$2" ;;
-          --auto-merge) AUTO_MERGE_MODE="$2" ;;
-          --auto-merge-release) AUTO_MERGE_RELEASE_MODE="$2" ;;
+          --lock) lock="$2" ;;
+          --lock-wait) lock_wait="$2" ;;
         esac
         shift 2
         ;;
@@ -429,8 +507,7 @@ main() {
   if [ -n "$pr$issue" ] && { [ -n "$CURSOR" ] || [ "$FORCE_FULL" = yes ]; }; then
     usage_error "--cursor and --full belong to a --repo pass, not to --pr or --issue"
   fi
-  valid_mode "$AUTO_MERGE_MODE" || usage_error "--auto-merge must be off, merge, squash or rebase"
-  valid_mode "$AUTO_MERGE_RELEASE_MODE" || usage_error "--auto-merge-release must be off, merge, squash or rebase"
+  [[ "$lock_wait" =~ ^[0-9]+$ ]] || usage_error "--lock-wait must be a number of seconds, not '$lock_wait'"
   [ -n "${GH_TOKEN:-}" ] || usage_error "GH_TOKEN is not set: the pass needs a GitHub token"
   [ -d "$TREE" ] || usage_error "--tree $TREE is not a directory"
   TREE="$(cd "$TREE" && pwd)"
@@ -438,9 +515,22 @@ main() {
   local conf="$TREE/.github/labels.conf" driver planning
   driver="$(conf_driver "$conf" 2>&1)" || usage_error "$driver"
   planning="$(conf_planning "$conf" 2>&1)" || usage_error "$planning"
+  AUTO_MERGE_MODE="$(conf_auto_merge "$conf" 2>&1)" || usage_error "$AUTO_MERGE_MODE"
+  AUTO_MERGE_RELEASE_MODE="$(conf_auto_merge_release "$conf" 2>&1)" || usage_error "$AUTO_MERGE_RELEASE_MODE"
   if [ "$driver" != crew ]; then
     say "driver=$driver in $conf — the Actions sweep runs this repository; nothing done"
     exit 3
+  fi
+
+  # One invocation per repository at a time: the reconciler never races
+  # itself (the Actions sweep's one shared concurrency group, here).
+  command -v flock >/dev/null 2>&1 || usage_error "flock(1) is required for the per-repository lock"
+  [ -n "$lock" ] || lock="$(default_lock_path "$REPO")"
+  local lock_fd
+  exec {lock_fd}>>"$lock" || usage_error "cannot open the lock file $lock"
+  if ! flock -w "$lock_wait" "$lock_fd"; then
+    say "another invocation held $lock for ${lock_wait}s — nothing done"
+    exit 4
   fi
 
   local now
@@ -449,6 +539,7 @@ main() {
   if [ -z "$DEFAULT_BRANCH" ]; then
     say "could not read $REPO's default branch — nothing done"
     say "step read failed"
+    [ -n "$pr$issue" ] || say "cursor $(cursor_held "$CURSOR" "$now")"
     exit 1
   fi
 
@@ -500,13 +591,14 @@ main() {
   fi
   say "pass $mode repo=$REPO scope=repo"
 
-  local records prs=() rerun_prs=() n
+  local records="" prs=() rerun_prs=() n linked=""
   if ! records="$(open_pr_records)"; then
     say "could not read the open pull requests"
     FAILED_STEPS+=(read)
     say "step read failed"
   else
     mapfile -t prs < <(nominate_prs "$mode" "$since" <<<"$records")
+    linked="$(linked_issues ${prs[@]+"${prs[@]}"} <<<"$records")"
     while IFS=$'\t' read -r n _ labels _; do
       [ -n "$n" ] || continue
       case ",$labels," in *,rerun-owed,*) ;; *) continue ;; esac
@@ -522,11 +614,18 @@ main() {
   # what moved, every open `blocked` issue and, unless crew plans, every open
   # epic. Either way, with a known `since`, the issues opened since then get
   # the opened-issue rule.
-  local moved="" opened="" issues="" since_iso="" issue_read=ok
+  # "Opened since the last pass" is measured from the last pass's start, with
+  # no lookback: the lookback re-reads what moved, but an issue the last pass
+  # already saw opened is not opened again. The rule itself also stands down
+  # on an issue triage has already touched (issueflow-reconcile), so neither
+  # an overlap nor a repeated window can undo triage.
+  local moved="" opened="" issues="" since_iso="" issue_read=ok opened_iso="" prev_start=""
   if [ "$since" -gt 0 ]; then
     since_iso="$(epoch_to_iso "$since")"
+    read -r prev_start _ <<<"$(cursor_parse "$CURSOR")"
+    opened_iso="$(epoch_to_iso "$prev_start")"
     if moved="$(moved_issue_records "$since_iso")"; then
-      opened="$(awk -F '\t' -v s="$since_iso" '$3 >= s { print $1 }' <<<"$moved" | paste -sd ' ' -)"
+      opened="$(awk -F '\t' -v s="$opened_iso" '$3 >= s { print $1 }' <<<"$moved" | paste -sd ' ' -)"
     else
       issue_read=failed
     fi
@@ -546,7 +645,7 @@ main() {
       epics="$(open_issues_labeled epic)" || issue_read=failed
     fi
     if [ "$issue_read" = ok ]; then
-      issues="$( { cut -f1 <<<"$moved"; printf '%s\n' "$blocked" "$epics"; } | awk 'NF' | sort -nu | paste -sd ' ' -)"
+      issues="$( { cut -f1 <<<"$moved"; printf '%s\n' "$blocked" "$epics"; printf '%s\n' "$linked"; } | awk 'NF' | sort -nu | paste -sd ' ' -)"
       step_issues no "$issues" "$opened"
     else
       say "could not read the issue board"
@@ -561,14 +660,9 @@ main() {
     read -r _ full_at <<<"$(cursor_parse "$CURSOR")"
   fi
   # A pass whose board read failed does not advance the cursor: the items it
-  # could not see stay inside the next pass's window. With no readable cursor
-  # to hand back, the one it prints dates no full pass, so the next is full.
+  # could not see stay inside the next pass's window.
   if [[ " ${FAILED_STEPS[*]-} " == *" read "* ]]; then
-    if [ -n "$CURSOR" ] && cursor_parse "$CURSOR" >/dev/null; then
-      say "cursor $CURSOR"
-    else
-      say "cursor $(cursor_render "$now" 0)"
-    fi
+    say "cursor $(cursor_held "$CURSOR" "$now")"
   else
     say "cursor $(cursor_render "$now" "$full_at")"
   fi
