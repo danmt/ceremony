@@ -1334,14 +1334,14 @@ carries it. It never checks out a PR head. Its inputs are a GitHub token
 | `--cursor TOKEN` | a `--repo` pass resumes from the cursor the previous pass printed |
 | `--full` | a full `--repo` pass whatever the cursor says |
 | `--tree DIR` | the checked-out default branch (default `.`) |
-| `--lock FILE` | the per-repository lock (default: one file per repository under `$XDG_RUNTIME_DIR`, else `$TMPDIR`, else `/tmp`) |
+| `--lock FILE` | the per-repository lock (default: `${XDG_STATE_HOME:-$HOME/.local/state}/ceremony/maintain.<owner>.<name>.lock`, the name lowercased, so every session and every spelling of the repository on one host share it) |
 | `--lock-wait SECONDS` | how long to wait for that lock (default `600`) |
 | `--dry-run` | narrate every write instead of making it |
 
 | environment | meaning |
 | --- | --- |
 | `GH_TOKEN` | required: a token whose writes raise events |
-| `CEREMONY_ACTOR` | the login that token writes as. An App installation token cannot ask GitHub who it is, so its driver passes the App's bot login; a user token falls back to asking. Only this login's rerun outcomes count |
+| `CEREMONY_ACTOR` | the login that token writes as. An App installation token cannot ask GitHub who it is, so its driver passes the App's bot login, `<slug>[bot]` (the `[bot]` suffix may be left off: both spellings match); a user token falls back to asking. Rerun outcomes count when this login or any Bot account posted them (the comments `github-actions[bot]` posted before the move to `driver=crew` included), never when a user did |
 
 The merge policy is not an argument: it is `auto_merge=` and
 `auto_merge_release=` in the tree's `.github/labels.conf`.
@@ -1370,9 +1370,11 @@ maintain: cursor <token>
 ```
 
 `cursor` is the last line of every `--repo` pass that exits `0` or `1`. The
-token is opaque: store it and hand it back. A pass whose board read failed
-hands back the cursor it was given, so nothing it missed falls out of the
-next window.
+token is opaque: store it and hand it back. A pass whose board read failed,
+or whose issues step failed, hands back the cursor it was given, so nothing
+it missed falls out of the next window: an opened issue whose triage check
+did not complete is named again next tick. (A failed PR step advances the
+cursor; the hourly full pass nominates every open PR again.)
 
 **Incremental, safe every five minutes.** With a cursor, a pass reads only
 what moved: PRs updated since the last pass, PRs whose head's checks
@@ -1381,15 +1383,17 @@ started or finished, and PRs whose mergeability disagrees with
 `blocked` issue (a blocker closing moves the blocked issue without touching
 it), the issues those PRs link (a red head moves an issue's board flags
 without touching the issue) and, unless `planning=crew`, every open `epic`.
-Issues opened since the last pass's start get the opened-issue rule an
-`issues: opened` run applied, once: the rule stands down on an issue whose
-history already shows `needs-triage` or a queue label set by triage. With
+Issues opened inside the window (the same lookback, so clock skew between
+the host and GitHub loses none) get the opened-issue rule an `issues:
+opened` run applied, once: the rule stands down on an issue whose history
+already shows `needs-triage` or a queue label set by triage, so naming an
+issue in two windows is safe. With
 no cursor, with `--full`, and once an hour whatever the cursor says, the
 pass is full: staleness, claim reclaim and the weekly nudges are judged
 there. Every step converges, and a `rerun-owed` ask is serviced once: a
 pass services it only when the label is newer than the last rerun outcome
-this token's login posted, so a refused rerun is never retried, and a
-marker anyone else types suppresses nothing.
+this token's login or a Bot account posted, so a refused rerun is never
+retried, and a marker a user types suppresses nothing.
 
 **The token must raise events.** Crew's App installation token does, as a
 personal token does; Actions' `GITHUB_TOKEN` does not. An auto-merge made
@@ -1406,7 +1410,8 @@ dispatch would start its workflow a second time: two release runs for one
 merge. So:
 
 - `ceremony-maintain` never dispatches either workflow, and merges a
-  release PR under `--auto-merge-release` without one: the release caller
+  release PR under `auto_merge_release=` in `.github/labels.conf` without
+  one: the release caller
   runs once, on the push the merge raised.
 - A `driver=crew` caller passes neither input. Under `driver=actions` both
   keep their meaning, because there the merge is `GITHUB_TOKEN`'s.
@@ -1427,15 +1432,22 @@ style do not change its answer. It fails when:
   counts only when its `branches` or `branches-ignore` filter admits the
   default branch; a `tags`-only filter starts no branch push;
 - a release caller's push trigger has a `paths` or `paths-ignore` filter,
-  which can skip a release merge;
+  or its release job has a job-level `if:`; either can skip a release
+  merge;
 - two callers start on one push for the same release track, so it would
-  ship twice;
+  ship twice. The track is the `path` input and the `tag-prefix`; `./`,
+  `.` and an empty path are one track, and `apps/x/` is `apps/x`;
 - the text names ceremony's `release.yml` in a `uses:` no job accounts
-  for, or a workflow does not parse;
+  for, or a workflow does not parse (an alias with no anchor included;
+  anchors are resolved, so `uses: *release` counts as the call it names);
 - under `driver=crew`, anything dispatches a release run by hand: a
   non-empty `release_workflow` or `post_merge_workflow` in any job's
-  `with:`, or a step that runs `gh workflow run` on a release caller (by
-  file name or workflow name) or calls its `dispatches` API.
+  `with:`; a step that runs `gh workflow run` on a release caller, by file
+  name or workflow name, with or without flags such as `-R` or `--ref`
+  before it, and over continued lines; a step's `run:` or `with:` that
+  calls the caller's `dispatches` API or `createWorkflowDispatch` for it
+  (github-script); or a dispatch action (a `uses:` whose name contains
+  `dispatch`) handed the caller's file or name.
 
 A repository with no release caller passes. The default branch is the
 action's `default-branch` input, which defaults to the repository's. Together with `ceremony-maintain`'s own rule (pinned in

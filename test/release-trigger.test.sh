@@ -250,6 +250,107 @@ jobs:
       - run: gh api -X POST repos/o/r/actions/workflows/release.yml/dispatches -f ref=main
 EOF
 check "driver=crew: the dispatches API on the caller fails" 1 "calls the dispatches API for release.yml" guard api
+# after_steps TREE STEP-LINES — a workflow_dispatch workflow beside a pushed
+# release caller, its one job's steps given.
+after_steps() {
+  tree "$1" driver=crew
+  release_caller "$TMP/$1/.github/workflows/release.yml" "$PUSH" ""
+  {
+    printf '%s\n' 'name: after' 'on: workflow_dispatch' 'jobs:' '  go:' \
+      '    runs-on: ubuntu-latest' '    steps:'
+    printf '%s\n' "$2"
+  } >"$TMP/$1/.github/workflows/after.yml"
+}
+after_steps flags-first '      - run: gh workflow run -R "$GITHUB_REPOSITORY" release.yml'
+check "driver=crew: -R before the caller's file still fails" 1 "a step runs \`gh workflow run release.yml\`" guard flags-first
+after_steps ref-first '      - run: gh workflow run --ref main release.yml -f sha=abc'
+check "driver=crew: --ref before the caller's file still fails" 1 "a step runs \`gh workflow run release.yml\`" guard ref-first
+after_steps continued '      - run: |
+          gh workflow run \
+            --ref main \
+            release.yml'
+check "driver=crew: a dispatch continued over lines still fails" 1 "a step runs \`gh workflow run release.yml\`" guard continued
+after_steps other-wf '      - run: gh workflow run -R "$GITHUB_REPOSITORY" --ref main ci.yml -f note=x'
+check "driver=crew: dispatching another workflow, flags first, passes" 0 "ok:" guard other-wf
+after_steps script-dispatch "      - uses: actions/github-script@v7
+        with:
+          script: |
+            await github.rest.actions.createWorkflowDispatch({
+              owner: context.repo.owner, repo: context.repo.repo,
+              workflow_id: 'release.yml', ref: 'main',
+            })"
+check "driver=crew: github-script createWorkflowDispatch of the caller fails" 1 "createWorkflowDispatch for release.yml" guard script-dispatch
+after_steps script-request "      - uses: actions/github-script@v7
+        with:
+          script: |
+            await github.request('POST /repos/{owner}/{repo}/actions/workflows/release.yml/dispatches', {ref: 'main'})"
+check "driver=crew: github-script calling the dispatches API fails" 1 "calls the dispatches API for release.yml" guard script-request
+after_steps script-other "      - uses: actions/github-script@v7
+        with:
+          script: |
+            await github.rest.actions.createWorkflowDispatch({ owner: 'o', repo: 'r', workflow_id: 'ci.yml', ref: 'main' })"
+check "driver=crew: github-script dispatching another workflow passes" 0 "ok:" guard script-other
+after_steps dispatch-action "      - uses: benc-uk/workflow-dispatch@v1
+        with:
+          workflow: release.yml"
+check "driver=crew: a dispatch action handed the caller fails" 1 "a dispatch action is handed release.yml" guard dispatch-action
+after_steps download-artifact "      - uses: dawidd6/action-download-artifact@v6
+        with:
+          workflow: release.yml"
+check "driver=crew: an action that only reads the caller's runs passes" 0 "ok:" guard download-artifact
+tree spaced driver=crew
+cat >"$TMP/spaced/.github/workflows/ship.yml" <<EOF
+name: Release Train
+on:
+$PUSH
+jobs:
+  release:
+    uses: heavy-duty/ceremony/.github/workflows/release.yml@0.8.0
+EOF
+cat >"$TMP/spaced/.github/workflows/after.yml" <<'EOF'
+name: after
+on: workflow_dispatch
+jobs:
+  go:
+    runs-on: ubuntu-latest
+    steps:
+      - run: gh workflow run "Release Train"
+EOF
+check "driver=crew: a caller name with a space is matched whole" 1 "a step runs \`gh workflow run Release Train\`" guard spaced
+
+# The optional shapes: a gated release job, path spelling, YAML anchors.
+tree gated
+release_caller "$TMP/gated/.github/workflows/release.yml" "$PUSH" ""
+sed -i 's|^    uses: heavy-duty|    if: github.actor != '"'"'bot'"'"'\n    uses: heavy-duty|' "$TMP/gated/.github/workflows/release.yml"
+check "a job-level if: on a pushed release caller fails, never counts as a run" 1 "under a job-level if:" guard gated
+tree spelled
+cat >"$TMP/spelled/.github/workflows/release.yml" <<EOF
+on:
+$PUSH
+jobs:
+  a:
+    uses: heavy-duty/ceremony/.github/workflows/release.yml@0.8.0
+    with: {path: ./}
+  b:
+    uses: heavy-duty/ceremony/.github/workflows/release.yml@0.8.0
+    with: {path: .}
+EOF
+check "./ and . are one track: two callers on it fail" 1 "same track (path=. tag-prefix=)" guard spelled
+tree anchored
+cat >"$TMP/anchored/.github/workflows/release.yml" <<EOF
+on:
+$PUSH
+jobs:
+  a:
+    uses: &rel heavy-duty/ceremony/.github/workflows/release.yml@0.8.0
+  b:
+    uses: *rel
+EOF
+check "a release caller behind a YAML alias is counted" 1 "same track (path=. tag-prefix=)" guard anchored
+tree dangling
+printf '%s\n' 'on: push' 'jobs:' '  a:' '    uses: *nowhere' >"$TMP/dangling/.github/workflows/release.yml"
+check "an alias with no anchor fails, never passes" 1 "yq cannot read it" guard dangling
+
 tree no-branch
 release_caller "$TMP/no-branch/.github/workflows/release.yml" "$PUSH" ""
 check "no DEFAULT_BRANCH and no origin/HEAD is a usage error" 2 "set DEFAULT_BRANCH" \

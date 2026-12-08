@@ -28,6 +28,16 @@ jobs:
           sudo install actionlint /usr/local/bin/actionlint
       - name: Actionlint
         run: bash .github/scripts/actionlint-all.sh
+      - name: Install gojq
+        # gh runs --jq through gojq (RE2 regexes); ceremony-maintain's filter
+        # test runs on the same engine, so a construct RE2 refuses fails here.
+        env:
+          GOJQ_VERSION: 0.12.17
+        run: |
+          curl -fsSLo gojq.tar.gz \
+            "https://github.com/itchyny/gojq/releases/download/v${GOJQ_VERSION}/gojq_v${GOJQ_VERSION}_linux_amd64.tar.gz"
+          tar -xzf gojq.tar.gz --strip-components=1 "gojq_v${GOJQ_VERSION}_linux_amd64/gojq"
+          sudo install gojq /usr/local/bin/gojq
       - name: Self-ref pin
         # The pin rules (issue #9; #1 D3): a stale CEREMONY_SELF_REF fails
         # CI here, not a consumer's release.
@@ -57,6 +67,8 @@ jobs:
           # And for the housekeeping stub's actionlint case (#644): the step
           # above installs actionlint, so a skip here is a failure.
           CEREMONY_REQUIRE_ACTIONLINT: 1
+          # And for ceremony-maintain's open-PR filter, run through gojq.
+          CEREMONY_REQUIRE_GOJQ: 1
         run: bash test/run.sh
 
   # The release exercise (issue #9's scratch caller) on every PR, so the

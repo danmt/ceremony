@@ -25,7 +25,8 @@
 #   --full                     a full pass whatever the cursor says
 #   --tree DIR                 the checked-out default branch (default: .)
 #   --lock FILE                the per-repository lock (default: one file per
-#                              repository under $XDG_RUNTIME_DIR or $TMPDIR)
+#                              repository: ${XDG_STATE_HOME:-~/.local/state}/
+#                              ceremony/maintain.<owner>.<name>.lock, lowercased)
 #   --lock-wait SECONDS        how long to wait for that lock (default 600)
 #   --dry-run                  narrate every write instead of making it
 #   -h, --help                 this text
@@ -34,7 +35,9 @@
 #   GH_TOKEN         required: a token whose writes raise events
 #   CEREMONY_ACTOR   the login that token writes as. Needed for an App token,
 #                    which cannot ask GitHub who it is; a user token falls back
-#                    to `gh api user`. Only this login's rerun outcomes count.
+#                    to `gh api user`. An App writes as `<slug>[bot]`; the
+#                    suffix may be given or left off. Rerun outcomes count from
+#                    this login or any Bot author, never from a user.
 #
 # Settings read from --tree's .github/labels.conf: driver= (must be crew),
 # planning=, and auto_merge= / auto_merge_release= (off | merge | squash |
@@ -151,10 +154,15 @@ cursor_held() {
   fi
 }
 
-# default_lock_path OWNER/NAME → one lock file per repository.
+# default_lock_path OWNER/NAME → one lock file per repository, the same for
+# every session and every spelling: a fixed per-user state directory (never
+# the per-session XDG_RUNTIME_DIR), and the name lowercased, because GitHub
+# names are case-insensitive and Heavy-Duty/Ceremony is heavy-duty/ceremony.
 default_lock_path() {
-  local dir="${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}"
-  printf '%s/ceremony-maintain.%s.lock\n' "$dir" "${1//\//.}"
+  local dir="${XDG_STATE_HOME:-${HOME:?set HOME or XDG_STATE_HOME}/.local/state}/ceremony"
+  local repo
+  repo="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
+  printf '%s/maintain.%s.lock\n' "$dir" "${repo//\//.}"
 }
 
 # pass_mode NOW CURSOR FORCE → "full <since>" | "incremental <since>"
@@ -247,6 +255,24 @@ rerun_service_owed() {
 
 # ---- reads -------------------------------------------------------------------
 
+# OPEN_PR_FILTER turns one page of the open-PR GraphQL read into
+# nominate_prs input. gh runs --jq through gojq, whose regexes are Go's RE2:
+# no lookbehind, no backreferences. The test runs this filter through a real
+# gojq, so a construct RE2 refuses fails there, not on every live pass.
+OPEN_PR_FILTER='.data.repository.pullRequests.nodes[]
+  | [ (.number | tostring), (.updatedAt // ""),
+      ([.labels.nodes[]?.name] | join(",")), (.mergeable // "UNKNOWN"),
+      ([.commits.nodes[0].commit.statusCheckRollup.contexts.nodes[]?
+        | (.completedAt // .startedAt // .createdAt // empty)] | max // ""),
+      ([ (.closingIssuesReferences.nodes[]?.number | tostring),
+         ((.body // "") | split("\n")[] | ascii_downcase
+           | select(test("(^|[^[:alnum:]_-])refs[[:space:]:]+#"))
+           | sub("^.*?(^|[^[:alnum:]_-])refs[[:space:]:]+"; "")
+           | sub("[.(;].*$"; "")
+           | scan("(?:^|[^[:alnum:]_./-])#([0-9]+)") | .[0]) ]
+        | unique | join(",")) ]
+  | map(if . == "" then "-" else . end) | @tsv'
+
 # open_pr_records → the nominate_prs input for every open PR, in one paginated
 # GraphQL read.
 # shellcheck disable=SC2016 # $owner, $name and $endCursor are GraphQL's
@@ -271,19 +297,7 @@ open_pr_records() {
           pageInfo { hasNextPage endCursor }
         }
       }
-    }' --jq '.data.repository.pullRequests.nodes[]
-      | [ (.number | tostring), (.updatedAt // ""),
-          ([.labels.nodes[]?.name] | join(",")), (.mergeable // "UNKNOWN"),
-          ([.commits.nodes[0].commit.statusCheckRollup.contexts.nodes[]?
-            | (.completedAt // .startedAt // .createdAt // empty)] | max // ""),
-          ([ (.closingIssuesReferences.nodes[]?.number | tostring),
-             ((.body // "") | split("\n")[] | ascii_downcase
-               | select(test("(^|[^[:alnum:]_-])refs[[:space:]:]+#"))
-               | sub("^.*?(^|[^[:alnum:]_-])refs[[:space:]:]+"; "")
-               | sub("[.(;].*$"; "")
-               | scan("(?<![[:alnum:]_./-])#([0-9]+)") | .[0]) ]
-            | unique | join(",")) ]
-      | map(if . == "" then "-" else . end) | @tsv'
+    }' --jq "$OPEN_PR_FILTER"
 }
 
 # moved_issue_records SINCE_ISO → "number<TAB>state<TAB>created_at" for every
@@ -315,16 +329,25 @@ maintain_login() {
 # rerun_ask PR LOGIN → "<labeled epoch>\t<actor>\t<outcome epoch>", fields
 # empty when absent. The actor is whoever set the newest `rerun-owed` — the
 # login gate 1 measures, as the Actions service read it off its event. An
-# outcome counts only when LOGIN posted it: a marker anyone can type is not
-# evidence the service ran, and trusting it would let any commenter suppress
-# a rerun.
+# outcome counts only when this driver, or a bot, posted it: a marker any
+# user can type is not evidence the service ran, and trusting it would let
+# any commenter suppress a rerun. "This driver" is LOGIN in either spelling,
+# `name` or `name[bot]` — an App's comments come from `<slug>[bot]`, and a
+# CEREMONY_ACTOR set without the suffix must not leave every ask owed, or the
+# refusal it posts each tick re-nominates the PR forever. Any Bot author
+# also counts: the outcomes github-actions[bot] posted before a repository
+# moved to driver=crew are the same service's answers. Only a GitHub App can
+# be a Bot, and no commenter can make one post.
 rerun_ask() {
   local n="$1" login="$2" labeled outcome
   labeled="$(gh api --paginate "repos/$REPO/issues/$n/timeline?per_page=100" \
     --jq '.[] | select(.event == "labeled" and .label.name == "rerun-owed")
       | [.created_at, .actor.login] | @tsv' | tail -n 1)" || return 1
   outcome="$(MAINTAIN_LOGIN="$login" gh api --paginate "repos/$REPO/issues/$n/comments?per_page=100" \
-    --jq '.[] | select(.user.login == env.MAINTAIN_LOGIN)
+    --jq '.[] | select(.user.login == env.MAINTAIN_LOGIN
+        or ((env.MAINTAIN_LOGIN | endswith("[bot]") | not)
+            and .user.login == env.MAINTAIN_LOGIN + "[bot]")
+        or .user.type == "Bot")
       | select(.body | startswith("🔁 rerun started at head ") or startswith("🚫 rerun refused at head "))
       | .created_at' | tail -n 1)" || return 1
   local at actor out_epoch="" lab_epoch=""
@@ -424,8 +447,8 @@ step_labels() { # $@ = PR numbers
 }
 
 # step_issues WHOLE ISSUES OPENED — WHOLE=yes reconciles every issue; otherwise
-# ISSUES (blank-separated) only. OPENED names issues created since the last
-# pass, for the opened-issue rule.
+# ISSUES (blank-separated) only. OPENED names issues created inside the
+# window (lookback included), for the opened-issue rule.
 step_issues() {
   local whole="$1" issues="$2" opened="$3" rc=0
   if [ "$whole" != yes ] && [ -z "$issues" ]; then
@@ -525,7 +548,10 @@ main() {
   # One invocation per repository at a time: the reconciler never races
   # itself (the Actions sweep's one shared concurrency group, here).
   command -v flock >/dev/null 2>&1 || usage_error "flock(1) is required for the per-repository lock"
-  [ -n "$lock" ] || lock="$(default_lock_path "$REPO")"
+  if [ -z "$lock" ]; then
+    lock="$(default_lock_path "$REPO")" || usage_error "no lock directory: set HOME or XDG_STATE_HOME, or pass --lock"
+    mkdir -p "$(dirname "$lock")" || usage_error "cannot create the lock directory for $lock"
+  fi
   local lock_fd
   exec {lock_fd}>>"$lock" || usage_error "cannot open the lock file $lock"
   if ! flock -w "$lock_wait" "$lock_fd"; then
@@ -614,18 +640,16 @@ main() {
   # what moved, every open `blocked` issue and, unless crew plans, every open
   # epic. Either way, with a known `since`, the issues opened since then get
   # the opened-issue rule.
-  # "Opened since the last pass" is measured from the last pass's start, with
-  # no lookback: the lookback re-reads what moved, but an issue the last pass
-  # already saw opened is not opened again. The rule itself also stands down
-  # on an issue triage has already touched (issueflow-reconcile), so neither
-  # an overlap nor a repeated window can undo triage.
-  local moved="" opened="" issues="" since_iso="" issue_read=ok opened_iso="" prev_start=""
+  # "Opened since the last pass" takes the same lookback as what moved, so an
+  # issue created just before the last pass's clock read (skew between this
+  # host and GitHub) is still named. Naming an issue twice is safe: the rule
+  # stands down on an issue whose timeline shows it already ran or triage
+  # already acted (issueflow-reconcile), so an overlap cannot undo triage.
+  local moved="" opened="" issues="" since_iso="" issue_read=ok
   if [ "$since" -gt 0 ]; then
     since_iso="$(epoch_to_iso "$since")"
-    read -r prev_start _ <<<"$(cursor_parse "$CURSOR")"
-    opened_iso="$(epoch_to_iso "$prev_start")"
     if moved="$(moved_issue_records "$since_iso")"; then
-      opened="$(awk -F '\t' -v s="$opened_iso" '$3 >= s { print $1 }' <<<"$moved" | paste -sd ' ' -)"
+      opened="$(awk -F '\t' -v s="$since_iso" '$3 >= s { print $1 }' <<<"$moved" | paste -sd ' ' -)"
     else
       issue_read=failed
     fi
@@ -659,9 +683,12 @@ main() {
   if [ "$mode" = incremental ]; then
     read -r _ full_at <<<"$(cursor_parse "$CURSOR")"
   fi
-  # A pass whose board read failed does not advance the cursor: the items it
-  # could not see stay inside the next pass's window.
-  if [[ " ${FAILED_STEPS[*]-} " == *" read "* ]]; then
+  # A pass whose board read or issues step failed does not advance the
+  # cursor: the items it could not see, and the opened issues whose check did
+  # not complete, stay inside the next pass's window. (A failed PR step needs
+  # no hold: the hourly full pass nominates every open PR again. The opened
+  # rule reads only the window, so only the window can retry it.)
+  if [[ " ${FAILED_STEPS[*]-} " == *" read "* || " ${FAILED_STEPS[*]-} " == *" issues "* ]]; then
     say "cursor $(cursor_held "$CURSOR" "$now")"
   else
     say "cursor $(cursor_render "$now" "$full_at")"

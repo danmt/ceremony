@@ -67,7 +67,7 @@ tree "$TMP/typo" driver=crw
 tree "$TMP/twice" driver=crew driver=crew
 tree "$TMP/merging" driver=crew auto_merge=squash auto_merge_release=merge
 tree "$TMP/bad-merge" driver=crew auto_merge=yes
-export XDG_RUNTIME_DIR="$TMP"
+export XDG_STATE_HOME="$TMP/state"
 export CEREMONY_ACTOR=maintain-bot
 
 # maintain ARGS... — the command with every step recorded, never run: one
@@ -78,7 +78,7 @@ maintain() {
   bash -c '
     . "$1"
     shift
-    run_step() { local name="$1"; shift; printf "STEP %s %s\n" "$name" "$*"; return "${STUB_STEP_RC:-0}"; }
+    run_step() { local name="$1"; shift; printf "STEP %s %s\n" "$name" "$*"; [ "$name" != "${STUB_FAIL_STEP:-}" ] || return 1; return "${STUB_STEP_RC:-0}"; }
     [ -z "${STUB_GUARD:-}" ] || MAINTAIN_RELEASE_GUARD="$STUB_GUARD"
     main "$@"
   ' _ "$MAINTAIN" "$@"
@@ -181,12 +181,18 @@ check "a fresh cursor runs an incremental pass" 0 "maintain: pass incremental" p
 check "...reconciling only the PRs that moved" 0 "PR_NUMBERS=1 2 3 4 6 " printf '%s' "$out"
 check "...and the issues that moved, every blocked issue, every epic and the moved PRs' linked issues" 0 "ISSUE_NUMBERS=21 22 30 31 40 50 51 52" printf '%s' "$out"
 check "...with the opened-issue rule for the issues opened since the last pass" 0 "OPENED_ISSUES=21 " printf '%s' "$out"
-# Two consecutive passes: an issue opened just before the first pass's start
-# is inside the second's lookback window, but it is not "opened" again.
+# An issue GitHub dates just before the last pass began — clock skew, or a
+# create racing that pass's read — is inside the lookback, and is named
+# opened again: the rule stands down on its own once it ran (its timeline
+# shows needs-triage), so naming it twice is safe and naming it never is not.
 MOVED_BEFORE="$(printf '%s\n' "23	open	$(iso $((NOW - 300)))")"
 out="$(STUB_MOVED="$MOVED_BEFORE" maintain --repo o/r --tree "$TMP/crew" --cursor "$CURSOR" 2>&1)"
-check "the second pass still reconciles an issue opened before it began" 0 "ISSUE_NUMBERS=23 " printf '%s' "$out"
-check "...but does not re-apply the opened-issue rule to it" 0 "OPENED_ISSUES= " printf '%s' "$out"
+check "the second pass reconciles an issue opened before the last pass began" 0 "ISSUE_NUMBERS=23 " printf '%s' "$out"
+check "...and names it opened, inside the lookback" 0 "OPENED_ISSUES=23 " printf '%s' "$out"
+MOVED_OLD="$(printf '%s\n' "24	open	$(iso $((NOW - 2000)))")"
+out="$(STUB_MOVED="$MOVED_OLD" maintain --repo o/r --tree "$TMP/crew" --cursor "$CURSOR" 2>&1)"
+check "an issue created before the lookback is moved, not opened" 0 "OPENED_ISSUES= " printf '%s' "$out"
+out="$(STUB_MOVED="$MOVED_BEFORE" maintain --repo o/r --tree "$TMP/crew" --cursor "$CURSOR" 2>&1)"
 check "...keeping the last full pass in the new cursor" 0 "maintain: cursor v1.$NOW.$((NOW - 1200))" printf '%s' "$out"
 out="$(maintain --repo o/r --tree "$TMP/crew-planned" --cursor "$CURSOR" 2>&1)"
 check "planning=crew leaves epics out of the nomination" 0 "ISSUE_NUMBERS=21 22 30 31 " printf '%s' "$out"
@@ -215,6 +221,16 @@ rc=$?
 check "a failing step exits 1" 0 "" test "$rc" -eq 1
 check "...naming the step" 0 "maintain: step labels failed — exit 1" printf '%s' "$out"
 check "...and the pass still runs to the end" 0 "maintain: step issues failed" printf '%s' "$out"
+# A failed issues step holds the cursor: an opened issue whose check did not
+# complete is named only by the window, so the window must not move past it.
+out="$(STUB_FAIL_STEP=issues maintain --repo o/r --tree "$TMP/crew" --cursor "$CURSOR" 2>&1)"
+rc=$?
+check "a failed issues step exits 1" 0 "" test "$rc" -eq 1
+check "...and hands back the old cursor, so its opened issues are named again" 0 "maintain: cursor $CURSOR" printf '%s' "$out"
+out="$(STUB_FAIL_STEP=labels maintain --repo o/r --tree "$TMP/crew" --cursor "$CURSOR" 2>&1)"
+rc=$?
+check "a failed labels step exits 1" 0 "" test "$rc" -eq 1
+check "...but advances the cursor: the hourly full pass nominates every PR again" 0 "maintain: cursor v1.$NOW.$((NOW - 1200))" printf '%s' "$out"
 
 # ---- one item -------------------------------------------------------------------
 out="$(STUB_ITEM=$'open\tscope:docs' maintain --repo o/r --pr 7 --tree "$TMP/crew" 2>&1)"
@@ -233,8 +249,9 @@ check "--issue on a PR is a usage error" 2 "use --pr" env STUB_ITEM=pr bash "$MA
 
 # ---- rerun asks ---------------------------------------------------------------
 REC_RERUN="$(printf '%s\n' "8	$(iso $((NOW - 60)))	rerun-owed	MERGEABLE	-	-")"
-comment() { # $1 = author, $2 = created epoch, $3 = body
-  jq -n --arg u "$1" --arg t "$(iso "$2")" --arg b "$3" '{user: {login: $u}, created_at: $t, body: $b}'
+comment() { # $1 = author, $2 = created epoch, $3 = body, $4 = user type (User)
+  jq -n --arg u "$1" --arg t "$(iso "$2")" --arg b "$3" --arg k "${4:-User}" \
+    '{user: {login: $u, type: $k}, created_at: $t, body: $b}'
 }
 out="$(STUB_PRS="$REC_RERUN" STUB_TIMELINE="$(iso $((NOW - 60)))	fleet-builder" STUB_COMMENTS="[]" \
   maintain --repo o/r --tree "$TMP/crew" 2>&1)"
@@ -248,6 +265,26 @@ out="$(STUB_PRS="$REC_RERUN" STUB_TIMELINE="$(iso $((NOW - 600)))	fleet-builder"
   STUB_COMMENTS="[$(comment drive-by $((NOW - 300)) '🚫 rerun refused at head abc')]" \
   maintain --repo o/r --tree "$TMP/crew" 2>&1)"
 check "a refusal marker typed by anyone else does not suppress the rerun" 0 "PR_NUMBER=8 ACTOR=fleet-builder" printf '%s' "$out"
+# An App writes as `<slug>[bot]`. A CEREMONY_ACTOR given either way must
+# match it, or every ask stays owed: the refusal posted each tick bumps the
+# PR, which re-nominates it, which posts again — forever.
+answered_by() { # $1 = CEREMONY_ACTOR, $2 = comment author, $3 = author type → pass output
+  CEREMONY_ACTOR="$1" STUB_PRS="$REC_RERUN" STUB_TIMELINE="$(iso $((NOW - 600)))	fleet-builder" \
+    STUB_COMMENTS="[$(comment "$2" $((NOW - 300)) '🚫 rerun refused at head abc' "$3")]" \
+    maintain --repo o/r --tree "$TMP/crew" 2>&1
+}
+check "CEREMONY_ACTOR without [bot] matches the App's <slug>[bot] comments" 0 "#8: rerun-owed already answered" \
+  answered_by crew-app 'crew-app[bot]' Bot
+check "CEREMONY_ACTOR with [bot] matches them too" 0 "#8: rerun-owed already answered" \
+  answered_by 'crew-app[bot]' 'crew-app[bot]' Bot
+check "...and a user token's own comments when given the bare login" 0 "#8: rerun-owed already answered" \
+  answered_by pat-user pat-user User
+check "an outcome github-actions[bot] posted before the move to crew counts" 0 "#8: rerun-owed already answered" \
+  answered_by crew-app 'github-actions[bot]' Bot
+check "a user whose login merely ends like the driver's does not count" 0 "PR_NUMBER=8 ACTOR=fleet-builder" \
+  answered_by crew-app 'crew-app-fan' User
+check "with the suffix given, a user holding the bare name does not count" 0 "PR_NUMBER=8 ACTOR=fleet-builder" \
+  answered_by 'crew-app[bot]' crew-app User
 out="$(env -u CEREMONY_ACTOR STUB_USER=pat-user STUB_PRS="$REC_RERUN" STUB_TIMELINE="$(iso $((NOW - 600)))	fleet-builder" \
   STUB_COMMENTS="[$(comment pat-user $((NOW - 300)) '🔁 rerun started at head abc')]" \
   bash -c '. "$1"; shift; run_step() { printf "STEP %s %s\n" "$1" "$*"; }; main "$@"' _ "$MAINTAIN" --repo o/r --tree "$TMP/crew" 2>&1)"
@@ -264,10 +301,16 @@ check "a held lock makes a second invocation wait, then exit 4" 4 "another invoc
   bash -c 'exec 9>>"$2"; flock 9; . "$1"; run_step() { :; }; main --repo o/r --tree "$3" --lock "$2" --lock-wait 0' _ "$MAINTAIN" "$LOCK" "$TMP/crew"
 check "...touching nothing on GitHub" 0 "" test ! -s "$GH_LOG"
 check "a free lock is taken and the pass runs" 0 "maintain: cursor" maintain --repo o/r --tree "$TMP/crew" --lock "$LOCK" --lock-wait 0
-check "the default lock is one file per repository" 0 "$TMP/ceremony-maintain.o.r.lock" \
+check "the default lock is one file per repository, under the state directory" 0 "$TMP/state/ceremony/maintain.o.r.lock" \
   bash -c '. "$1"; default_lock_path o/r' _ "$MAINTAIN"
 maintain --repo o/r --tree "$TMP/crew" >/dev/null 2>&1
-check "...and a default pass takes it" 0 "" test -e "$TMP/ceremony-maintain.o.r.lock"
+check "...and a default pass creates its directory and takes it" 0 "" test -e "$TMP/state/ceremony/maintain.o.r.lock"
+check "the repository's spelling does not change the lock" 0 "$TMP/state/ceremony/maintain.heavy-duty.ceremony.lock" \
+  bash -c '. "$1"; default_lock_path Heavy-Duty/Ceremony' _ "$MAINTAIN"
+check "nor does the session: XDG_RUNTIME_DIR is not read" 0 "$TMP/state/ceremony/maintain.o.r.lock" \
+  env XDG_RUNTIME_DIR="$TMP/session-9" bash -c '. "$1"; default_lock_path o/r' _ "$MAINTAIN"
+check "with no XDG_STATE_HOME, it is HOME's .local/state" 0 "$TMP/home/.local/state/ceremony/maintain.o.r.lock" \
+  env -u XDG_STATE_HOME HOME="$TMP/home" bash -c '. "$1"; default_lock_path o/r' _ "$MAINTAIN"
 check "driver=actions exits 3 before taking any lock" 3 "" \
   bash -c 'exec 9>>"$2"; flock 9; . "$1"; main --repo o/r --tree "$3" --lock "$2" --lock-wait 0' _ "$MAINTAIN" "$LOCK" "$TMP/actions"
 
@@ -282,5 +325,46 @@ out="$(STUB_PRS="$REC_RERUN" STUB_TIMELINE="" STUB_GUARD="$GUARD" STUB_STEP_RC=2
 check "a guard with no verdict posts nothing" 0 "gave no verdict (exit 2) — nothing posted" printf '%s' "$out"
 out="$(STUB_PRS="$REC_RERUN" STUB_TIMELINE="" maintain --repo o/r --tree "$TMP/crew" 2>&1)"
 check_absent "a ceremony without the guard skips the step" 0 "release-label" printf '%s' "$out"
+
+# ---- the open-PR filter, through a real gojq -----------------------------------
+# gh runs --jq through gojq, whose regexes are RE2: a lookbehind there fails
+# every pass that meets a body with `Refs #N`. The stub above never runs the
+# filter, so these rows feed one GraphQL page through gojq itself — and
+# through jq, which the stub's own --jq handling uses. ci.yml installs gojq
+# and sets CEREMONY_REQUIRE_GOJQ, so a skip there is a failure.
+PR_PAGE='{"data":{"repository":{"pullRequests":{"nodes":[
+  {"number":10,"updatedAt":"2027-01-01T00:00:00Z","mergeable":"MERGEABLE",
+   "body":"Does a thing.\nRefs #41, #42 and owner/repo#99 (#7)\nnot refs here #5",
+   "labels":{"nodes":[{"name":"scope:docs"},{"name":"ready"}]},
+   "closingIssuesReferences":{"nodes":[{"number":40}]},
+   "commits":{"nodes":[{"commit":{"statusCheckRollup":{"contexts":{"nodes":[
+     {"__typename":"CheckRun","startedAt":"2027-01-01T00:01:00Z","completedAt":"2027-01-01T00:02:00Z"},
+     {"__typename":"StatusContext","createdAt":"2027-01-01T00:03:00Z"}]}}}}]}},
+  {"number":11,"updatedAt":"2027-01-02T00:00:00Z","mergeable":null,"body":null,
+   "labels":{"nodes":[]},"closingIssuesReferences":{"nodes":[]},
+   "commits":{"nodes":[{"commit":{"statusCheckRollup":null}}]}},
+  {"number":12,"updatedAt":"2027-01-03T00:00:00Z","mergeable":"CONFLICTING",
+   "body":"REFS: #8,#9; later #6\nxrefs #77","labels":{"nodes":[]},
+   "closingIssuesReferences":{"nodes":[]},"commits":{"nodes":[]}}],
+  "pageInfo":{"hasNextPage":false,"endCursor":null}}}}}'
+PR_ROWS="$(printf '%s\n' \
+  "10	2027-01-01T00:00:00Z	scope:docs,ready	MERGEABLE	2027-01-01T00:03:00Z	40,41,42" \
+  "11	2027-01-02T00:00:00Z	-	UNKNOWN	-	-" \
+  "12	2027-01-03T00:00:00Z	-	CONFLICTING	-	8,9")"
+# filter_rows ENGINE → diff of the engine's rows against PR_ROWS (empty = same)
+filter_rows() { diff <("$1" -r "$OPEN_PR_FILTER" <<<"$PR_PAGE") <(printf '%s\n' "$PR_ROWS"); }
+GOJQ="${CEREMONY_GOJQ:-$(command -v gojq || true)}"
+if [ -n "$GOJQ" ]; then
+  check "gojq (gh's --jq engine) runs the open-PR filter to the expected rows" 0 "" filter_rows "$GOJQ"
+  check "gojq: a body with Refs #N does not fail the read" 0 "" \
+    bash -c '"$1" -r "$2" <<<"{\"data\":{\"repository\":{\"pullRequests\":{\"nodes\":[{\"number\":1,\"body\":\"Refs #3\"}]}}}}" >/dev/null' \
+    _ "$GOJQ" "$OPEN_PR_FILTER"
+elif [ -n "${CEREMONY_REQUIRE_GOJQ:-}" ]; then
+  echo "FAIL: CEREMONY_REQUIRE_GOJQ is set but gojq is missing — the open-PR filter cases did not run"
+  FAIL=$((FAIL + 1))
+else
+  echo "SKIP: gojq not found — the open-PR filter did not run through gh's engine"
+fi
+check "jq runs the open-PR filter to the same rows" 0 "" filter_rows jq
 
 summary

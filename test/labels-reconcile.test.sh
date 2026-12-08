@@ -3056,8 +3056,8 @@ expect "...and narrates both exact mutations" yes \
 # token raises `push` like a human merge, so the release caller runs once on
 # that push; a dispatch on top would be a second release run for one merge.
 # These rows are the per-merge half of "one release merge, one release run";
-# .github/scripts/release-trigger-check.sh is the per-repository half.
-am_push_release="$(MERGE_RAISES_PUSH=yes AUTO_MERGE_SOURCE="ceremony-maintain's --auto-merge flags" \
+# actions/release-trigger/release-trigger.sh is the per-repository half.
+am_push_release="$(MERGE_RAISES_PUSH=yes AUTO_MERGE_SOURCE="this repository's .github/labels.conf" \
   am_probe 980 off amhead1 open '[{"name":"release"}]' 0 "" "" 0 "" "" merge "" release)"
 expect "push-raising: a release merges with no release_workflow configured" \
   "pr merge 980 -R owner/repo --merge --match-head-commit amhead1" \
@@ -3068,7 +3068,7 @@ expect "...saying why in the log" yes \
   "$(grep -q '#980: release merged with a push-raising token — no release dispatch' <<<"$am_push_release" && echo yes || echo no)"
 expect "...and in the provenance, which names where the toggle was set" yes \
   "$(grep -qF 'no dispatch — this merge raised' "$AM/posted-980" \
-    && grep -qF "auto_merge_release=merge\` on ceremony-maintain's --auto-merge flags" "$AM/posted-980" \
+    && grep -qF "auto_merge_release=merge\` on this repository's .github/labels.conf" "$AM/posted-980" \
     && echo yes || echo no)"
 MERGE_RAISES_PUSH=yes am_probe 981 off amhead1 open '[{"name":"release"}]' 0 "" "" 0 "" "" merge release.yml release >/dev/null
 expect "push-raising: a configured release_workflow is never dispatched" 0 "$(am_dispatches 981)"

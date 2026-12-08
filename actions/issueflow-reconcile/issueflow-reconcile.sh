@@ -1829,7 +1829,11 @@ judges that prose; the link is the payload.
 
 reconcile_opened_issue() {
   local n="$1" author triage=false labels remove="" label
-  ISSUE_JSON="$(gh api "repos/$REPO/issues/$n")"
+  # Failures return 1 explicitly: reconcile_opened_issues calls this under
+  # `if !`, where errexit is off, and an unread issue must not fall through
+  # to the stand-down below as if it were a pull request (#652).
+  ISSUE_JSON="$(gh api "repos/$REPO/issues/$n")" || return 1
+  jq -e 'type == "object"' <<<"$ISSUE_JSON" >/dev/null 2>&1 || return 1
   # The stand-downs return 0 explicitly: a bare return carries the failed
   # test's status, which under execution is live `set -e` — and it killed the
   # run on every triage-authored mint, before one issue was reconciled (#91).
@@ -1843,9 +1847,9 @@ reconcile_opened_issue() {
   done
   remove="${remove#,}"
   if [ -n "$remove" ]; then
-    run gh issue edit "$n" -R "$REPO" --add-label needs-triage --remove-label "$remove" >/dev/null
+    run gh issue edit "$n" -R "$REPO" --add-label needs-triage --remove-label "$remove" >/dev/null || return 1
   else
-    run gh issue edit "$n" -R "$REPO" --add-label needs-triage >/dev/null
+    run gh issue edit "$n" -R "$REPO" --add-label needs-triage >/dev/null || return 1
   fi
   log "#$n: needs-triage (opened by $author)"
 }
@@ -1962,21 +1966,35 @@ opened_rule_settled() {
 }
 
 # reconcile_opened_issues N... — the opened-issue rule for issues a driver
-# with no event names, each behind opened_rule_settled.
+# with no event names, each behind opened_rule_settled. An issue whose check
+# did not complete (an unreadable timeline, a failed edit) is counted in
+# OPENED_INCOMPLETE and the pass exits 1 after the rest of the board: the
+# driver then holds its window, so the next pass names the issue again. A
+# skip that exited 0 would let the window move past it, and the issue would
+# never be triaged.
+OPENED_INCOMPLETE=0
 reconcile_opened_issues() {
-  local opened opened_timeline
+  local opened opened_timeline settled
   for opened in "$@"; do
     if ! guarded_read opened_timeline gh api --paginate \
         "repos/$REPO/issues/$opened/timeline?per_page=100"; then
-      log "#$opened: opened-issue check skipped — the timeline was unreadable: $(read_failure_reason "$READ_FAILURE_STDERR")"
+      log "#$opened: opened-issue check incomplete — the timeline was unreadable: $(read_failure_reason "$READ_FAILURE_STDERR")"
+      OPENED_INCOMPLETE=$((OPENED_INCOMPLETE + 1))
       continue
     fi
-    if [ "$(jq -s 'add // []' <<<"$opened_timeline" | opened_rule_settled)" = SETTLED ]; then
+    if ! settled="$(jq -s 'add // []' <<<"$opened_timeline" | opened_rule_settled)"; then
+      log "#$opened: opened-issue check incomplete — the timeline did not parse"
+      OPENED_INCOMPLETE=$((OPENED_INCOMPLETE + 1))
+      continue
+    fi
+    if [ "$settled" = SETTLED ]; then
       log "#$opened: opened-issue check already settled — triage has seen it"
       continue
     fi
-    reconcile_opened_issue "$opened" ||
-      log "#$opened: the opened-issue check failed — continuing"
+    if ! reconcile_opened_issue "$opened"; then
+      log "#$opened: opened-issue check incomplete — the edit failed"
+      OPENED_INCOMPLETE=$((OPENED_INCOMPLETE + 1))
+    fi
   done
 }
 
@@ -2264,6 +2282,10 @@ main() {
   # two facts are independent and a pass can carry both.
   tail_line="$(lost_writes_tail "$LOST_COUNT" "$LOST_ISSUES")"
   [ -z "$tail_line" ] || log "$tail_line"
+  if [ "$OPENED_INCOMPLETE" -gt 0 ]; then
+    log "$OPENED_INCOMPLETE opened-issue check(s) incomplete — exit 1, so the driver names them again"
+    return 1
+  fi
 }
 
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then main "$@"; fi

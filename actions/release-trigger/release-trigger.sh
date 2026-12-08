@@ -64,6 +64,7 @@ if [ -f "$conf" ]; then
   driver="$(conf_driver "$conf")" || exit 2
 fi
 
+QUOTE_CLASS="[\"'\`]" # a JavaScript string's delimiters
 RELEASE_USES='^(heavy-duty/ceremony/\.github/workflows/release\.yml@.+|\./\.github/workflows/release\.yml)$'
 
 # glob_match PATTERN NAME → 0 when GitHub's filter glob matches: `*` within a
@@ -137,6 +138,21 @@ push_verdict() {
 
 strip_comments() { sed -e 's/^[[:space:]]*#.*$//' -e 's/[[:space:]]#.*$//' "$1"; }
 
+# Every yq read below is of the file with its anchors resolved (explode), so
+# `uses: *release` or a `<<:` merge reads as the value it stands for. An
+# alias with no anchor makes the file unreadable, which fails below.
+EXPLODED="$(mktemp -d)"
+trap 'rm -rf "$EXPLODED"' EXIT
+exploded() { # FILE → the path of FILE with its anchors resolved
+  local out
+  out="$EXPLODED/$(printf '%s' "$1" | tr '/' '_')"
+  if [ ! -f "$out" ] && ! yq 'explode(.)' "$1" >"$out"; then
+    rm -f "$out"
+    return 1
+  fi
+  printf '%s\n' "$out"
+}
+
 shopt -s nullglob
 files=()
 [ -d "$workflows_dir" ] && files+=("$workflows_dir"/*.yml "$workflows_dir"/*.yaml)
@@ -148,14 +164,26 @@ on_push=() # "<track>\t<file>" for every release caller a merge's push starts
 callers=0
 caller_tokens=() # every release caller's file name and workflow name
 for file in "${files[@]}"; do
-  if ! yq -e '.' "$file" >/dev/null 2>&1; then
+  if ! yq -e '.' "$file" >/dev/null 2>&1 || ! ex="$(exploded "$file")"; then
     fail "$file: yq cannot read it, so its release calls cannot be counted"
     continue
   fi
+  # The track is the path (`./`, `.` and `./apps/x/` normalised: one leading
+  # `./` and any trailing `/` dropped, empty meaning `.`) and the tag prefix.
+  # shellcheck disable=SC2016 # $path is yq's
   tracks="$(RELEASE_USES="$RELEASE_USES" yq -r '
     (.jobs // {}) | to_entries | .[]
     | select((.value.uses // "") | test(env(RELEASE_USES)))
-    | "path=" + ((.value.with.path // ".") | tostring) + " tag-prefix=" + ((.value.with."tag-prefix" // "") | tostring)' "$file")"
+    | ((.value.with.path // ".") | tostring | sub("^[.]/"; "") | sub("/+$"; "")) as $path
+    | "path=" + (if $path == "" then "." else $path end)
+      + " tag-prefix=" + ((.value.with."tag-prefix" // "") | tostring)' "$ex")"
+  # A job-level `if:` on a release caller is an expression this check cannot
+  # evaluate: it may skip the release merge's push, so it fails like a
+  # paths filter does rather than being counted as a run.
+  gated="$(RELEASE_USES="$RELEASE_USES" yq -r '
+    (.jobs // {}) | to_entries | .[]
+    | select((.value.uses // "") | test(env(RELEASE_USES)))
+    | select(.value | has("if")) | .key' "$ex")"
   attributed=0
   [ -z "$tracks" ] || attributed="$(grep -c . <<<"$tracks")"
   # Every `uses:` of ceremony's release.yml in the text, in block or flow
@@ -169,11 +197,15 @@ for file in "${files[@]}"; do
   [ -n "$tracks" ] || continue
   callers=$((callers + 1))
   caller_tokens+=("$(basename "$file")")
-  name="$(yq -r '.name // ""' "$file")"
+  name="$(yq -r '.name // ""' "$ex")"
   [ -z "$name" ] || caller_tokens+=("$name")
-  verdict="$(push_verdict "$file")"
+  verdict="$(push_verdict "$ex")"
   case "$verdict" in
     ADMITTED)
+      if [ -n "$gated" ]; then
+        fail "$file: job(s) $(paste -sd ' ' - <<<"$gated") call release.yml under a job-level if:, which can skip a release merge — a release caller must not gate its release job"
+        continue
+      fi
       while IFS= read -r track; do
         on_push+=("$track"$'\t'"$file")
         say "$file: a release caller a push to $default_branch starts ($track)"
@@ -201,6 +233,7 @@ fi
 if [ "$driver" = crew ]; then
   for file in "${files[@]}"; do
     yq -e '.' "$file" >/dev/null 2>&1 || continue
+    ex="$(exploded "$file")" || continue
     # shellcheck disable=SC2016 # $job is yq's
     while IFS= read -r found; do
       [ -n "$found" ] || continue
@@ -210,15 +243,33 @@ if [ "$driver" = crew ]; then
       | (.value.with // {}) | to_entries | .[]
       | select(.key == "release_workflow" or .key == "post_merge_workflow")
       | select((.value // "") | tostring | length > 0)
-      | "job " + $job + " passes " + .key + ": " + (.value | tostring)' "$file")
-    runs="$(yq -r '(.jobs // {}) | .[] | (.steps // [])[] | (.run // "")' "$file")"
-    for token in ${caller_tokens[@]+"${caller_tokens[@]}"}; do
+      | "job " + $job + " passes " + .key + ": " + (.value | tostring)' "$ex")
+    # Every step's `run:`, its continuation lines joined so a flag or the
+    # name on the next line still reads as one command.
+    runs="$(yq -r '(.jobs // {}) | .[] | (.steps // [])[] | (.run // "")' "$ex" |
+      sed -e ':a' -e '/\\$/{N;s/\\\n[[:space:]]*/ /;ba' -e '}')"
+    # Every step's `with:` values, one value per line (a github-script body
+    # flattened onto its line), prefixed with the step's `uses:`.
+    # shellcheck disable=SC2016 # $uses is yq's
+    withs="$(yq -r '(.jobs // {}) | .[] | (.steps // [])[] | (.uses // "") as $uses
+      | (.with // {}) | .[] | $uses + " " + (tostring | sub("\n"; " "))' "$ex")"
+    [ "${#caller_tokens[@]}" -gt 0 ] || continue
+    for token in "${caller_tokens[@]}"; do
       quoted="$(printf '%s' "$token" | sed 's/[][\.*^$+?(){}|/]/\\&/g')"
-      if grep -qE "gh[[:space:]]+workflow[[:space:]]+run[[:space:]]+[\"']?$quoted([\"'[:space:]]|$)" <<<"$runs"; then
+      # `gh workflow run`, with any flags (-R, --ref, -f) before the name.
+      if grep -qE "gh[[:space:]]+workflow[[:space:]]+run([[:space:]]+[^[:space:]]+)*[[:space:]]+[\"']?$quoted([\"'[:space:];&|)]|$)" <<<"$runs"; then
         fail "$file: a step runs \`gh workflow run $token\` — under driver=crew the merge's push already starts that release caller"
       fi
-      if grep -qE "actions/workflows/[\"']?${quoted}[\"']?/dispatches" <<<"$runs"; then
+      if grep -qE "actions/workflows/[\"']?${quoted}[\"']?/dispatches" <<<"$runs"$'\n'"$withs"; then
         fail "$file: a step calls the dispatches API for $token — under driver=crew the merge's push already starts that release caller"
+      fi
+      # github-script and its kin: createWorkflowDispatch naming the caller.
+      if grep -qE "createWorkflowDispatch.*${QUOTE_CLASS}${quoted}${QUOTE_CLASS}" <<<"$withs"; then
+        fail "$file: a step's script calls createWorkflowDispatch for $token — under driver=crew the merge's push already starts that release caller"
+      fi
+      # A dispatch action handed the caller's file or name.
+      if grep -qiE "^[^[:space:]]*dispatch[^[:space:]]*@[^[:space:]]+ [\"']?${quoted}[\"']?$" <<<"$withs"; then
+        fail "$file: a dispatch action is handed $token — under driver=crew the merge's push already starts that release caller"
       fi
     done
   done
