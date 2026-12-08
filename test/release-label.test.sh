@@ -180,16 +180,21 @@ check "a version file new on the PR at a bare version fails unlabelled" 1 "VERSI
   guard "$d" --repo "$R" --pr 7
 
 d="$(scenario missing '[]')"
-check "no version file on either side is no verdict (exit 2), not a pass" 2 "name the right one with version_file=" \
+check "no version file on either side is a configuration error: red, never a pass" 1 "name the right file with version_file=" \
   guard "$d" --repo "$R" --pr 7
-stdout_empty() { [ -z "$(guard "$d" --repo "$R" --pr 7 --format json 2>/dev/null)" ]; }
-check "...and prints no check run on stdout" 0 "" stdout_empty
+cfg_json() { guard "$d" --repo "$R" --pr 7 --format json 2>/dev/null | jq -r "$1"; }
+check "...posted as a failing check run" 0 "failure" cfg_json .conclusion
+check "...titled no verdict" 0 "no verdict: configuration error" cfg_json .output.title
+check "...with the fault in its summary" 0 "VERSION exists at neither the merge base nor the head" cfg_json .output.summary
+check "...on the PR's head" 0 "HEAD1" cfg_json .head_sha
 
 d="$(scenario unreadable '[]')"
 version "$d" VERSION MB1 $'0.8.0-dev\n'
 fixerr "$d" "repos/$R/contents/VERSION?ref=HEAD1" "gh: Server Error (HTTP 502)"
 check "a failed read that is not a 404 is no verdict" 2 "cannot read VERSION at HEAD1: gh: Server Error (HTTP 502)" \
   guard "$d" --repo "$R" --pr 7
+stdout_empty() { [ -z "$(guard "$d" --repo "$R" --pr 7 --format json 2>/dev/null)" ]; }
+check "...a transient one, so it prints no check run on stdout" 0 "" stdout_empty
 
 d="$(scenario pr-unreadable '[]')"
 rm -f "$d"/repos_*pulls_7.out
@@ -199,7 +204,7 @@ check "an unreadable pull request is no verdict" 2 "cannot read pull request #7"
 d="$(scenario pipe '[]')"
 version "$d" VERSION MB1 $'0.8.0-dev\n'
 version "$d" VERSION HEAD1 $'0.8.0|x\n'
-check "a version holding the decision's separator is no verdict" 2 "holds a '|'" guard "$d" --repo "$R" --pr 7
+check "a version holding the decision's separator is a configuration error" 1 "holds a '|'" guard "$d" --repo "$R" --pr 7
 
 conf "version_file=package.json"
 d="$(scenario pkg '[]')"
@@ -208,7 +213,14 @@ version "$d" package.json HEAD1 '{"name":"x","version":"2.0.0","dependencies":{"
 check "package.json is read through its version field" 1 "package.json 2.0.0-dev → 2.0.0" \
   guard "$d" --repo "$R" --pr 7
 version "$d" package.json HEAD1 '{"name":"x","dependencies":{"version":"9.9.9"}}'
-check "a package.json with no version field is no verdict" 2 "has no version field" \
+check "a package.json with no version field is a configuration error" 1 "has no version field" \
+  guard "$d" --repo "$R" --pr 7
+version "$d" package.json MB1 '{"version":"2.0.0-dev","scripts":{"t":"a || b | c"}}'
+version "$d" package.json HEAD1 '{"version":"2.0.0-dev","scripts":{"t":"a || b | c"}}'
+check "a package.json with piped scripts is guarded, not refused" 0 "success: no release" \
+  guard "$d" --repo "$R" --pr 7
+version "$d" package.json HEAD1 '{"version":"2.0.0","scripts":{"t":"a || b | c"}}'
+check "...and its release still needs the label" 1 "package.json 2.0.0-dev → 2.0.0" \
   guard "$d" --repo "$R" --pr 7
 
 conf "version_file=VERSION apps/admin/VERSION"
@@ -220,8 +232,15 @@ version "$d" apps/admin/VERSION HEAD1 $'2.0.0\n'
 check "every release track's version file is guarded" 1 "apps/admin/VERSION 2.0.0-dev → 2.0.0" \
   guard "$d" --repo "$R" --pr 7
 
+conf "version_file=VERSION apps/admn/VERSION"
+check "a mistyped track path is a configuration error, not an unguarded track" 1 "apps/admn/VERSION exists at neither the merge base nor the head" \
+  guard "$d" --repo "$R" --pr 7
 conf "version_file=../VERSION"
-check "a malformed version_file= is no verdict" 2 "malformed version_file path" guard "$d" --repo "$R" --pr 7
+check "a malformed version_file= is a configuration error" 1 "malformed version_file path" guard "$d" --repo "$R" --pr 7
+cfg_title() { guard "$d" --repo "$R" --pr 7 --format json 2>/dev/null | jq -r .output.title; }
+check "...titled no verdict" 0 "no verdict: configuration error" cfg_title
+missing_conf() { env PATH="$TMP/bin:$PATH" GH_FIX="$d" LABELS_CONF="$TMP/absent.conf" bash "$CMD" --repo "$R" --pr 7; }
+check "a missing labels.conf is a configuration error" 1 "absent.conf is missing" missing_conf
 conf
 check "--repo is required" 2 "--repo must be" guard "$d" --pr 7
 check "--pr must be a number" 2 "--pr must be a pull request number" guard "$d" --repo "$R" --pr 7a

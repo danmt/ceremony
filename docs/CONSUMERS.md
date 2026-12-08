@@ -1103,19 +1103,31 @@ reports. Add the requirement only once one of the two drivers posts the
 check, or every PR waits on it as "Expected" forever.
 
 **The version files** come from `version_file=` in `.github/labels.conf`,
-with paths relative to the repository root:
+with paths relative to the repository root. The value is everything after
+the `=`; labels.conf has no comment syntax, so write nothing else on the
+line. One path:
 
 ```text
 version_file=VERSION
-version_file=VERSION apps/admin/VERSION   # one path per release track
-version_file=package.json                 # read through its version field
 ```
 
-When the line is absent the guard reads `VERSION`. A path ending in
-`package.json` is read through its `version` field. If none of the named
-files exists at either the merge base or the head, the guard gives no
-verdict and says to fix `version_file=`. It never passes a repository
-whose version file it cannot find.
+A repository with release tracks lists one path per track, separated by
+spaces:
+
+```text
+version_file=VERSION apps/admin/VERSION
+```
+
+A path ending in `package.json` is read through its `version` field:
+
+```text
+version_file=package.json
+```
+
+When the line is absent the guard reads `VERSION`. Every listed file must
+exist at the merge base or at the head; one that exists at neither is a
+configuration error, so a misspelt track path never leaves that track
+unguarded.
 
 **What the command reads.** It reads the PR, its merge base and each
 version file through the API with `GH_TOKEN`, plus `.github/labels.conf`
@@ -1132,14 +1144,26 @@ bash actions/release-label/release-label.sh --repo <owner>/<repo> --pr <n> [--fo
 | exit | meaning | `--format json` prints |
 | --- | --- | --- |
 | `0` | the check passes | the check run, `conclusion: success` |
-| `1` | the check fails | the check run, `conclusion: failure` |
-| `2` | no verdict: a usage error, an unreadable fact, a malformed `version_file=` | nothing; post nothing |
+| `1` | the check fails, or the repository's configuration is wrong | the check run, `conclusion: failure` |
+| `2` | no verdict for now: a usage error or a transient unreadable fact | nothing; post nothing |
 
 The JSON is the body `POST /repos/{owner}/{repo}/check-runs` takes, so the
 poster adds nothing: `name`, `head_sha`, `status: completed`,
-`conclusion`, and `output.title` and `output.summary`. On exit `2` a
-driver posts nothing and tries again on its next pass. A missing required
-check blocks the merge just as a red one does.
+`conclusion`, and `output.title` and `output.summary`.
+
+The two kinds of fault are reported differently, because only one of them
+fixes itself:
+
+- **A transient fault** — the API failed to answer, a read other than a
+  404 — exits `2`. A driver posts nothing and tries again on its next pass;
+  meanwhile the missing required check blocks the merge.
+- **A configuration fault** — a missing labels.conf, a malformed
+  `version_file=`, a listed file at neither the merge base nor the head, a
+  `package.json` with no `version` field, a version holding a `|`, tab or
+  line break — exits `1` with a failing check titled
+  `no verdict: configuration error` and the fault in its summary. No retry
+  would fix it, so it shows on the PR instead of leaving the check
+  "Expected" with its reason in a log. It is never a pass.
 
 The sweep grades the `release-label` job toward `blocker:ci-red`, like the
 refs guard. `pr_workflow_graded`'s default names both.
@@ -1662,10 +1686,15 @@ hand the press to the maintainer's `merge-approved`. They are independent
 of each other and of the sweep's `auto_merge` toggles above:
 
 ```text
-maintainer=<login>                # the maintainer identity
-maintainer_merge=squash           # ordinary PRs: off | merge | squash | rebase
-maintainer_merge_release=off      # release PRs:  off | merge | squash | rebase
+maintainer=<login>
+maintainer_merge=squash
+maintainer_merge_release=off
 ```
+
+Each value is everything after the `=`, and labels.conf has no comment
+syntax, so write nothing else on the line. This example names the
+maintainer, lets it merge ordinary PRs with squash, and keeps release PRs
+for the operator.
 
 | setting | default | when not `off` |
 | --- | --- | --- |
@@ -1682,7 +1711,7 @@ Ceremony states the gate and the driver presses the button. The gate is
 the command `bin/ceremony-merge-gate`:
 
 ```sh
-bin/ceremony-merge-gate --repo <owner>/<repo> --pr <n> --sender <login> [--head <sha>] [--format json]
+bin/ceremony-merge-gate --repo <owner>/<repo> --pr <n> --sender <login> --head <sha> [--format json]
 ```
 
 It answers `merge` (exit `0`) only when all of these hold, checked in this
@@ -1692,17 +1721,22 @@ order:
 2. the dial for the PR's kind is not `off`;
 3. the PR is open and not a draft;
 4. the PR carries `state:needs-human`, so the panel has converged;
-5. when `--head` is given, the PR's head is still that sha. An approval
-   never carries over to a push nobody judged.
+5. the PR's head is still `--head`, the sha the maintainer judged. The
+   flag is required: an approval never carries over to a push nobody
+   judged.
 
-Anything else answers `refuse` (exit `1`) with the reason. An unreadable
-fact or a malformed conf exits `2`, with no verdict. `--format json` prints
-`{"verdict", "setting", "method", "reason"}`, where `method` is the dial's
-value and the method to merge with. The command reads and never merges.
-In a crew-driven repository, crew's engine asks it when the maintainer's
-`merge-approved` message arrives, takes the sender from the box the
-message came from (never from a field of the message), and merges on
-`merge`. Branch protection still applies to that merge, `release-label`
+Anything else answers `refuse` (exit `1`) with the reason. A missing
+flag, an unreadable fact or a malformed conf exits `2`, with no verdict.
+`--format json` prints `{"verdict", "setting", "method", "head_sha",
+"reason"}`, where `method` is the dial's value and the method to merge
+with, and `head_sha` is the head the gate checked. The command reads and
+never merges. In a crew-driven repository, crew's engine asks it when the
+maintainer's `merge-approved` message arrives, takes the sender from the
+box the message came from (never from a field of the message), and on
+`merge` merges with that method and with `head_sha` as the merge API's
+`sha`, so a push between the gate and the press fails the merge instead
+of landing unjudged code. Without an engine, a human maintainer reads the
+same gate and presses merge themselves wherever the dial allows. Branch protection still applies to that merge, `release-label`
 included.
 
 Maintainer merging is available at `0.8.0` and later.

@@ -21,13 +21,20 @@ set -euo pipefail
 # branch's tip, because a branch that never touched VERSION does not change
 # it on merge however far main has moved since.
 #
-# Exit codes: 0 the check passes, 1 it fails, 2 no verdict (a usage error or
-# an unreadable fact). On 0 and 1, --format json prints the check run's body
-# exactly as POST /repos/{owner}/{repo}/check-runs takes it, so the poster
-# adds nothing; on 2 it prints nothing to stdout, and the poster posts
-# nothing. A guard that cannot read its facts never invents a verdict
-# (lib/read.sh's rule), and a missing required check blocks the merge just
-# as a red one does.
+# Exit codes: 0 the check passes, 1 it fails, 2 no verdict for now (a usage
+# error or a transient unreadable fact). On 0 and 1, --format json prints the
+# check run's body exactly as POST /repos/{owner}/{repo}/check-runs takes it,
+# so the poster adds nothing; on 2 it prints nothing to stdout, the poster
+# posts nothing, and the next pass tries again. A guard that cannot read its
+# facts never invents a verdict (lib/read.sh's rule), and a missing required
+# check blocks the merge just as a red one does.
+#
+# A fault in the repository's configuration is exit 1, not 2: a missing
+# labels.conf, a malformed version_file=, a listed file at neither the merge
+# base nor the head, a package.json with no version field, a version holding
+# a separator. A retry never fixes one, so the check goes red with the title
+# "no verdict: configuration error" and the fault in its summary — visible on
+# the PR, and never a pass.
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib/release-guard.sh
@@ -65,10 +72,6 @@ case "$format" in
 esac
 
 conf="${LABELS_CONF:-.github/labels.conf}"
-mapfile -t version_files < <(conf_version_files "$conf" || echo "__invalid__")
-for f in "${version_files[@]}"; do
-  [ "$f" != "__invalid__" ] || nope "cannot read version_file= from $conf"
-done
 
 pull=""
 guarded_read pull gh api "repos/$repo/pulls/$pr" ||
@@ -78,14 +81,46 @@ base_sha="$(jq -er '.base.sha' <<<"$pull")" || nope "pull request #$pr carries n
 labelled=no
 if jq -e '[.labels[]?.name] | index("release")' <<<"$pull" >/dev/null; then labelled=yes; fi
 
+report() { # $1 = conclusion, $2 = title, $3 = summary → the verdict, and the exit
+  if [ "$format" = json ]; then
+    jq -n --arg name "$CHECK_NAME" --arg sha "$head_sha" --arg c "$1" \
+      --arg t "$2" --arg s "$3" \
+      '{name: $name, head_sha: $sha, status: "completed", conclusion: $c, output: {title: $t, summary: $s}}'
+  else
+    printf 'release-label: %s: %s — %s\n' "$1" "$2" "$3"
+  fi
+  [ "$1" = success ] && exit 0
+  exit 1
+}
+
+config_error() { # a fault in this repository's configuration: a red check that names it
+  # Not exit 2. A retry never fixes a wrong conf, so a silent no-verdict
+  # would leave the required check "Expected" forever with its reason in a
+  # log nobody reads. It is still never a pass: the conclusion is failure,
+  # and the title says no verdict was reached.
+  printf 'release-label: no verdict: %s\n' "$1" >&2
+  report failure "no verdict: configuration error" "$1"
+}
+
+[ -f "$conf" ] || config_error "$conf is missing; the guard reads version_file= from it"
+version_files=()
+conf_err="$(conf_version_files "$conf" 2>&1 >/dev/null)" ||
+  config_error "${conf_err#settings: }"
+mapfile -t version_files < <(conf_version_files "$conf")
+
 compare=""
 guarded_read compare gh api "repos/$repo/compare/$base_sha...$head_sha" ||
   nope "cannot read the merge base of #$pr: $(read_failure_reason "$READ_FAILURE_STDERR")"
 merge_base="$(jq -er '.merge_base_commit.sha' <<<"$compare")" ||
   nope "the compare of #$pr carries no merge base"
 
-version_at() { # $1 = path, $2 = sha → the version, empty when the file is absent
+VER=""
+version_at() { # $1 = path, $2 = sha → VER, empty when the file is absent
+  # Not a command substitution, so a transient read failure (nope, exit 2)
+  # and a configuration fault (config_error, a red check) both end the
+  # script from here.
   local path="$1" sha="$2" raw
+  VER=""
   if ! guarded_read raw gh api -H "Accept: application/vnd.github.raw+json" "repos/$repo/contents/$path?ref=$sha"; then
     # Absent is a fact (a new or deleted file); every other failure is not.
     case "$READ_FAILURE_STDERR" in
@@ -93,41 +128,35 @@ version_at() { # $1 = path, $2 = sha → the version, empty when the file is abs
     esac
     nope "cannot read $path at $sha: $(read_failure_reason "$READ_FAILURE_STDERR")"
   fi
-  case "$raw" in
-    # The decision's separator; no real version carries one.
-    *"|"*) nope "$path at $sha holds a '|', which no version carries" ;;
-  esac
   case "$path" in
     package.json | */package.json)
       # The version field through a JSON parser, never a regex (lib/version.sh).
-      jq -er 'if (.version | type) == "string" and .version != "" then .version else error("no version field") end' <<<"$raw" ||
-        nope "$path at $sha has no version field"
+      VER="$(jq -er 'if (.version | type) == "string" and .version != "" then .version else error("no version field") end' <<<"$raw")" ||
+        config_error "$path at $sha has no version field"
       ;;
-    *) tr -d '[:space:]' <<<"$raw"; echo ;;
+    *) VER="$(tr -d '[:space:]' <<<"$raw")" ;;
+  esac
+  # Checked on the version, never the file: a package.json carries `|` in
+  # its scripts as a matter of course. `|` is the decision's separator, and
+  # no version holds it or a line break.
+  case "$VER" in
+    *"|"* | *$'\n'* | *$'\t'* | *$'\r'*) config_error "the version in $path at $sha holds a '|', tab or line break, which no version carries" ;;
   esac
 }
 
 pairs=""
-present=false
 for f in "${version_files[@]}"; do
-  base_ver="$(version_at "$f" "$merge_base")" || exit 2
-  head_ver="$(version_at "$f" "$head_sha")" || exit 2
-  if [ -n "$base_ver" ] || [ -n "$head_ver" ]; then present=true; fi
+  version_at "$f" "$merge_base"
+  base_ver="$VER"
+  version_at "$f" "$head_sha"
+  head_ver="$VER"
+  # A listed file on neither side is a typo, not a pass: a misspelt track
+  # path, or a package.json repository with no version_file= line, would
+  # otherwise stay green on every release forever.
+  [ -n "$base_ver" ] || [ -n "$head_ver" ] ||
+    config_error "$f exists at neither the merge base nor the head of #$pr; name the right file with version_file= in $conf"
   pairs+="$f|$base_ver|$head_ver"$'\n'
 done
-# Not one version file on either side is a conf error, not a pass: a
-# package.json repository without version_file= would otherwise stay green
-# on every release forever.
-[ "$present" = true ] ||
-  nope "none of the version files (${version_files[*]}) exists at the merge base or the head of #$pr — name the right one with version_file= in $conf"
 
 IFS=$'\t' read -r conclusion title summary < <(release_guard_decide "$labelled" <<<"$pairs")
-
-if [ "$format" = json ]; then
-  jq -n --arg name "$CHECK_NAME" --arg sha "$head_sha" --arg c "$conclusion" \
-    --arg t "$title" --arg s "$summary" \
-    '{name: $name, head_sha: $sha, status: "completed", conclusion: $c, output: {title: $t, summary: $s}}'
-else
-  printf 'release-label: %s: %s — %s\n' "$conclusion" "$title" "$summary"
-fi
-[ "$conclusion" = success ]
+report "$conclusion" "$title" "$summary"

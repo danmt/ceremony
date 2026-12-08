@@ -2142,16 +2142,16 @@ step_0_7_14_housekeeping() {
           if (inwith) { if (carried(job)) emit(d "/with-" job); inwith = 0 }
           job = substr(line, 3, length(line) - 3)
           skip = (job == "ci-rerun" && !have_rerun) || (job == "refs-not-closing" && !have_refs)
-          # A job no old caller maps to (release-label, #652, in a guide
-          # newer than 0.7.14) has nothing to carry: it is written exactly
-          # as the stub publishes it, grant and runs-on included.
-          verbatim = (job != "labels" && job != "sweep" && job != "ci-rerun" && job != "refs-not-closing")
+          # This step writes the four jobs of 0.7.14 and nothing else. A guide
+          # newer than the tag (a --source preview) may publish more — the
+          # release-label job (#652) — whose action does not exist at
+          # 0.7.14; a step for a later tag, or the consumer, adds it.
+          if (job != "labels" && job != "sweep" && job != "ci-rerun" && job != "refs-not-closing") skip = 1
           inperm = 0
           if (!skip) print line
           continue
         }
         if (skip) continue
-        if (verbatim) { print line; continue }
         if (inperm && line ~ /^      /) continue
         inperm = 0
         if (inwith && line !~ /^      /) { if (carried(job)) emit(d "/with-" job); inwith = 0 }
@@ -2182,12 +2182,6 @@ step_0_7_14_housekeeping() {
       done <<<"${carried[$role]}"
     fi
   done
-  while IFS= read -r line; do
-    case "$line" in
-      labels | sweep | ci-rerun | refs-not-closing | "") ;;
-      *) step_plan+=("      the $line job, as the guide publishes it") ;;
-    esac
-  done < <(printf '%s\n' "$stub_body" | awk '/^jobs:/ { on = 1; next } on && /^  [a-z][a-z-]*:$/ { sub(/:$/, ""); sub(/^  /, ""); print }')
   step_plan+=("      the cron of ${caller[sweep]}: ${sched_line#  }")
   [ -z "${caller[refs-not-closing]:-}" ] ||
     step_plan+=("      the runs-on of ${caller[refs-not-closing]}")

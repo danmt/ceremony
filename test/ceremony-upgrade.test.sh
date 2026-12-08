@@ -1248,7 +1248,7 @@ jobs:
       - uses: heavy-duty/ceremony/actions/refs-not-closing@0.7.13
 EOF
 }
-HK_PINS=8  # 7 before: release, two in ci.yml, labels, sweep, ci-rerun, the guard — and 8 after: release, two in ci.yml, five in the new file (the guide's release-label job, #652, included)
+HK_PINS=7  # release, two in ci.yml, labels, sweep, ci-rerun, the guard — and 7 after: release, ci, four in the new file
 hk_file() { cat "$TMP/$1/.github/workflows/housekeeping.yml"; }
 hk_job() { # <tree> <job> — that job's block in the written caller
   awk -v j="  $2:" '$0 == j { f = 1; print; next } f && /^  [a-z]/ { exit } f' \
@@ -1273,8 +1273,6 @@ check "the 0.7.14 plan names a carried input" 0 \
 check "the 0.7.14 plan names the carried cron" 0 \
   'the cron of .github/workflows/labels-sweep.yml: schedule: [{cron: "17 * * * *"}]' \
   in_consumer hk --check --source "$SRC" 0.7.14
-check "the 0.7.14 plan names a job it writes from the guide as published" 0 \
-  "the release-label job, as the guide publishes it" in_consumer hk --check --source "$SRC" 0.7.14
 unchanged "the 0.7.14 check writes nothing" "$TMP/hk" \
   in_consumer hk --check --source "$SRC" 0.7.14
 
@@ -1284,13 +1282,11 @@ check "the 0.7.14 crossing completes" 0 \
   "0.7.13 -> 0.7.14 done, including the applied step for 0.7.14" replay_run "$HK_RUN"
 check "the run reports each deletion" 0 \
   "deleted .github/workflows/refs-guard.yml, as the plan announced" replay_run "$HK_RUN"
-check "every ref is at 0.7.14, the five in the new file included" 0 "$HK_PINS 0.7.14" refs hk
-# A job no old caller maps to (#652's release-label) is written as the guide
-# publishes it: its own grant and runs-on, never the guard's carried lane.
-check "a job no old caller maps to is written as the guide publishes it" 0 \
-  "      pull-requests: read   # the labels, the head and the merge base" hk_job hk release-label
-check "...with its own runs-on" 0 "    runs-on: ubuntu-latest" hk_job hk release-label
-check "...at the target tag" 0 "uses: heavy-duty/ceremony/actions/release-label@0.7.14" hk_job hk release-label
+check "every ref is at 0.7.14, the four in the new file included" 0 "$HK_PINS 0.7.14" refs hk
+# The guide under --source is newer than 0.7.14 and publishes release-label
+# (#652), whose action does not exist at 0.7.14: the step writes the tag's
+# four jobs and never that one.
+check_absent "a job the crossed tag does not publish is not written" 0 "release-label" hk_file hk
 check "the four callers are gone and the one is there" 0 \
   "ci.yml housekeeping.yml release.yml " hk_workflows hk
 check "the CI guard step stays in ci.yml" 0 \
@@ -1300,8 +1296,8 @@ check "the new file starts with its category" 0 "# category: housekeeping" \
   bash -c 'head -n 1 "$1"' _ "$TMP/hk/.github/workflows/housekeeping.yml"
 check_absent "no placeholder is left" 0 "<pinned-tag>" hk_file hk
 # shellcheck disable=SC2016 # the program runs in the nested shell or awk, not here
-check "the job ids are the four files' check-name prefixes, then the guide's release-label" 0 \
-  "labels ci-rerun sweep refs-not-closing release-label " \
+check "the job ids are the four files' check-name prefixes" 0 \
+  "labels ci-rerun sweep refs-not-closing " \
   bash -c 'awk "/^jobs:/{on=1;next} on && /^  [a-z][a-z-]*:\$/{sub(/:\$/,\"\");sub(/^  /,\"\");printf \"%s \", \$0}" "$1"' \
   _ "$TMP/hk/.github/workflows/housekeeping.yml"
 check "the consumer's cron is carried, not the stub's" 0 \
@@ -1354,7 +1350,7 @@ check "the two-caller crossing completes" 0 "done, including the applied step fo
 check "...writing only the labels and sweep jobs" 0 "labels sweep " \
   bash -c 'awk "/^jobs:/{on=1;next} on && /^  [a-z][a-z-]*:\$/{sub(/:\$/,\"\");sub(/^  /,\"\");printf \"%s \", \$0}" "$1"' \
   _ "$TMP/hk-two/.github/workflows/housekeeping.yml"
-check "every ref still moved" 0 "6 0.7.14" refs hk-two
+check "every ref still moved" 0 "5 0.7.14" refs hk-two
 
 # A tree with none of the four is a pin bump and the mirror.
 hk_consumer hk-none

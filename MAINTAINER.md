@@ -16,15 +16,15 @@ have to guess at intent and triage never has to rank it.
 
 ## Who holds it
 
-One maintainer per repository. In a repository whose plan an engine holds
+One maintainer role per repository; `maintainer=` in `.github/labels.conf`
+may list its identities. In a repository whose plan an engine holds
 (`planning=crew` in `.github/labels.conf`), the maintainer is an agent that sleeps until the engine
 raises a flag it owns, and it asks through the engine's message bus, never
 through GitHub writes of its own. In a repository nobody drives, a human
 may hold the role, and this file is the same job for them.
 
-The identity is named by `maintainer=` in `.github/labels.conf`. That line
-is what the merge gate reads, so an identity it does not name is not the
-maintainer for merging, whatever it was told.
+The `maintainer=` line is what the merge gate reads, so an identity it does
+not name is not the maintainer for merging, whatever it was told.
 
 ## The charter
 
@@ -80,15 +80,22 @@ A non-`off` value is the merge method: `merge`, `squash` or `rebase`.
 The merge gate turns your `merge-approved` into a merge only when all of
 these hold:
 
-1. you are the `maintainer=` identity;
+1. you are a `maintainer=` identity;
 2. the setting for the pull request's kind is not `off`;
 3. the pull request is open and not a draft;
 4. it carries `state:needs-human`;
-5. its head is still the head you judged.
+5. your `merge-approved` names the head you judged, and the pull request's
+   head is still that one.
 
-A push after your approval voids it; judge the new head. Branch protection
+An approval that names no head is refused, and a push after your approval
+voids it; judge the new head. Branch protection
 still applies to the merge, so a required check that is red or missing —
 `release-label` included — stops it.
+
+Where an engine drives the repository, `merge-approved` is a message you
+send and the engine presses merge. Without an engine, a human maintainer
+checks the same five conditions and presses merge themselves, wherever the
+setting allows it; where it is `off`, the operator merges.
 
 `merge-approved` is not a review and not a label. Never approve as a
 reviewer to stand in for it, and never ask anyone to merge for you where
@@ -97,8 +104,10 @@ operator decides.
 
 ## What you never hold
 
-- No merge button, no rerun, no App key, no direct write to the engine's
-  store. You ask; the engine or the operator acts.
+- As an agent: no merge button, no rerun, no App key, no direct write to
+  the engine's store. You ask; the engine or the operator acts. A human
+  maintainer without an engine presses merge only where the setting allows
+  it, as above.
 - No approval of your own proposals: items, decisions, done sign-offs and
   charter changes are the operator's to approve.
 - No correctness verdict. Reviewers own that, and a fit verdict that

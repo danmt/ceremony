@@ -76,7 +76,7 @@ merge_gate_decide() { # facts in env → stdout "MERGE|REFUSE<TAB>setting<TAB>me
   # PR_STATE   open | closed
   # DRAFT      true | false
   # HEAD_SHA   the pull request's head now
-  # APPROVED_SHA  the head the maintainer judged; empty when not given
+  # APPROVED_SHA  the head the maintainer judged; required — empty refuses
   # The order is the order a reader asks: who, may they, is it still the
   # thing they judged.
   local setting method
@@ -96,7 +96,9 @@ merge_gate_decide() { # facts in env → stdout "MERGE|REFUSE<TAB>setting<TAB>me
     refuse "the pull request is a draft"
   elif ! grep -qxF state:needs-human <<<"${LABELS-}"; then
     refuse "the pull request is not at state:needs-human: the panel has not converged"
-  elif [ -n "${APPROVED_SHA-}" ] && [ "$APPROVED_SHA" != "${HEAD_SHA-}" ]; then
+  elif [ -z "${APPROVED_SHA-}" ]; then
+    refuse "the merge-approved names no head: an approval must say which head it judged"
+  elif [ "$APPROVED_SHA" != "${HEAD_SHA-}" ]; then
     refuse "the maintainer approved $APPROVED_SHA but the head is now ${HEAD_SHA:-unknown}: judge the new head"
   else
     printf 'MERGE\t%s\t%s\t%s\n' "$setting" "$method" "merge-approved by ${SENDER} under $setting=$method"

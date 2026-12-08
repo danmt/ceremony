@@ -56,7 +56,7 @@ conf "maintainer=maint-bot" "maintainer_merge=squash" "maintainer_merge_release=
 conf_merge_settings "$TMP/labels.conf"
 gate() { # SENDER LABELS(;-separated) [PR_STATE DRAFT HEAD APPROVED]
   SENDER="$1" LABELS="$(tr ';' '\n' <<<"$2")" PR_STATE="${3-open}" DRAFT="${4-false}" \
-    HEAD_SHA="${5-H1}" APPROVED_SHA="${6-}" merge_gate_decide
+    HEAD_SHA="${5-H1}" APPROVED_SHA="${6-H1}" merge_gate_decide
 }
 check "the maintainer on a converged ordinary PR merges with the dial's method" 0 "MERGE	maintainer_merge	squash" \
   gate maint-bot 'state:needs-human;enhancement'
@@ -71,6 +71,8 @@ check "a draft is refused" 0 "the pull request is a draft" gate maint-bot 'state
 check "a push since the approval is refused" 0 "approved H0 but the head is now H1" \
   gate maint-bot 'state:needs-human' open false H1 H0
 check "the head the maintainer judged merges" 0 "MERGE" gate maint-bot 'state:needs-human' open false H1 H1
+check "an approval naming no head is refused, never read as any head" 0 "names no head" \
+  gate maint-bot 'state:needs-human' open false H1 ''
 check "the label match is whole: release-flow is not release" 0 "MERGE	maintainer_merge	squash" \
   gate maint-bot 'state:needs-human;release-flow'
 
@@ -95,28 +97,31 @@ STUB
 chmod +x "$TMP/bin/gh"
 pull() { printf '%s' "$1" >"$TMP/fix/pull.json"; rm -f "$TMP/fix/pull.err"; }
 run_gate() { env PATH="$TMP/bin:$PATH" GH_FIX="$TMP/fix" LABELS_CONF="$TMP/labels.conf" bash "$CMD" "$@"; }
+# Every call names the head it judged unless a row is about --head itself.
 
 conf "maintainer=maint-bot" "maintainer_merge=squash"
 pull '{"state":"open","draft":false,"head":{"sha":"H1"},"labels":[{"name":"state:needs-human"}]}'
 check "the command answers merge with exit 0" 0 "ceremony-merge-gate: merge: merge-approved by maint-bot under maintainer_merge=squash" \
-  run_gate --repo o/r --pr 3 --sender maint-bot
-json() { run_gate --repo o/r --pr 3 --sender maint-bot --format json | jq -r "$1"; }
+  run_gate --repo o/r --pr 3 --sender maint-bot --head H1
+json() { run_gate --repo o/r --pr 3 --sender maint-bot --head H1 --format json | jq -r "$1"; }
 check "--format json carries the verdict" 0 "merge" json .verdict
 check "...the setting" 0 "maintainer_merge" json .setting
-check "...and the method to merge with" 0 "squash" json .method
-check "a refusal exits 1" 1 "ceremony-merge-gate: refuse: intruder is not" run_gate --repo o/r --pr 3 --sender intruder
+check "...the method to merge with" 0 "squash" json .method
+check "...and the head to merge with (the merge API's sha)" 0 "H1" json .head_sha
+check "a refusal exits 1" 1 "ceremony-merge-gate: refuse: intruder is not" run_gate --repo o/r --pr 3 --sender intruder --head H1
 check "a stale --head exits 1" 1 "approved H0" run_gate --repo o/r --pr 3 --sender maint-bot --head H0
 pull '{"state":"open","draft":true,"head":{"sha":"H1"},"labels":[{"name":"state:needs-human"}]}'
-check "the draft fact comes from the PR" 1 "is a draft" run_gate --repo o/r --pr 3 --sender maint-bot
+check "the draft fact comes from the PR" 1 "is a draft" run_gate --repo o/r --pr 3 --sender maint-bot --head H1
 printf 'gh: Server Error (HTTP 502)\n' >"$TMP/fix/pull.err"
-check "an unreadable PR is no verdict (exit 2)" 2 "cannot read pull request #3" run_gate --repo o/r --pr 3 --sender maint-bot
+check "an unreadable PR is no verdict (exit 2)" 2 "cannot read pull request #3" run_gate --repo o/r --pr 3 --sender maint-bot --head H1
 pull '{"state":"open","head":{"sha":"H1"},"labels":[]}'
-check "a PR missing its facts is no verdict" 2 "missing its state, draft or head" run_gate --repo o/r --pr 3 --sender maint-bot
+check "a PR missing its facts is no verdict" 2 "missing its state, draft or head" run_gate --repo o/r --pr 3 --sender maint-bot --head H1
 conf "maintainer_merge=squash"
-check "a malformed conf is no verdict" 2 "cannot read the merge settings" run_gate --repo o/r --pr 3 --sender maint-bot
+check "a malformed conf is no verdict" 2 "cannot read the merge settings" run_gate --repo o/r --pr 3 --sender maint-bot --head H1
 conf "maintainer=maint-bot"
 check "--sender is required" 2 "--sender is required" run_gate --repo o/r --pr 3
-check "--pr must be a number" 2 "--pr must be" run_gate --repo o/r --pr x --sender maint-bot
+check "--head is required" 2 "--head is required" run_gate --repo o/r --pr 3 --sender maint-bot
+check "--pr must be a number" 2 "--pr must be" run_gate --repo o/r --pr x --sender maint-bot --head H1
 
 printf '\nmerge-gate: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

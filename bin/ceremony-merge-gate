@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # ceremony-merge-gate --repo <owner/repo> --pr <n> --sender <login>
-#                     [--head <sha>] [--format text|json]
+#                     --head <sha> [--format text|json]
 #
 # The maintainer merge gate (#652): may this merge-approved, from this
 # sender, merge this pull request now? Crew's engine asks it when the
@@ -12,13 +12,16 @@ set -euo pipefail
 #
 # Token in, nothing else: the pull request through the API with GH_TOKEN,
 # .github/labels.conf from the checked-out default branch (LABELS_CONF
-# overrides the path). --head is the head sha the maintainer judged; a push
-# since refuses, so an approval never carries over to code nobody judged.
+# overrides the path). --head is the head sha the maintainer judged, and it
+# is required: an approval names what it approves, and a push since refuses,
+# so it never carries over to code nobody judged. The driver merges with
+# that same sha (the merge API's `sha`), so a push between the gate and the
+# press fails the merge rather than landing unjudged code.
 #
 # Exit codes: 0 merge, 1 refuse, 2 no verdict (a usage error, an unreadable
 # fact, or a malformed conf). --format json prints
 #   {"verdict":"merge"|"refuse","setting":"maintainer_merge"|"maintainer_merge_release",
-#    "method":"off"|"merge"|"squash"|"rebase","reason":"..."}
+#    "method":"off"|"merge"|"squash"|"rebase","head_sha":"<the PR's head>","reason":"..."}
 # on 0 and 1, and nothing on 2.
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -52,6 +55,7 @@ case "$pr" in
   "" | *[!0-9]*) nope "--pr must be a pull request number (got '$pr')" ;;
 esac
 [ -n "$sender" ] || nope "--sender is required"
+[ -n "$approved" ] || nope "--head is required: the head sha the maintainer judged"
 case "$format" in
   text | json) ;;
   *) nope "--format must be text or json (got '$format')" ;;
@@ -75,8 +79,8 @@ export PR_STATE DRAFT HEAD_SHA LABELS SENDER APPROVED_SHA
 IFS=$'\t' read -r verdict setting method reason < <(merge_gate_decide)
 verdict="$(tr '[:upper:]' '[:lower:]' <<<"$verdict")"
 if [ "$format" = json ]; then
-  jq -n --arg v "$verdict" --arg s "$setting" --arg m "$method" --arg r "$reason" \
-    '{verdict: $v, setting: $s, method: $m, reason: $r}'
+  jq -n --arg v "$verdict" --arg s "$setting" --arg m "$method" --arg h "$HEAD_SHA" --arg r "$reason" \
+    '{verdict: $v, setting: $s, method: $m, head_sha: $h, reason: $r}'
 else
   printf 'ceremony-merge-gate: %s: %s\n' "$verdict" "$reason"
 fi
