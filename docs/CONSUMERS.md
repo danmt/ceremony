@@ -1320,9 +1320,24 @@ It runs ceremony's own scripts, the ones the Actions sweep runs:
 `labels-scope`, `ci-rerun`, `labels-reconcile` (with auto-merge) and
 `issueflow-reconcile`, plus the release guard where the pinned ceremony
 carries it. The guard posts its check before `labels-reconcile` grades and
-merges, so a merge is decided on this pass's verdict; a PR the guard gave
-no posted verdict this pass is swept with auto-merge off and merges on a
-later pass. It never checks out a PR head. Its inputs are a GitHub token
+merges, so a merge is decided on this pass's verdict:
+
+- Only a posted success at the head read just before the guard ran lets
+  auto-merge proceed, and `labels-reconcile` then refuses the merge if the
+  PR's head or its `release` label no longer match what the guard judged.
+  A label moved in between is merged on a later pass, once judged.
+- A failing verdict is posted and the PR is swept with auto-merge off, so a
+  lagging read of the checks cannot merge it on the previous success.
+- With no verdict (the guard could not answer, or its check did not post),
+  the PR is swept with auto-merge off and an in-progress `release-label`
+  run is posted at its head. The required check is then pending, so no
+  merge path proceeds, the maintainer's `merge-approved` included. The next
+  verdict is a newer run of the same name and replaces it. The pending
+  run's start time re-nominates the PR on the next pass; if one is already
+  pending, or the head cannot be read, nothing new is posted and the PR is
+  retried when it next moves, or at the hourly full pass at the latest.
+
+It never checks out a PR head. Its inputs are a GitHub token
 (`GH_TOKEN`) and the checked-out default branch, for `.github/labels.conf`;
 `.github/labeler.yml` is read through the API at the default branch.
 

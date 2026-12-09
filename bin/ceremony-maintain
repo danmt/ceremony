@@ -438,10 +438,13 @@ step_rerun() { # $@ = PR numbers carrying rerun-owed
 
 # step_labels PR... — the sweep over these PRs. It runs after
 # step_release_label, so the release-label verdict it grades (and may merge
-# on) is this pass's, never the last one's. A PR in GUARD_HELD got no fresh
-# verdict this pass (the guard answered nothing, or its check did not post),
-# so a stale success on the same head could still read as green: it is swept
-# in a second run with auto-merge off, and merges on a later pass instead.
+# on) is this pass's, never the last one's. A PR in GUARD_HELD has no green
+# verdict this pass — the guard failed it, answered nothing, or its check did
+# not post — so a lagging rollup read or a stale success on the same head
+# could still read as green: it is swept in a second run with auto-merge off,
+# and merges on a later pass instead. Every PR's labels run carries
+# RELEASE_JUDGED, the `release` state and head the guard judged, and
+# labels-reconcile refuses a merge that no longer matches it.
 step_labels() { # $@ = PR numbers
   local n
   local -a fresh=() held=()
@@ -458,7 +461,7 @@ step_labels() { # $@ = PR numbers
   done
   [ "${#fresh[@]}" -eq 0 ] || labels_run "$AUTO_MERGE_MODE" "$AUTO_MERGE_RELEASE_MODE" "${fresh[@]}"
   if [ "${#held[@]}" -gt 0 ]; then
-    say "step labels: no fresh release-label verdict for $(printf '#%s ' "${held[@]}")— swept with auto-merge off"
+    say "step labels: no green release-label verdict for $(printf '#%s ' "${held[@]}")— swept with auto-merge off"
     labels_run off off "${held[@]}"
   fi
 }
@@ -473,6 +476,7 @@ labels_run() { # $1 = AUTO_MERGE, $2 = AUTO_MERGE_RELEASE, rest = PR numbers
     "AUTO_MERGE_SOURCE=this repository's .github/labels.conf" \
     "MERGE_RAISES_PUSH=yes" "POST_MERGE_WORKFLOW=" "RELEASE_WORKFLOW=" \
     "SELF_WORKFLOW=$MAINTAIN_SELF_WORKFLOW" "SELF_GRADED=$MAINTAIN_SELF_GRADED" \
+    ${GUARD_RAN:+"RELEASE_JUDGED=${RELEASE_JUDGED[*]-}"} \
     -- "$MAINTAIN_ROOT/actions/labels-reconcile/labels-reconcile.sh" || rc=$?
   step_report labels "$rc"
 }
@@ -499,14 +503,41 @@ step_issues() {
 # step_release_label — the release guard's App check run, where this ceremony
 # carries the guard (actions/release-label). The guard prints the check-run
 # body on a verdict (exit 0 or 1) and nothing to post on exit 2.
-GUARD_HELD=() # PRs the guard gave no posted verdict this pass
+#
+# Per PR, the head and `release` are read first; the guard then judges with
+# its own read moments later. A label moved after this read either reaches
+# the guard (a fresh verdict) or not (a mismatch labels-reconcile refuses), so
+# no move goes unjudged. Only a posted success at the head read is green:
+#   - success posted, same head    → RELEASE_JUDGED gets `N:yes|no:HEAD`
+#   - failure posted               → held: a lagging rollup read must not
+#                                    see the last pass's success instead
+#   - no verdict, or no post       → held, and an `in_progress` release-label
+#                                    run is posted at the head, so the rollup
+#                                    is PENDING and every merge path waits —
+#                                    the maintainer's merge-approved included,
+#                                    since branch protection requires the
+#                                    check. The next verdict is a newer run of
+#                                    the same name and supersedes it. Its
+#                                    start time also re-nominates the PR next
+#                                    tick; one already pending is not posted
+#                                    again, and then the hourly full pass
+#                                    retries it.
+GUARD_HELD=()     # PRs with no green release-label verdict this pass
+RELEASE_JUDGED=() # N:yes|no:HEAD for each PR the guard passed at that head
+GUARD_RAN=""      # set once the guard ran: labels-reconcile checks RELEASE_JUDGED
 step_release_label() { # $@ = PR numbers
-  local guard="$MAINTAIN_RELEASE_GUARD" n rc=0 out vrc
+  local guard="$MAINTAIN_RELEASE_GUARD" n rc=0 out vrc pre head release verdict_head
   [ -f "$guard" ] || return 0
   if [ $# -eq 0 ]; then say "step release-label skipped — no pull request moved"; return 0; fi
+  GUARD_RAN=yes
   local -a envs
   mapfile -t envs < <(common_env)
   for n in "$@"; do
+    head="" release=""
+    if pre="$(gh api "repos/$REPO/pulls/$n" \
+        --jq '[.head.sha, (if any(.labels[]?; .name == "release") then "yes" else "no" end)] | @tsv' 2>/dev/null)"; then
+      IFS=$'\t' read -r head release <<<"$pre"
+    fi
     vrc=0
     out="$(run_step release-label "${envs[@]}" -- "$guard" --repo "$REPO" --pr "$n" --format json)" || vrc=$?
     case "$vrc" in
@@ -515,17 +546,57 @@ step_release_label() { # $@ = PR numbers
           say "DRY_RUN: post release-label check run on #$n: $(jq -c '{head_sha, conclusion}' <<<"$out" 2>/dev/null || echo unreadable)"
         elif ! gh api -X POST "repos/$REPO/check-runs" --input - --silent <<<"$out"; then
           say "#$n: the release-label check run did not post"
-          GUARD_HELD+=("$n")
+          guard_pending "$n" "$head"
           rc=1
+          continue
+        fi
+        verdict_head="$(jq -r '.head_sha // ""' <<<"$out" 2>/dev/null || true)"
+        if [ "$vrc" -ne 0 ]; then
+          GUARD_HELD+=("$n") # a failure: never let a stale read merge it
+        elif [ -z "$head" ] || [ "$verdict_head" != "$head" ]; then
+          say "#$n: the head moved while the guard judged it — held for the next pass"
+          GUARD_HELD+=("$n")
+        else
+          RELEASE_JUDGED+=("$n:$release:$head")
         fi
         ;;
       *)
         say "#$n: release-label gave no verdict (exit $vrc) — nothing posted"
-        GUARD_HELD+=("$n")
+        guard_pending "$n" "$head"
         ;;
     esac
   done
   step_report release-label "$rc"
+}
+
+# guard_pending PR HEAD — hold PR, and mark release-label in_progress at HEAD
+# so no merge path reads a stale success there. An unread head posts nothing
+# (the auto-merge hold still stands, and the next pass retries).
+guard_pending() {
+  local n="$1" head="$2" newest
+  GUARD_HELD+=("$n")
+  if [ -z "$head" ]; then
+    say "#$n: head unreadable — no pending release-label posted; auto-merge held"
+    return 0
+  fi
+  newest="$(gh api "repos/$REPO/commits/$head/check-runs?check_name=release-label&per_page=100" \
+    --jq '[.check_runs[]?] | max_by(.started_at // "") | .status // ""' 2>/dev/null || true)"
+  if [ "$newest" = in_progress ]; then
+    say "#$n: release-label already pending at $head"
+    return 0
+  fi
+  if [ -n "$DRY_RUN_FLAG" ]; then
+    say "DRY_RUN: post a pending release-label check run on #$n at $head"
+    return 0
+  fi
+  if jq -n --arg sha "$head" '{name: "release-label", head_sha: $sha, status: "in_progress",
+      output: {title: "waiting for a verdict",
+        summary: "The release guard gave no verdict on this pass. Merging waits until it does; ceremony-maintain retries."}}' |
+      gh api -X POST "repos/$REPO/check-runs" --input - --silent; then
+    say "#$n: release-label marked pending at $head"
+  else
+    say "#$n: the pending release-label check run did not post"
+  fi
 }
 
 # ---- main --------------------------------------------------------------------

@@ -168,6 +168,25 @@ MERGE_RAISES_PUSH="${MERGE_RAISES_PUSH-no}"
 # sweep's is its caller's `with:` line; ceremony-maintain names its flags.
 AUTO_MERGE_SOURCE_DEFAULT="this repository's labels caller"
 AUTO_MERGE_SOURCE="${AUTO_MERGE_SOURCE:-$AUTO_MERGE_SOURCE_DEFAULT}"
+# What the release guard judged this pass, per PR (#652): blank-separated
+# `N:yes|no:HEAD` — whether `release` was on PR N, and at which head, when
+# ceremony-maintain ran the guard just before this sweep. Unset (the Actions
+# sweep, where the guard is a job of its own) checks nothing. Set, an
+# auto-merge is refused unless the PR has an entry and the confirmation read
+# still shows that head and that `release` state: a label moved between the
+# guard's read and this merge would otherwise merge on a verdict about a
+# different PR.
+if [ -n "${RELEASE_JUDGED+x}" ]; then RELEASE_JUDGED_SET=yes; else RELEASE_JUDGED_SET=no; fi
+RELEASE_JUDGED="${RELEASE_JUDGED-}"
+
+release_judged() { # $1 = PR → "yes|no HEAD" from RELEASE_JUDGED, empty when absent
+  local entry
+  for entry in $RELEASE_JUDGED; do
+    case "$entry" in
+      "$1":*:*) entry="${entry#"$1":}"; printf '%s %s\n' "${entry%%:*}" "${entry#*:}"; return 0 ;;
+    esac
+  done
+}
 
 # The needs-ruling invariants (#52) — one implementation for both surfaces.
 # shellcheck source=lib/ruling.sh
@@ -1505,6 +1524,23 @@ auto_merge_confirm() { # $1 = PR number → the refusal reason, empty when confi
       "$([ "$current_release" = yes ] && printf appeared || printf disappeared)"
     return 0
   }
+  # The third lock, where ceremony-maintain ran the release guard (#652): the
+  # merge must match what the guard judged, or the release-label verdict at
+  # this head is about a PR that no longer exists.
+  if [ "$RELEASE_JUDGED_SET" = yes ]; then
+    local judged judged_release judged_head
+    judged="$(release_judged "$n")"
+    [ -n "$judged" ] ||
+      { printf 'the release guard judged nothing for it this pass\n'; return 0; }
+    read -r judged_release judged_head <<<"$judged"
+    [ "$judged_head" = "$head" ] ||
+      { printf 'the release guard judged another head (%s, now %s)\n' "$judged_head" "$head"; return 0; }
+    [ "$judged_release" = "$current_release" ] || {
+      printf 'release %s on the PR since the release guard judged it\n' \
+        "$([ "$current_release" = yes ] && printf appeared || printf disappeared)"
+      return 0
+    }
+  fi
 }
 
 reconcile_auto_merge() { # $1 = PR number, $2 = this pass's decide_state conclusion (#460), $3 = whether THIS pass requested the human (#461 D7)

@@ -3073,6 +3073,31 @@ expect "...and in the provenance, which names where the toggle was set" yes \
 MERGE_RAISES_PUSH=yes am_probe 981 off amhead1 open '[{"name":"release"}]' 0 "" "" 0 "" "" merge release.yml release >/dev/null
 expect "push-raising: a configured release_workflow is never dispatched" 0 "$(am_dispatches 981)"
 expect "...while the merge still lands once" 1 "$(am_merges 981)"
+# -- #652: the release guard's lock. ceremony-maintain runs the guard before
+# this sweep and passes what it judged per PR (RELEASE_JUDGED). A `release`
+# removed between the guard's read and this merge is a verdict about another
+# PR, so the merge is refused; unset (the Actions sweep) checks nothing.
+am_judged() { RELEASE_JUDGED_SET=yes RELEASE_JUDGED="$1" am_probe "${@:2}"; }
+am_judged "990:no:amhead1 7:yes:x" 990 merge amhead1 open "$NO_LABELS" 0 >/dev/null 2>&1
+expect "guard lock: a PR judged as it still stands merges" 1 "$(am_merges 990)"
+am_j_drift="$(am_judged "991:yes:amhead1" 991 merge amhead1 open "$NO_LABELS" 0)"
+expect "guard lock: release removed since the guard judged it — no merge" 0 "$(am_merges 991)"
+expect "...saying why" yes \
+  "$(grep -q '#991: auto-merge refused: release disappeared on the PR since the release guard judged it' <<<"$am_j_drift" && echo yes || echo no)"
+am_j_head="$(am_judged "992:no:amhead0" 992 merge amhead1 open "$NO_LABELS" 0)"
+expect "guard lock: a verdict at another head — no merge" 0 "$(am_merges 992)"
+expect "...saying why" yes \
+  "$(grep -q '#992: auto-merge refused: the release guard judged another head (amhead0, now amhead1)' <<<"$am_j_head" && echo yes || echo no)"
+am_j_none="$(am_judged "" 993 merge amhead1 open "$NO_LABELS" 0)"
+expect "guard lock: set, with no entry for the PR — no merge" 0 "$(am_merges 993)"
+expect "...saying why" yes \
+  "$(grep -q '#993: auto-merge refused: the release guard judged nothing for it this pass' <<<"$am_j_none" && echo yes || echo no)"
+am_j_added="$(MERGE_RAISES_PUSH=yes am_judged "994:no:amhead1" 994 off amhead1 open '[{"name":"release"}]' 0 "" "" 0 "" "" merge "" release)"
+expect "guard lock: release added since the guard judged it — no merge, though this sweep graded it" 0 "$(am_merges 994)"
+expect "...saying why" yes \
+  "$(grep -q '#994: auto-merge refused: release appeared on the PR since the release guard judged it' <<<"$am_j_added" && echo yes || echo no)"
+MERGE_RAISES_PUSH=yes am_judged "995:yes:amhead1" 995 off amhead1 open '[{"name":"release"}]' 0 "" "" 0 "" "" merge "" release >/dev/null 2>&1
+expect "guard lock: a release PR judged with its label merges" 1 "$(am_merges 995)"
 am_push_post="$(MERGE_RAISES_PUSH=yes am_probe 982 merge amhead1 open "$NO_LABELS" 0 "" ci.yml 0)"
 expect "push-raising: post_merge_workflow is never dispatched" 0 "$(am_dispatches 982)"
 expect "...and the log says it was ignored" yes \

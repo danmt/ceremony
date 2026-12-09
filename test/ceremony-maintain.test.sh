@@ -25,7 +25,16 @@ cat >"$TMP/bin/gh" <<'STUB'
 printf '%s\n' "$*" >>"$GH_LOG"
 args="$*"
 case "$args" in
-  *"check-runs"*) printf 'POST check-runs\n' >>"$GH_LOG.order"; cat >>"$GH_LOG.posted"; exit "${STUB_POST_RC:-0}" ;;
+  *"/commits/"*"/check-runs?"*) printf '%s\n' "${STUB_PENDING_STATUS:-}" ;;
+  *"-X POST"*"check-runs"*)
+    printf 'POST check-runs\n' >>"$GH_LOG.order"; cat >>"$GH_LOG.posted"
+    # The pending run may fail on its own: STUB_PENDING_RC.
+    if [ -n "${STUB_PENDING_RC:-}" ] && grep -q in_progress "$GH_LOG.posted"; then exit "$STUB_PENDING_RC"; fi
+    exit "${STUB_POST_RC:-0}" ;;
+  "api repos/"*"/pulls/"*" --jq "*)
+    # ceremony-maintain's read before the guard: head, and `release` yes|no.
+    [ -z "${STUB_FAIL_PULL:-}" ] || exit 1
+    printf '%s\t%s\n' "${STUB_HEAD:-sha8}" "${STUB_RELEASE:-no}" ;;
   "api graphql"*) [ -z "${STUB_FAIL_GRAPHQL:-}" ] || exit 1; printf '%s' "${STUB_PRS:-}" ;;
   *"issues?state=all"*) [ -z "${STUB_FAIL_MOVED:-}" ] || exit 1; printf '%s' "${STUB_MOVED:-}" ;;
   *"labels=blocked"*) printf '%s' "${STUB_BLOCKED:-}" ;;
@@ -81,9 +90,18 @@ maintain() {
     shift
     run_step() {
       local name="$1"; shift
-      printf "STEP %s %s\n" "$name" "$*"
+      if [ "$name" = release-label ]; then
+        # The guard: a check-run body at the head it judged, naming its argv.
+        jq -nc --arg a "$*" --arg h "${STUB_VERDICT_HEAD:-sha8}" "{head_sha: \$h, conclusion: \"success\", argv: \$a}"
+      else
+        printf "STEP %s %s\n" "$name" "$*"
+      fi
       printf "STEP %s\n" "$name" >>"$GH_LOG.order"
       [ "$name" != "${STUB_FAIL_STEP:-}" ] || return 1
+      if [ "$name" = release-label ] && [ -n "${STUB_NOVERDICT_PR:-}" ]; then
+        case " $* " in *" --pr $STUB_NOVERDICT_PR "*) return 2 ;; esac
+        return 0
+      fi
       if [ "$name" = release-label ] && [ -n "${STUB_GUARD_RC:-}" ]; then return "$STUB_GUARD_RC"; fi
       return "${STUB_STEP_RC:-0}"
     }
@@ -343,7 +361,7 @@ GUARD="$TMP/release-label.sh"
 : >"$GUARD"
 out="$(STUB_PRS="$REC_RERUN" STUB_TIMELINE="" STUB_GUARD="$GUARD" STUB_STEP_RC=0 maintain --repo o/r --tree "$TMP/crew" 2>&1)"
 check "where the guard ships, its verdict is posted as a check run" 0 "check-runs" cat "$GH_LOG"
-check "...the body being the guard's own output, for that PR" 0 "STEP release-label" cat "$GH_LOG.posted"
+check "...the body being the guard's own output, for that PR" 0 '"head_sha":"sha8"' cat "$GH_LOG.posted"
 check "...run with --repo, --pr and --format json" 0 "--repo o/r --pr 8 --format json" cat "$GH_LOG.posted"
 out="$(STUB_PRS="$REC_RERUN" STUB_TIMELINE="" STUB_GUARD="$GUARD" STUB_STEP_RC=2 maintain --repo o/r --tree "$TMP/crew" 2>&1)"
 check "a guard with no verdict posts nothing" 0 "gave no verdict (exit 2) — nothing posted" printf '%s' "$out"
@@ -366,7 +384,7 @@ out="$(STUB_PRS="$REC_RERUN" STUB_TIMELINE="" STUB_GUARD="$GUARD" STUB_GUARD_RC=
 check "no verdict this pass: the PR is swept with auto-merge off" 0 "" \
   grep -qE '^STEP labels .*PR_NUMBERS=8 .*AUTO_MERGE=off AUTO_MERGE_RELEASE=off ' <<<"$out"
 check_absent "...never under the merge policy" 0 "AUTO_MERGE=squash" printf '%s' "$out"
-check "...and says why" 0 "no fresh release-label verdict for #8" printf '%s' "$out"
+check "...and says why" 0 "no green release-label verdict for #8" printf '%s' "$out"
 out="$(STUB_PRS="$REC_RERUN" STUB_TIMELINE="" STUB_GUARD="$GUARD" STUB_POST_RC=1 maintain --repo o/r --tree "$TMP/merging" 2>&1)"
 check "a verdict that did not post holds auto-merge too" 0 "" \
   grep -qE '^STEP labels .*PR_NUMBERS=8 .*AUTO_MERGE=off AUTO_MERGE_RELEASE=off ' <<<"$out"
@@ -385,6 +403,57 @@ check "a failing verdict posted this pass reads red over the last pass's success
 check "...and the stale success alone would have read green, which is the race this order closes" 0 "SUCCESS" \
   bash -c '. "$1"; SELF_WORKFLOW=housekeeping SELF_GRADED="refs-not-closing release-label" checks_state' _ "$ROOT/lib/checks.sh" \
   <<<"$(jq -n --argjson a "$(appcheck SUCCESS "$(iso $((NOW - 600)))")" '{statusCheckRollup: [$a]}')"
+
+# What the guard judged travels to labels, which refuses a merge that no
+# longer matches it (labels-reconcile's own rows pin the refusal).
+out="$(STUB_PRS="$REC_RERUN" STUB_TIMELINE="" STUB_GUARD="$GUARD" STUB_RELEASE=no maintain --repo o/r --tree "$TMP/merging" 2>&1)"
+check "a green verdict passes labels the release state and head it judged" 0 "" \
+  grep -qE '^STEP labels .*AUTO_MERGE=squash .*RELEASE_JUDGED=8:no:sha8( |$)' <<<"$out"
+out="$(STUB_PRS="$REC_RERUN" STUB_TIMELINE="" STUB_GUARD="$GUARD" STUB_GUARD_RC=1 maintain --repo o/r --tree "$TMP/merging" 2>&1)"
+check "a failure verdict is posted" 0 '"head_sha":"sha8"' cat "$GH_LOG.posted"
+check "...and held: a lagging rollup read never merges it on the last success" 0 "" \
+  grep -qE '^STEP labels .*PR_NUMBERS=8 .*AUTO_MERGE=off AUTO_MERGE_RELEASE=off ' <<<"$out"
+check_absent "...judged as nothing labels may merge on" 0 "RELEASE_JUDGED=8:" printf '%s' "$out"
+out="$(STUB_PRS="$REC_RERUN" STUB_TIMELINE="" STUB_GUARD="$GUARD" STUB_VERDICT_HEAD=sha9 maintain --repo o/r --tree "$TMP/merging" 2>&1)"
+check "a verdict at another head than the one read is held" 0 "the head moved while the guard judged it" printf '%s' "$out"
+# No verdict: the head goes PENDING, so the maintainer's merge-approved waits
+# too (branch protection requires release-label); auto-merge is held as well.
+out="$(STUB_PRS="$REC_RERUN" STUB_TIMELINE="" STUB_GUARD="$GUARD" STUB_GUARD_RC=2 maintain --repo o/r --tree "$TMP/merging" 2>&1)"
+check "no verdict: an in_progress release-label run is posted at the head" 0 "" \
+  grep -qF '"head_sha":"sha8","status":"in_progress"' <(jq -c '{name, head_sha, status}' "$GH_LOG.posted")
+check "...named release-label, the required check" 0 '"name":"release-label"' jq -c '{name}' "$GH_LOG.posted"
+check "...and says so" 0 "#8: release-label marked pending at sha8" printf '%s' "$out"
+out="$(STUB_PRS="$REC_RERUN" STUB_TIMELINE="" STUB_GUARD="$GUARD" STUB_GUARD_RC=2 STUB_PENDING_STATUS=in_progress maintain --repo o/r --tree "$TMP/merging" 2>&1)"
+check "a head already pending is not posted again" 0 "#8: release-label already pending at sha8" printf '%s' "$out"
+check "...so nothing is posted" 0 "" test ! -s "$GH_LOG.posted"
+out="$(STUB_PRS="$REC_RERUN" STUB_TIMELINE="" STUB_GUARD="$GUARD" STUB_GUARD_RC=2 STUB_FAIL_PULL=1 maintain --repo o/r --tree "$TMP/merging" 2>&1)"
+check "an unreadable head posts no pending run" 0 "#8: head unreadable — no pending release-label posted; auto-merge held" printf '%s' "$out"
+check "...and still holds auto-merge" 0 "" \
+  grep -qE '^STEP labels .*PR_NUMBERS=8 .*AUTO_MERGE=off ' <<<"$out"
+out="$(STUB_PRS="$REC_RERUN" STUB_TIMELINE="" STUB_GUARD="$GUARD" STUB_POST_RC=1 maintain --repo o/r --tree "$TMP/merging" 2>&1)"
+check "a verdict that did not post also tries the pending run" 0 '"status":"in_progress"' jq -c '{status}' "$GH_LOG.posted"
+# Fresh and held in one --repo pass: #8 gets a green verdict, #9 none.
+REC_TWO="$(printf '%s\n' "8	$(iso $((NOW - 60)))	-	MERGEABLE	-	-" "9	$(iso $((NOW - 60)))	-	MERGEABLE	-	-")"
+out="$(STUB_PRS="$REC_TWO" STUB_TIMELINE="" STUB_GUARD="$GUARD" STUB_NOVERDICT_PR=9 maintain --repo o/r --tree "$TMP/merging" 2>&1)"
+check "one pass, two PRs: the green one is swept under the merge policy" 0 "" \
+  grep -qE '^STEP labels .*PR_NUMBERS=8 .*AUTO_MERGE=squash AUTO_MERGE_RELEASE=merge .*RELEASE_JUDGED=8:no:sha8( |$)' <<<"$out"
+check "...the held one alone with auto-merge off" 0 "" \
+  grep -qE '^STEP labels .*PR_NUMBERS=9 .*AUTO_MERGE=off AUTO_MERGE_RELEASE=off ' <<<"$out"
+check "...its head marked pending" 0 "#9: release-label marked pending at sha8" printf '%s' "$out"
+check "...and the two labels runs are the only ones" 0 "2" bash -c 'grep -c "^STEP labels " <<<"$1"' _ "$out"
+# The next verdict supersedes the pending run: it is a newer run of the same
+# name, and the rollup keeps the newest per name. The pending run's start
+# also re-nominates the PR on the next incremental pass.
+pend() { jq -n --arg t "$1" '{__typename:"CheckRun", workflowName:"", name:"release-label", status:"IN_PROGRESS", conclusion:null, startedAt:$t, completedAt:null}'; }
+check "a pending release-label reads PENDING: nothing merges on it" 0 "PENDING" \
+  bash -c '. "$1"; SELF_WORKFLOW=housekeeping SELF_GRADED="refs-not-closing release-label" checks_state' _ "$ROOT/lib/checks.sh" \
+  <<<"$(jq -n --argjson a "$(appcheck SUCCESS "$(iso $((NOW - 600)))")" --argjson b "$(pend "$(iso $((NOW - 300)))")" '{statusCheckRollup: [$a, $b]}')"
+check "the next pass's verdict supersedes the pending run" 0 "SUCCESS" \
+  bash -c '. "$1"; SELF_WORKFLOW=housekeeping SELF_GRADED="refs-not-closing release-label" checks_state' _ "$ROOT/lib/checks.sh" \
+  <<<"$(jq -n --argjson a "$(pend "$(iso $((NOW - 300)))")" --argjson b "$(appcheck SUCCESS "$(iso "$NOW")")" '{statusCheckRollup: [$a, $b]}')"
+check "the pending run's start time is the PR's newest check, so it is re-nominated" 0 "$(iso $((NOW - 300)))" \
+  bash -c 'jq -r "$1" <<<"$2" | cut -f5' _ "$OPEN_PR_FILTER" \
+  "$(jq -n --argjson c "$(pend "$(iso $((NOW - 300)))")" '{data:{repository:{pullRequests:{nodes:[{number:8, commits:{nodes:[{commit:{statusCheckRollup:{contexts:{nodes:[$c]}}}}]}}]}}}}')"
 
 # A pinned ceremony older than the guard has no actions/release-label: the
 # step is skipped, silently.
