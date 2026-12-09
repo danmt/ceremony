@@ -1966,6 +1966,10 @@ crew_noguard() { # <name> — crew_consumer whose tree never had a refs guard ca
     echo "FAIL: fixture $1 — the 0.7.14 rung did not run"
   printf 'triage-actors=alice\ndriver=crew\n' >"$TMP/$1/.github/labels.conf"
 }
+origin_head() { # <name> <branch> — make the tree a clone whose origin/HEAD names <branch>
+  git -C "$TMP/$1" init -q &&
+    git -C "$TMP/$1" symbolic-ref refs/remotes/origin/HEAD "refs/remotes/origin/$2"
+}
 crew_noguard crew-rtonly
 check "with no guard to carry, release-trigger takes the guide's runner too, and says so" 0 \
   "add the guide's release-trigger job after line 8, on runs-on: ubuntu-latest, the guide's" \
@@ -2028,9 +2032,49 @@ rt_by_hand "release-trigger with no ci.yml" crew-rtnoci \
   "there is no .github/workflows/ci.yml to add it to"
 
 crew_noguard crew-rtdevelop
+origin_head crew-rtdevelop main
 sed -i 's/^on: \[pull_request\]$/on:\n  pull_request:\n    branches: [develop]/' "$TMP/crew-rtdevelop/.github/workflows/ci.yml"
 rt_by_hand "release-trigger into a ci.yml filtered away from the default branch" crew-rtdevelop \
-  "pull_request trigger carries a filter"
+  "no release-trigger edit: .github/workflows/ci.yml's pull_request trigger carries a branches filter that leaves out the default branch, main. release-trigger is not a required check: add it by hand where every PR to the default branch runs."
+check_absent "...and none of the guard's wording" 0 "refs-not-closing check" \
+  in_consumer crew-rtdevelop --check --source "$SRC" 0.8.0
+
+crew_noguard crew-rtpush
+sed -i 's/^on: \[pull_request\]$/on: [push]/' "$TMP/crew-rtpush/.github/workflows/ci.yml"
+rt_by_hand "release-trigger into a ci.yml not triggered on pull_request" crew-rtpush \
+  "no release-trigger edit: .github/workflows/ci.yml is not triggered on pull_request. release-trigger is not a required check: add it by hand where every PR to the default branch runs."
+check_absent "...and none of the guard's wording" 0 "Fold the guard in" \
+  in_consumer crew-rtpush --check --source "$SRC" 0.8.0
+
+# The default branch is read, never guessed: with no origin/HEAD a
+# branches: [main] filter may hide a master-default repository's PRs.
+crew_noguard crew-rtnohead
+sed -i 's/^on: \[pull_request\]$/on:\n  pull_request:\n    branches: [main]/' "$TMP/crew-rtnohead/.github/workflows/ci.yml"
+rt_by_hand "release-trigger behind a branches filter with no origin/HEAD" crew-rtnohead \
+  "carries a branches filter, and this clone records no default branch (no origin/HEAD) to check it against."
+crew_noguard crew-rtmaster
+origin_head crew-rtmaster master
+sed -i 's/^on: \[pull_request\]$/on:\n  pull_request:\n    branches: [main]/' "$TMP/crew-rtmaster/.github/workflows/ci.yml"
+rt_by_hand "release-trigger behind branches: [main] in a master-default clone" crew-rtmaster \
+  "leaves out the default branch, master."
+
+# branches: naming the default is enough only on its own: paths:, a
+# non-default types: or a flow mapping beside it may skip a release PR.
+crew_noguard crew-rtpaths
+origin_head crew-rtpaths main
+sed -i 's/^on: \[pull_request\]$/on:\n  pull_request:\n    branches: [main]\n    paths:\n      - src\/**/' "$TMP/crew-rtpaths/.github/workflows/ci.yml"
+rt_by_hand "release-trigger behind branches: [main] plus paths:" crew-rtpaths \
+  "pull_request trigger carries a paths or types filter, so it may skip a release PR."
+crew_noguard crew-rttypes
+origin_head crew-rttypes main
+sed -i 's/^on: \[pull_request\]$/on:\n  pull_request:\n    types: [labeled]\n    branches: [main]/' "$TMP/crew-rttypes/.github/workflows/ci.yml"
+rt_by_hand "release-trigger behind branches: [main] plus types: [labeled]" crew-rttypes \
+  "pull_request trigger carries a paths or types filter, so it may skip a release PR."
+crew_noguard crew-rtflow
+origin_head crew-rtflow main
+sed -i 's/^on: \[pull_request\]$/on:\n  pull_request: { branches: [main] }/' "$TMP/crew-rtflow/.github/workflows/ci.yml"
+rt_by_hand "release-trigger behind a flow-mapping pull_request filter" crew-rtflow \
+  "pull_request trigger carries a paths or types filter, so it may skip a release PR."
 
 crew_noguard crew-rtindent
 cat >"$TMP/crew-rtindent/.github/workflows/ci.yml" <<'CI'
@@ -2048,6 +2092,7 @@ rt_by_hand "release-trigger into a ci.yml indented four spaces" crew-rtindent \
 # A branches filter admitting the default branch covers every PR a release
 # merge can come from, so release-trigger goes in.
 crew_noguard crew-rtfilter
+origin_head crew-rtfilter main
 sed -i 's/^on: \[pull_request\]$/on:\n  pull_request:\n    branches: [main]/' "$TMP/crew-rtfilter/.github/workflows/ci.yml"
 check "release-trigger goes into a ci.yml filtered to the default branch" 0 \
   ".github/workflows/ci.yml — add the guide's release-trigger job" \
@@ -2075,6 +2120,32 @@ sed -i 's|^      - uses: heavy-duty/ceremony/actions/refs-not-closing@0.7.14$|&\
 check "a quoted release-trigger uses: counts as present" 0 \
   "no release-trigger edit: .github/workflows/ci.yml already runs actions/release-trigger" \
   in_consumer crew-rtquoted --check --source "$SRC" 0.8.0
+
+# A push-only workflow runs it on the release merge itself: present.
+crew_noguard crew-rtpushwf
+cat >"$TMP/crew-rtpushwf/.github/workflows/audit.yml" <<'CI'
+name: audit
+on:
+  push:
+    branches: [main]
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: heavy-duty/ceremony/actions/release-trigger@0.7.14
+CI
+check "release-trigger in a push-only workflow counts as present" 0 \
+  "no release-trigger edit: .github/workflows/audit.yml already runs actions/release-trigger" \
+  in_consumer crew-rtpushwf --check --source "$SRC" 0.8.0
+
+# The guard stays strict: a branches filter naming the default branch still
+# skips PRs to other branches, and a required check must post on every PR.
+crew_consumer crew-guardfilter
+origin_head crew-guardfilter main
+sed -i '/actions\/refs-not-closing@/d' "$TMP/crew-guardfilter/.github/workflows/ci.yml"
+sed -i 's/^on: \[pull_request\]$/on:\n  pull_request:\n    branches: [main]/' "$TMP/crew-guardfilter/.github/workflows/ci.yml"
+crew_refuses "the guard move into a ci.yml filtered to the default branch is a refusal" \
+  "pull_request trigger carries a filter (paths, branches or" crew-guardfilter
 
 # --- the driver=crew refusals: one change each, and the tree byte-identical --
 crew_consumer crew-bogus

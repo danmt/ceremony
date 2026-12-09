@@ -2716,13 +2716,11 @@ step_0_8_0_driver_crew() {
 # them forever. An inline `on:` carries a filter only as a flow mapping,
 # which is refused too.
 ci_every_pr() { # FILE ON_INLINE ON_KEYS PR_FILTERED [BRANCHES_ONLY BRANCHES]
-  # Under ci_mode=soft (release-trigger, not a required check) a filter that
-  # is only `branches:` admitting the default branch is enough: every PR that
-  # can carry a release merge targets that branch.
-  if [ "$ci_mode" = soft ] && [ "$4" = 1 ] && [ "${5:-0}" = 1 ] &&
-    [[ ",${6:-}," == *",$(default_branch),"* ]]; then
-    :
-  elif [ "$4" = 1 ] || grep -qE 'pull_request[ ]*:[ ]*[^ ,}]' <<<"$2"; then
+  if [ "$ci_mode" = soft ]; then
+    ci_every_pr_soft "$@"
+    return
+  fi
+  if [ "$4" = 1 ] || grep -qE 'pull_request[ ]*:[ ]*[^ ,}]' <<<"$2"; then
     ci_fail \
       "  $1's pull_request trigger carries a filter (paths, branches or" \
       "  types), so some PRs would never post the required refs-not-closing" \
@@ -2733,6 +2731,37 @@ ci_every_pr() { # FILE ON_INLINE ON_KEYS PR_FILTERED [BRANCHES_ONLY BRANCHES]
     ci_fail \
       "  $1 is not triggered on pull_request, so the required refs-not-closing" \
       "  check would never post on a PR. Fold the guard in by hand." || return 1
+  fi
+}
+
+# ci_every_pr_soft — ci_every_pr for release-trigger, which is not a required
+# check: it must run on every PR that can carry a release merge, so a filter
+# that is only `branches:` admitting the default branch is enough. The
+# default branch is read from origin/HEAD; where the clone does not record
+# one, no branches filter is trusted and the plan says to add it by hand.
+ci_every_pr_soft() {
+  local def
+  if [ "$4" = 1 ] || grep -qE 'pull_request[ ]*:[ ]*[^ ,}]' <<<"$2"; then
+    def="$(default_branch)"
+    if [ "${5:-0}" != 1 ]; then
+      ci_fail "$1's pull_request trigger carries a paths or types filter, so it" \
+        "may skip a release PR. release-trigger is not a required check: add it" \
+        "by hand where every PR to the default branch runs." || return 1
+    elif [ -z "$def" ]; then
+      ci_fail "$1's pull_request trigger carries a branches filter, and this clone" \
+        "records no default branch (no origin/HEAD) to check it against." \
+        "release-trigger is not a required check: add it by hand where every PR" \
+        "to the default branch runs." || return 1
+    elif [[ ",${6:-}," != *",$def,"* ]]; then
+      ci_fail "$1's pull_request trigger carries a branches filter that leaves out" \
+        "the default branch, $def. release-trigger is not a required check: add" \
+        "it by hand where every PR to the default branch runs." || return 1
+    fi
+  fi
+  if ! grep -qE '(^|[^A-Za-z_])pull_request([^A-Za-z_]|$)' <<<"$2" &&
+    [[ "$3" != *" pull_request "* ]]; then
+    ci_fail "$1 is not triggered on pull_request. release-trigger is not a" \
+      "required check: add it by hand where every PR to the default branch runs." || return 1
   fi
 }
 
@@ -2842,14 +2871,14 @@ ci_fail() {
 }
 
 # default_branch — the checkout's default branch, from origin/HEAD, or
-# `main` where the clone does not record one. Only the release-trigger
-# placement reads it, and only to accept a branches filter that admits it;
-# a wrong guess there costs a plan line, never a write.
+# nothing where the clone does not record one. Only the release-trigger
+# placement reads it, to accept a branches filter that admits it; an unknown
+# default accepts none (a guess of `main` would write the job behind
+# `branches: [main]` in a repository whose default is master).
 default_branch() {
   local b
   b="$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null || true)"
-  b="${b#origin/}"
-  printf '%s\n' "${b:-main}"
+  printf '%s\n' "${b#origin/}"
 }
 
 # ci_prepare WHAT — find and read the CI workflow a job is added to, once per

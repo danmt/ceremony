@@ -1331,9 +1331,12 @@ to `ci.yml`, on the guide's `ubuntu-latest` (the action needs mikefarah's
 `yq` v4), unless a workflow that stays already runs
 `actions/release-trigger` on `pull_request` or `push`. It does this for
 every tree it leaves on `driver=crew`, a caller moved by hand included.
-Where `ci.yml` cannot take the job — it is missing, filtered other than by a
-`branches:` list naming the default branch, indented differently, or already
-has a job of that name — the plan says to add it by hand rather than
+Where `ci.yml` cannot take the job — it is missing, a symlink, written with
+CRLF line endings, or sits beside a `ci.yaml`; it is not triggered on
+`pull_request`, or filters that trigger other than by a `branches:` list
+naming the default branch (read from `origin/HEAD`; with none recorded, any
+`branches:` filter counts); its job ids are not indented two spaces; or it
+already has a job of that name — the plan says to add it by hand rather than
 refusing, because `release-trigger` is not a required check. A tree still carrying the four callers from before
 `0.7.14` is read too: they are merged first, as the `0.7.14` crossing
 merges them. A repository on `0.7.13` or earlier moves straight to `0.8.0`
