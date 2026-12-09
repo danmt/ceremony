@@ -63,6 +63,13 @@ SELF_WORKFLOW="${SELF_WORKFLOW:-${GITHUB_WORKFLOW:-}}"
 # repairs (#440 D2).
 # shellcheck source=lib/checks.sh
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../../lib/checks.sh"
+# planning= in labels.conf (#652), read by main through the shared reader.
+# shellcheck source=lib/driver.sh
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../../lib/driver.sh"
+# Who holds the plan: ceremony (the default) or crew, which turns the epic
+# sweep and its nudges off. Initialized for the pure fixtures, which never
+# reach main.
+PLANNING="${PLANNING:-ceremony}"
 
 # The status a per-issue subshell exits with when it walked away from an
 # unreadable fact (#247 D4). Distinguished from every other non-zero status so
@@ -1726,6 +1733,12 @@ itself, so a parse unchanged since the last echo never re-posts.*" >/dev/null
         concluded_queue_state=ready
         log "#$n: blockers closed -> ready" ;;
     esac
+  elif has_issue_label epic && [ "$PLANNING" = crew ]; then
+    # planning=crew (#652): the plan lives in crew, so ceremony's epic sweep
+    # and its two nudges — release-init-due and epic-complete — stand down.
+    # The epic keeps its queue label and every other duty below; the parser
+    # itself is untouched (frozen: bug fixes only).
+    log "#$n: epic sweep off (planning=crew)"
   elif has_issue_label epic; then
     if has_issue_label release && ! issue_comment_has_marker "$n" release-init-due; then
       release_doctrine_path=.ceremony/RELEASES.md
@@ -1816,7 +1829,11 @@ judges that prose; the link is the payload.
 
 reconcile_opened_issue() {
   local n="$1" author triage=false labels remove="" label
-  ISSUE_JSON="$(gh api "repos/$REPO/issues/$n")"
+  # Failures return 1 explicitly: reconcile_opened_issues calls this under
+  # `if !`, where errexit is off, and an unread issue must not fall through
+  # to the stand-down below as if it were a pull request (#652).
+  ISSUE_JSON="$(gh api "repos/$REPO/issues/$n")" || return 1
+  jq -e 'type == "object"' <<<"$ISSUE_JSON" >/dev/null 2>&1 || return 1
   # The stand-downs return 0 explicitly: a bare return carries the failed
   # test's status, which under execution is live `set -e` — and it killed the
   # run on every triage-authored mint, before one issue was reconciled (#91).
@@ -1830,9 +1847,9 @@ reconcile_opened_issue() {
   done
   remove="${remove#,}"
   if [ -n "$remove" ]; then
-    run gh issue edit "$n" -R "$REPO" --add-label needs-triage --remove-label "$remove" >/dev/null
+    run gh issue edit "$n" -R "$REPO" --add-label needs-triage --remove-label "$remove" >/dev/null || return 1
   else
-    run gh issue edit "$n" -R "$REPO" --add-label needs-triage >/dev/null
+    run gh issue edit "$n" -R "$REPO" --add-label needs-triage >/dev/null || return 1
   fi
   log "#$n: needs-triage (opened by $author)"
 }
@@ -1928,14 +1945,88 @@ reconcile_issue_pass() { # $1 = issue, $2 = open|closed (default open)
   fi
 }
 
+# opened_rule_settled → SETTLED | OPEN — the issue's timeline events (a JSON
+# array) on stdin, the triage actors loaded. The opened-issue rule is not
+# idempotent: it adds needs-triage whenever the label is absent and strips the
+# queue labels with it. An `issues: opened` event fires it once; a driver with
+# no event names "issues opened since my last pass", and an overlapping or
+# repeated window would fire it again — re-adding needs-triage over triage's
+# `ready`. So for that driver the rule stands down once the issue's history
+# shows it already happened (a needs-triage label event) or triage already
+# acted (a queue label set by a triage actor) (#652).
+opened_rule_settled() {
+  local actors
+  actors="$(printf '%s\n' ${TRIAGE_ACTORS[@]+"${TRIAGE_ACTORS[@]}"} | jq -R . | jq -s .)"
+  jq -r --argjson actors "$actors" '
+    [ .[]? | select(.event == "labeled")
+      | select(.label.name == "needs-triage"
+               or ((.label.name | IN("epic", "ready", "claimed", "blocked"))
+                   and ((.actor.login // "") | IN($actors[])))) ]
+    | if length > 0 then "SETTLED" else "OPEN" end'
+}
+
+# reconcile_opened_issues N... — the opened-issue rule for issues a driver
+# with no event names, each behind opened_rule_settled. An issue whose check
+# did not complete (an unreadable timeline, a failed edit) is counted in
+# OPENED_INCOMPLETE and the pass exits 1 after the rest of the board: the
+# driver then holds its window, so the next pass names the issue again. A
+# skip that exited 0 would let the window move past it, and the issue would
+# never be triaged.
+OPENED_INCOMPLETE=0
+reconcile_opened_issues() {
+  local opened opened_timeline settled
+  for opened in "$@"; do
+    if ! guarded_read opened_timeline gh api --paginate \
+        "repos/$REPO/issues/$opened/timeline?per_page=100"; then
+      log "#$opened: opened-issue check incomplete — the timeline was unreadable: $(read_failure_reason "$READ_FAILURE_STDERR")"
+      OPENED_INCOMPLETE=$((OPENED_INCOMPLETE + 1))
+      continue
+    fi
+    if ! settled="$(jq -s 'add // []' <<<"$opened_timeline" | opened_rule_settled)"; then
+      log "#$opened: opened-issue check incomplete — the timeline did not parse"
+      OPENED_INCOMPLETE=$((OPENED_INCOMPLETE + 1))
+      continue
+    fi
+    if [ "$settled" = SETTLED ]; then
+      log "#$opened: opened-issue check already settled — triage has seen it"
+      continue
+    fi
+    if ! reconcile_opened_issue "$opened"; then
+      log "#$opened: opened-issue check incomplete — the edit failed"
+      OPENED_INCOMPLETE=$((OPENED_INCOMPLETE + 1))
+    fi
+  done
+}
+
+# issue_in_scope N → 0 when this pass reconciles issue N (#652). ISSUE_NUMBERS
+# unset is the whole board, as every Actions sweep has always been; set, it is
+# the blank-separated issues ceremony-maintain nominated, and set but empty is
+# none. The board itself is still read whole either way: the board flags and
+# the window are decided over every open issue, and a partial read would be a
+# second, smaller board.
+issue_in_scope() {
+  [ -n "${ISSUE_NUMBERS+x}" ] || return 0
+  case " $(tr '\n\t' '  ' <<<"$ISSUE_NUMBERS") " in
+    *" $1 "*) return 0 ;;
+  esac
+  return 1
+}
+
 main() {
   local owner name
   REPO="${REPO:?set REPO to owner/name}"
   LABELS_CONF="${LABELS_CONF:-.github/labels.conf}"
   load_issueflow_config "$LABELS_CONF"
+  PLANNING="$(conf_planning "$LABELS_CONF")" || return 2
   if [ "${EVENT_NAME:-}" = issues ] && [ "${EVENT_ACTION:-}" = opened ]; then
     reconcile_opened_issue "${EVENT_ISSUE:?set EVENT_ISSUE for issues:opened}"
   fi
+  # The same opened-issue rule for a driver with no event (#652):
+  # ceremony-maintain names the issues created since its last pass, the
+  # window an `issues: opened` run would have seen.
+  local -a opened_issues=()
+  read -r -a opened_issues <<<"${OPENED_ISSUES:-}"
+  reconcile_opened_issues ${opened_issues[@]+"${opened_issues[@]}"}
   owner="${REPO%%/*}"
   name="${REPO#*/}"
   # crew#321 released a live claim because the open side read only closing
@@ -2035,7 +2126,7 @@ main() {
   fi
   closed_numbers="$(jq -r '.[] | select(has("pull_request") | not) | .number' <<<"$closed_json")"
   while IFS= read -r n; do
-    [ -n "$n" ] && reconcile_issue_pass "$n" closed
+    [ -n "$n" ] && issue_in_scope "$n" && reconcile_issue_pass "$n" closed
   done <<<"$closed_numbers"
 
   # A command substitution in a for list suppresses errexit. Capture and
@@ -2173,7 +2264,7 @@ main() {
     log "no open issues."
   else
     while IFS= read -r n; do
-      [ -n "$n" ] && reconcile_issue_pass "$n"
+      [ -n "$n" ] && issue_in_scope "$n" && reconcile_issue_pass "$n"
     done <<<"$issue_numbers"
   fi
   log "reconciled."
@@ -2191,6 +2282,10 @@ main() {
   # two facts are independent and a pass can carry both.
   tail_line="$(lost_writes_tail "$LOST_COUNT" "$LOST_ISSUES")"
   [ -z "$tail_line" ] || log "$tail_line"
+  if [ "$OPENED_INCOMPLETE" -gt 0 ]; then
+    log "$OPENED_INCOMPLETE opened-issue check(s) incomplete — exit 1, so the driver names them again"
+    return 1
+  fi
 }
 
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then main "$@"; fi

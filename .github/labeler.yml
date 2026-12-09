@@ -104,6 +104,7 @@ scope:guards:
           - actions/runner-isolated/**
           - actions/runner-lanes/**
           - actions/sha-pinned/**
+          - actions/release-trigger/**
           # the refs guard is a job of the housekeeping caller since #644; the
           # file wears both scopes, as a mixed file honestly does (#267 D4)
           - .github/workflows/self-housekeeping.yml
@@ -118,6 +119,7 @@ scope:guards:
           - test/runner-isolated.test.sh
           - test/runner-lanes.test.sh
           - test/sha-pinned.test.sh
+          - test/release-trigger.test.sh
           - .github/scripts/marker-check.sh
           - test/marker-check.test.sh
           - .github/scripts/vendored-check.sh
@@ -153,6 +155,12 @@ scope:labels:
           - lib/conf-setting.sh
           - lib/merge-gate.sh
           - test/merge-gate.test.sh
+          # the driver and the engine tools' entry point (#652): who sweeps the
+          # board, and the command crew's engine sweeps it with
+          - lib/driver.sh
+          - bin/ceremony-maintain
+          - test/driver.test.sh
+          - test/ceremony-maintain.test.sh
           - LABELS.md
           - test/issueflow-reconcile.test.sh
           - test/labels.test.sh

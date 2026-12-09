@@ -1,0 +1,35 @@
+name: Release trigger
+description: >-
+  Assert that one release merge starts exactly one release run (#652's
+  trigger audit). Reads the workflows directly under `workflows-dir` and the
+  repository's .github/labels.conf, with yq. Each release track has exactly
+  one caller of ceremony's release.yml that a push to the default branch is
+  guaranteed to start (its branch filter admits it, and no paths filter can
+  skip it); and under driver=crew, where
+  crew's App merges and its merge raises `push` like a human's, nothing
+  dispatches a release run by hand — no `release_workflow:` or
+  `post_merge_workflow:` passed to the sweep, no `gh workflow run` of a
+  release caller. A repository with no release caller passes.
+inputs:
+  workflows-dir:
+    description: Directory whose direct `*.yml` and `*.yaml` children are scanned
+    required: false
+    default: .github/workflows
+  labels-conf:
+    description: The labels.conf whose driver= decides the hand-dispatch rule
+    required: false
+    default: .github/labels.conf
+  default-branch:
+    description: The branch a release merge pushes to
+    required: false
+    default: ${{ github.event.repository.default_branch }}
+runs:
+  using: composite
+  steps:
+    - name: release trigger
+      shell: bash
+      env:
+        WORKFLOWS_DIR: ${{ inputs.workflows-dir }}
+        LABELS_CONF: ${{ inputs.labels-conf }}
+        DEFAULT_BRANCH: ${{ inputs.default-branch }}
+      run: bash "$GITHUB_ACTION_PATH/release-trigger.sh"

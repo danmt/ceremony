@@ -3052,6 +3052,94 @@ expect "...and narrates both exact mutations" yes \
     && grep -q 'DRY_RUN: gh workflow run release.yml -R owner/repo -f merged-sha=amhead1' <<<"$am_release_dry" \
     && echo yes || echo no)"
 
+# -- #652's trigger audit: a push-raising merge dispatches nothing. Crew's App
+# token raises `push` like a human merge, so the release caller runs once on
+# that push; a dispatch on top would be a second release run for one merge.
+# These rows are the per-merge half of "one release merge, one release run";
+# actions/release-trigger/release-trigger.sh is the per-repository half.
+am_push_release="$(MERGE_RAISES_PUSH=yes AUTO_MERGE_SOURCE="this repository's .github/labels.conf" \
+  am_probe 980 off amhead1 open '[{"name":"release"}]' 0 "" "" 0 "" "" merge "" release)"
+expect "push-raising: a release merges with no release_workflow configured" \
+  "pr merge 980 -R owner/repo --merge --match-head-commit amhead1" \
+  "$(cat "$AM/merges-980" 2>/dev/null)"
+expect "...exactly once" 1 "$(am_merges 980)"
+expect "...and dispatches nothing" 0 "$(am_dispatches 980)"
+expect "...saying why in the log" yes \
+  "$(grep -q '#980: release merged with a push-raising token — no release dispatch' <<<"$am_push_release" && echo yes || echo no)"
+expect "...and in the provenance, which names where the toggle was set" yes \
+  "$(grep -qF 'no dispatch — this merge raised' "$AM/posted-980" \
+    && grep -qF "auto_merge_release=merge\` on this repository's .github/labels.conf" "$AM/posted-980" \
+    && echo yes || echo no)"
+MERGE_RAISES_PUSH=yes am_probe 981 off amhead1 open '[{"name":"release"}]' 0 "" "" 0 "" "" merge release.yml release >/dev/null
+expect "push-raising: a configured release_workflow is never dispatched" 0 "$(am_dispatches 981)"
+expect "...while the merge still lands once" 1 "$(am_merges 981)"
+# -- #652: the release guard's lock. ceremony-maintain runs the guard before
+# this sweep and passes what it judged per PR (RELEASE_JUDGED). A `release`
+# removed between the guard's read and this merge is a verdict about another
+# PR, so the merge is refused; unset (the Actions sweep) checks nothing.
+# The switch is the environment variable itself, read when the script loads:
+# set (even empty) arms the lock, unset — the Actions sweep — does not.
+# shellcheck disable=SC2016 # the variables are the child shell's
+judged_switch() { # env set by the caller → "<RELEASE_JUDGED_SET>|<release_judged 8>"
+  env "$@" bash -c '. actions/labels-reconcile/labels-reconcile.sh; printf "%s|%s" "$RELEASE_JUDGED_SET" "$(release_judged 8)"'
+}
+expect "RELEASE_JUDGED in the environment arms the guard lock and parses" "yes|yes sha8" \
+  "$(judged_switch RELEASE_JUDGED="7:no:sha7 8:yes:sha8")"
+expect "...set but empty still arms it, judging nothing" "yes|" "$(judged_switch RELEASE_JUDGED=)"
+expect "...unset leaves it off" "no|" "$(judged_switch -u RELEASE_JUDGED)"
+am_judged() { RELEASE_JUDGED_SET=yes RELEASE_JUDGED="$1" am_probe "${@:2}"; }
+am_judged "990:no:amhead1 7:yes:x" 990 merge amhead1 open "$NO_LABELS" 0 >/dev/null 2>&1
+expect "guard lock: a PR judged as it still stands merges" 1 "$(am_merges 990)"
+am_j_drift="$(am_judged "991:yes:amhead1" 991 merge amhead1 open "$NO_LABELS" 0)"
+expect "guard lock: release removed since the guard judged it — no merge" 0 "$(am_merges 991)"
+expect "...saying why" yes \
+  "$(grep -q '#991: auto-merge refused: release disappeared on the PR since the release guard judged it' <<<"$am_j_drift" && echo yes || echo no)"
+am_j_head="$(am_judged "992:no:amhead0" 992 merge amhead1 open "$NO_LABELS" 0)"
+expect "guard lock: a verdict at another head — no merge" 0 "$(am_merges 992)"
+expect "...saying why" yes \
+  "$(grep -q '#992: auto-merge refused: the release guard judged another head (amhead0, now amhead1)' <<<"$am_j_head" && echo yes || echo no)"
+am_j_none="$(am_judged "" 993 merge amhead1 open "$NO_LABELS" 0)"
+expect "guard lock: set, with no entry for the PR — no merge" 0 "$(am_merges 993)"
+expect "...saying why" yes \
+  "$(grep -q '#993: auto-merge refused: the release guard judged nothing for it this pass' <<<"$am_j_none" && echo yes || echo no)"
+am_j_added="$(MERGE_RAISES_PUSH=yes am_judged "994:no:amhead1" 994 off amhead1 open '[{"name":"release"}]' 0 "" "" 0 "" "" merge "" release)"
+expect "guard lock: release added since the guard judged it — no merge, though this sweep graded it" 0 "$(am_merges 994)"
+expect "...saying why" yes \
+  "$(grep -q '#994: auto-merge refused: release appeared on the PR since the release guard judged it' <<<"$am_j_added" && echo yes || echo no)"
+MERGE_RAISES_PUSH=yes am_judged "995:yes:amhead1" 995 off amhead1 open '[{"name":"release"}]' 0 "" "" 0 "" "" merge "" release >/dev/null 2>&1
+expect "guard lock: a release PR judged with its label merges" 1 "$(am_merges 995)"
+am_push_post="$(MERGE_RAISES_PUSH=yes am_probe 982 merge amhead1 open "$NO_LABELS" 0 "" ci.yml 0)"
+expect "push-raising: post_merge_workflow is never dispatched" 0 "$(am_dispatches 982)"
+expect "...and the log says it was ignored" yes \
+  "$(grep -q '#982: post_merge_workflow ignored — this merge raised push' <<<"$am_push_post" && echo yes || echo no)"
+am_probe 983 off amhead1 open '[{"name":"release"}]' 0 "" "" 0 "" "" merge release.yml release >/dev/null
+expect "the Actions sweep (MERGE_RAISES_PUSH unset) still dispatches its release caller" 1 "$(am_dispatches 983)"
+expect "MERGE_RAISES_PUSH defaults to no at the script boundary" no \
+  "$(bash -c 'unset MERGE_RAISES_PUSH; . actions/labels-reconcile/labels-reconcile.sh; printf %s "$MERGE_RAISES_PUSH"')"
+expect "MERGE_RAISES_PUSH outside yes|no is refused" 2 \
+  "$(MERGE_RAISES_PUSH=maybe; validate_merge_raises_push 2>/dev/null; echo $?)"
+expect "push-raising: release auto-merge needs no release_workflow" MERGE \
+  "$(LABELS=$'state:needs-human\nrelease' AUTO_MERGE_RELEASE=merge RELEASE_WORKFLOW="" MERGE_RAISES_PUSH=yes \
+    AUTHOR="$FIXTURE_AUTHOR" MERGEABLE=MERGEABLE auto_merge_verdict state:needs-human)"
+
+# -- PR_NUMBERS (#652): ceremony-maintain's nomination replaces the open list.
+expect "PR_NUMBERS names the PRs a pass reconciles" "4 9" \
+  "$(PR_NUMBERS="4 9"; sweep_pr_numbers | paste -sd ' ' -)"
+expect "PR_NUMBERS set but empty is none" "" \
+  "$(PR_NUMBERS=""; sweep_pr_numbers)"
+expect "PR_NUMBERS unset lists the open PRs" "pr list -R owner/repo --state open --limit 100 --json number --jq .[].number" \
+  "$(unset PR_NUMBERS; REPO=owner/repo; gh() { printf '%s' "$*"; }; sweep_pr_numbers)"
+
+# -- driver= and planning= (#652) are settings, not label rows
+SETTINGS_CONF="$RTMP/settings-labels.conf"
+printf '%s\n' "panel=$BOT1 $BOT2" 'driver=crew' 'planning=crew' 'auto_merge=squash' 'auto_merge_release=off' 'scope:x|C5DEF5|A scope' >"$SETTINGS_CONF"
+expect "driver=, planning= and auto_merge= lines parse beside the panel" 0 \
+  "$(load_config "$SETTINGS_CONF" >/dev/null 2>&1; echo $?)"
+expect "...and the bootstrap never makes labels of them" "scope:x|C5DEF5|A scope" \
+  "$(configured_label_rows "$SETTINGS_CONF")"
+load_config "$FIXTURE_CONF"
+set_required_bots "$FIXTURE_AUTHOR"
+
 # -- a refused merge is loud, local and non-fatal (D5)
 am_fail="$(am_probe 907 merge amhead1 open "$NO_LABELS" 1)"
 am_fail_rc=0

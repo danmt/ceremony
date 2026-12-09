@@ -157,6 +157,9 @@ check "...completed" 0 "completed" json_field .status
 check "...with the failure conclusion" 0 "failure" json_field .conclusion
 check "...a title" 0 "release without the release label" json_field .output.title
 check "...and the summary naming the transition" 0 "VERSION 0.8.0-dev → 0.8.0" json_field .output.summary
+# external_id carries the `release` state the verdict was judged on, from the
+# same read as head_sha: a driver merging on the verdict compares against it.
+check "...and external_id the release state judged: absent here" 0 "release=no" json_field .external_id
 
 d="$(scenario labelled '[{"name":"release"}]')"
 version "$d" VERSION MB1 $'0.8.0-dev\n'
@@ -164,6 +167,8 @@ version "$d" VERSION HEAD1 $'0.8.0\n'
 check "a labelled release PR passes" 0 "success: release, labelled" guard "$d" --repo "$R" --pr 7
 json_ok() { guard "$d" --repo "$R" --pr 7 --format json | jq -r .conclusion; }
 check "...with the success conclusion" 0 "success" json_ok
+json_ext() { guard "$d" --repo "$R" --pr 7 --format json | jq -r .external_id; }
+check "...judged with the label: external_id release=yes" 0 "release=yes" json_ext
 
 # The merge base, not the base branch's tip: main moved to a new release and
 # re-armed, and a branch cut before that never touched VERSION.

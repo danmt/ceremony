@@ -28,7 +28,8 @@ set -euo pipefail
 # Exit codes: 0 the check passes, 1 it fails, 2 no verdict for now (a usage
 # error or a transient unreadable fact). On 0 and 1, --format json prints the
 # check run's body exactly as POST /repos/{owner}/{repo}/check-runs takes it,
-# so the poster adds nothing; on 2 it prints nothing to stdout, the poster
+# so the poster adds nothing (its external_id, `release=yes|no`, is the label
+# state the verdict was judged on, read with head_sha); on 2 it prints nothing to stdout, the poster
 # posts nothing, and the next pass tries again. A guard that cannot read its
 # facts never invents a verdict (lib/read.sh's rule), and a missing required
 # check blocks the merge just as a red one does.
@@ -88,9 +89,14 @@ if jq -e '[.labels[]?.name] | index("release")' <<<"$pull" >/dev/null; then labe
 
 report() { # $1 = conclusion, $2 = title, $3 = summary → the verdict, and the exit
   if [ "$format" = json ]; then
+    # external_id (a field check-runs takes as-is) records the `release`
+    # state this verdict was judged on, from the same read as head_sha: a
+    # driver that merges on the verdict compares against it, so a label
+    # moved after this read is never merged on a verdict about the other
+    # state (#652).
     jq -n --arg name "$CHECK_NAME" --arg sha "$head_sha" --arg c "$1" \
-      --arg t "$2" --arg s "$3" \
-      '{name: $name, head_sha: $sha, status: "completed", conclusion: $c, output: {title: $t, summary: $s}}'
+      --arg t "$2" --arg s "$3" --arg rel "release=$labelled" \
+      '{name: $name, head_sha: $sha, external_id: $rel, status: "completed", conclusion: $c, output: {title: $t, summary: $s}}'
   else
     printf 'release-label: %s: %s — %s\n' "$1" "$2" "$3"
   fi

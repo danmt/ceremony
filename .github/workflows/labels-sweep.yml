@@ -179,8 +179,19 @@ jobs:
       # put a SECOND full sweep in the uncontended queue, which is the exact
       # race `labels-reconcile` exists to prevent — so
       # test/labels-reconcile.test.sh counts both copies.
+      # The single-driver guard (#652): exactly one driver sweeps a
+      # repository. Under driver=crew in .github/labels.conf this job stands
+      # down unless a person dispatched it by hand, so a caller not yet
+      # rewritten — its cron, or the old labels caller's trigger — never
+      # races crew's engine. lib/driver.sh decides; test/driver.test.sh
+      # pins every step below to its answer.
+      - name: driver gate
+        id: driver
+        env:
+          CEREMONY_DIR: ${{ github.repository == 'heavy-duty/ceremony' && '.' || '.ceremony-src' }}
+        run: bash "$CEREMONY_DIR/lib/driver.sh" gate sweep
       - name: bootstrap the taxonomy
-        if: github.repository != 'heavy-duty/ceremony'
+        if: steps.driver.outputs.run == 'yes' && github.repository != 'heavy-duty/ceremony'
         uses: ./.ceremony-src/actions/labels-reconcile
         with:
           bootstrap: "yes"
@@ -189,7 +200,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
       - name: bootstrap the taxonomy (dogfood — the workspace IS ceremony)
-        if: github.repository == 'heavy-duty/ceremony'
+        if: steps.driver.outputs.run == 'yes' && github.repository == 'heavy-duty/ceremony'
         uses: ./actions/labels-reconcile
         with:
           bootstrap: "yes"
@@ -256,8 +267,19 @@ jobs:
       # split rests on and a default is not a statement of it. Deleting the
       # pass-through below is legal YAML and invisible to actionlint, so
       # test/labels-reconcile.test.sh counts both copies here too.
+      # The single-driver guard (#652): exactly one driver sweeps a
+      # repository. Under driver=crew in .github/labels.conf this job stands
+      # down unless a person dispatched it by hand, so a caller not yet
+      # rewritten — its cron, or the old labels caller's trigger — never
+      # races crew's engine. lib/driver.sh decides; test/driver.test.sh
+      # pins every step below to its answer.
+      - name: driver gate
+        id: driver
+        env:
+          CEREMONY_DIR: ${{ github.repository == 'heavy-duty/ceremony' && '.' || '.ceremony-src' }}
+        run: bash "$CEREMONY_DIR/lib/driver.sh" gate sweep
       - name: reconcile state + stale
-        if: github.repository != 'heavy-duty/ceremony'
+        if: steps.driver.outputs.run == 'yes' && github.repository != 'heavy-duty/ceremony'
         uses: ./.ceremony-src/actions/labels-reconcile
         with:
           bootstrap: "no"
@@ -271,7 +293,7 @@ jobs:
           SELF_WORKFLOW: ${{ inputs.pr_workflow_name }}
           SELF_GRADED: ${{ inputs.pr_workflow_graded }}
       - name: reconcile state + stale (dogfood — the workspace IS ceremony)
-        if: github.repository == 'heavy-duty/ceremony'
+        if: steps.driver.outputs.run == 'yes' && github.repository == 'heavy-duty/ceremony'
         uses: ./actions/labels-reconcile
         with:
           bootstrap: "no"
@@ -285,14 +307,14 @@ jobs:
           SELF_WORKFLOW: ${{ inputs.pr_workflow_name }}
           SELF_GRADED: ${{ inputs.pr_workflow_graded }}
       - name: reconcile issue flow
-        if: github.repository != 'heavy-duty/ceremony'
+        if: steps.driver.outputs.run == 'yes' && github.repository != 'heavy-duty/ceremony'
         uses: ./.ceremony-src/actions/issueflow-reconcile
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           SELF_GRADED: ${{ inputs.pr_workflow_graded }}
       - name: reconcile issue flow (dogfood — the workspace IS ceremony)
-        if: github.repository == 'heavy-duty/ceremony'
+        if: steps.driver.outputs.run == 'yes' && github.repository == 'heavy-duty/ceremony'
         uses: ./actions/issueflow-reconcile
         env:
           GH_TOKEN: ${{ github.token }}

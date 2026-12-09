@@ -210,7 +210,11 @@ jobs to bare `run:` steps (#640) — plus
 [`refs-not-closing`](actions/refs-not-closing/) as a job of the
 [housekeeping caller](.github/workflows/self-housekeeping.yml), woken by body
 edits because they are load-bearing there (#200, #218), and
-[`docs-sync`](actions/docs-sync/) once the repo adopts the agent team flow.
+[`docs-sync`](actions/docs-sync/) once the repo adopts the agent team flow,
+and [`release-trigger`](actions/release-trigger/), which holds one release
+merge to exactly one release run (#652). Where crew's engine drives a
+repository (`driver=crew` in `.github/labels.conf`), the label machine runs
+outside Actions through [bin/ceremony-maintain](bin/ceremony-maintain).
 The exact steps and their pin-availability rules are in
 [docs/CONSUMERS.md](docs/CONSUMERS.md).
 

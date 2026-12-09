@@ -622,6 +622,106 @@ check "the coexisting comments keep distinct markers" 0 "" \
   bash -c 'grep -qF "<!-- issueflow:release-init-due -->" "$1" && grep -qF "<!-- issueflow:epic-complete -->" "$1"' \
   _ "$TMP/posted-55"
 
+# planning=crew (#652): the plan lives in crew, so the same epic that drew
+# both nudges above draws neither, and says why in the log.
+printf '[]\n' >"$(cfix 652)"
+rm -f "$TMP/posted-652"
+planned_out="$(PLANNING=crew issue_probe 652 $'epic\nrelease' 0 false "" \
+  $'Blocked by #201.\n\n## Task list\n- [x] #202 complete')"
+check "planning=crew: a completed release epic draws no nudge" 1 "" test -f "$TMP/posted-652"
+check "planning=crew: the log says the epic sweep is off" 0 "#652: epic sweep off (planning=crew)" \
+  printf '%s\n' "$planned_out"
+# shellcheck disable=SC2016 # positional parameter belongs to the isolated shell
+check "planning=ceremony is the default: the same epic still nudges" 0 "" \
+  bash -c 'grep -qF "<!-- issueflow:epic-complete -->" "$1"' _ "$TMP/posted-55"
+check "planning= is read through the shared reader, default ceremony" 0 "ceremony" \
+  conf_planning "$TMP/good.conf"
+printf '%s\n' 'panel=one' 'triage-actors=t' 'planning=crew' 'driver=crew' >"$TMP/planned.conf"
+check "planning=crew and driver=crew leave the issue-flow loader working" 0 "" \
+  load_issueflow_config "$TMP/planned.conf"
+check "planning=crew is read" 0 "crew" conf_planning "$TMP/planned.conf"
+
+# The opened-issue rule for a driver with no event (#652): it fires once per
+# issue, never over triage. Two consecutive passes name the same issue (an
+# overlapping window); the second must stand down.
+load_issueflow_config "$TMP/good.conf"
+ev() { # $1 = label, $2 = actor → one labeled timeline event
+  jq -n --arg l "$1" --arg a "$2" '{event: "labeled", label: {name: $l}, actor: {login: $a}}'
+}
+check "a fresh issue's empty timeline: the rule is owed" 0 "OPEN" opened_rule_settled <<<'[]'
+check "a needs-triage label event: the rule already ran" 0 "SETTLED" \
+  opened_rule_settled <<<"[$(ev needs-triage github-actions)]"
+check "triage's ready: triage has acted" 0 "SETTLED" \
+  opened_rule_settled <<<"[$(ev ready triage-two)]"
+check "an outsider's own ready is no triage: the rule is owed" 0 "OPEN" \
+  opened_rule_settled <<<"[$(ev ready outsider)]"
+check "an unrelated label event is no triage" 0 "OPEN" \
+  opened_rule_settled <<<"[$(ev scope:one triage-two)]"
+opened_passes() { # $1 = timeline JSON served for issue 77 → what the loop did
+  (
+    REPO=owner/repo
+    served="$1"
+    # shellcheck disable=SC2317,SC2329 # invoked indirectly by reconcile_opened_issues
+    gh() { printf '%s\n' "$served"; }
+    # shellcheck disable=SC2317,SC2329 # invoked indirectly by reconcile_opened_issues
+    reconcile_opened_issue() { printf 'APPLIED #%s\n' "$1"; }
+    reconcile_opened_issues 77 2>&1
+  )
+}
+check "pass one: the opened rule applies to a fresh issue" 0 "APPLIED #77" opened_passes '[]'
+check "pass two, after the rule added needs-triage: it stands down" 0 "#77: opened-issue check already settled" \
+  opened_passes "[$(ev needs-triage maintain-bot)]"
+check_absent "...and does not apply again" 0 "APPLIED" opened_passes "[$(ev needs-triage maintain-bot)]"
+check_absent "after triage swapped needs-triage for ready: ready survives" 0 "APPLIED" \
+  opened_passes "[$(ev needs-triage maintain-bot), $(ev ready triage-one)]"
+check_absent "a paginated timeline (two pages) is read whole" 0 "APPLIED" \
+  opened_passes "[] [$(ev needs-triage maintain-bot)]"
+# An issue whose check did not complete is counted, never passed over: the
+# pass exits 1 on it (below), so ceremony-maintain holds its window and the
+# next pass names the issue again.
+# shellcheck disable=SC2016 # positional parameter belongs to the isolated shell
+check "an unreadable timeline never guesses: the check is incomplete" 0 "#5: opened-issue check incomplete — the timeline was unreadable" \
+  bash -c '. "$1"; REPO=o/r; gh() { echo boom >&2; return 1; }; reconcile_opened_issue() { echo APPLIED; }; reconcile_opened_issues 5; echo "incomplete=$OPENED_INCOMPLETE"' _ \
+  "$ROOT/actions/issueflow-reconcile/issueflow-reconcile.sh"
+# shellcheck disable=SC2016 # positional parameter belongs to the isolated shell
+check "...and is counted" 0 "incomplete=1" \
+  bash -c '. "$1"; REPO=o/r; gh() { echo boom >&2; return 1; }; reconcile_opened_issue() { echo APPLIED; }; reconcile_opened_issues 5; echo "incomplete=$OPENED_INCOMPLETE"' _ \
+  "$ROOT/actions/issueflow-reconcile/issueflow-reconcile.sh"
+# shellcheck disable=SC2016 # positional parameter belongs to the isolated shell
+check "a failed edit is counted too, and the loop goes on" 0 "#6: opened-issue check incomplete — the edit failed|#7 ok|incomplete=1" \
+  bash -c '. "$1"; REPO=o/r; gh() { echo "[]"; }; reconcile_opened_issue() { [ "$1" = 7 ] && { echo "#7 ok"; return 0; }; return 1; }; { reconcile_opened_issues 6 7; echo "incomplete=$OPENED_INCOMPLETE"; } 2>&1 | paste -sd "|" -' _ \
+  "$ROOT/actions/issueflow-reconcile/issueflow-reconcile.sh"
+# shellcheck disable=SC2016 # positional parameter belongs to the isolated shell
+check "a settled issue is no failure" 0 "incomplete=0" \
+  bash -c '. "$1"; REPO=o/r; load_issueflow_config "$2"; gh() { jq -n "[{event:\"labeled\",label:{name:\"needs-triage\"},actor:{login:\"x\"}}]"; }; reconcile_opened_issues 8 >/dev/null 2>&1; echo "incomplete=$OPENED_INCOMPLETE"' _ \
+  "$ROOT/actions/issueflow-reconcile/issueflow-reconcile.sh" "$TMP/good.conf"
+# reconcile_opened_issue runs under `if !` there, where errexit is off: its
+# own failures must return 1, or an unread issue falls through to the
+# pull-request stand-down and a failed edit logs a mint that never happened.
+# shellcheck disable=SC2016 # positional parameter belongs to the isolated shell
+check "an unread issue fails the opened rule, never stands down as a PR" 1 "" \
+  bash -c '. "$1"; REPO=o/r; load_issueflow_config "$2"; gh() { return 1; }; reconcile_opened_issue 9' _ \
+  "$ROOT/actions/issueflow-reconcile/issueflow-reconcile.sh" "$TMP/good.conf"
+# shellcheck disable=SC2016 # positional parameter belongs to the isolated shell
+check_absent "a failed edit fails the opened rule and logs no mint" 1 "needs-triage (opened by" \
+  bash -c '. "$1"; REPO=o/r; load_issueflow_config "$2"; gh() { [ "$1" = api ] && { echo "{\"user\":{\"login\":\"outsider\"},\"labels\":[]}"; return 0; }; return 1; }; reconcile_opened_issue 9' _ \
+  "$ROOT/actions/issueflow-reconcile/issueflow-reconcile.sh" "$TMP/good.conf"
+
+# ISSUE_NUMBERS (#652): unset is the whole board; set is ceremony-maintain's
+# nomination; set but empty is none.
+# shellcheck disable=SC2016 # positional parameter belongs to the isolated shell
+check "no ISSUE_NUMBERS: every issue is in scope" 0 "" bash -c 'unset ISSUE_NUMBERS; . "$1"; issue_in_scope 7' _ \
+  "$ROOT/actions/issueflow-reconcile/issueflow-reconcile.sh"
+# shellcheck disable=SC2016 # positional parameter belongs to the isolated shell
+check "a nominated issue is in scope" 0 "" env ISSUE_NUMBERS="3 7 12" bash -c '. "$1"; issue_in_scope 7' _ \
+  "$ROOT/actions/issueflow-reconcile/issueflow-reconcile.sh"
+# shellcheck disable=SC2016 # positional parameter belongs to the isolated shell
+check "an issue not nominated is out of scope" 1 "" env ISSUE_NUMBERS="3 17 12" bash -c '. "$1"; issue_in_scope 7' _ \
+  "$ROOT/actions/issueflow-reconcile/issueflow-reconcile.sh"
+# shellcheck disable=SC2016 # positional parameter belongs to the isolated shell
+check "an empty nomination is no issue at all" 1 "" env ISSUE_NUMBERS="" bash -c '. "$1"; issue_in_scope 7' _ \
+  "$ROOT/actions/issueflow-reconcile/issueflow-reconcile.sh"
+
 for n in 56 57 58 59; do printf '[]\n' >"$(cfix "$n")"; done
 issue_probe 56 $'epic\nrelease' 0 false "" 'No dependency declaration.' >/dev/null
 check "a release epic without a Blocked by declaration stays silent" 1 "" \
@@ -1845,6 +1945,33 @@ check "...still strips the smuggled queue label" 0 "" \
   "$ARRIVAL/fixtures/edits"
 check "...and the sweep still runs after the mint" 0 "" \
   grep -qF 'issueflow: reconciled.' <<<"$outside_out"
+
+# The same rule with no event: ceremony-maintain names the issue in
+# OPENED_ISSUES. A check that did not complete exits 1 after the whole board
+# ran, so the driver holds its window and names the issue again (#652).
+opened_run() {
+  : >"$ARRIVAL/fixtures/edits"
+  env PATH="$ARRIVAL/stub:$PATH" GH_FIXTURES="$ARRIVAL/fixtures" \
+    REPO=owner/repo LABELS_CONF="$ARRIVAL/labels.conf" OPENED_ISSUES=91 \
+    bash "$ROOT/actions/issueflow-reconcile/issueflow-reconcile.sh"
+}
+opened_out="$(opened_run 2>&1)"
+opened_rc=$?
+check "a named opened issue is minted and the pass exits 0" 0 "" test "$opened_rc" -eq 0
+check "...with the edit made" 0 "" \
+  grep -qxF 'issue edit 91 -R owner/repo --add-label needs-triage --remove-label ready' "$ARRIVAL/fixtures/edits"
+: >"$ARRIVAL/fixtures/repos_owner_repo_issues_91_timeline_per_page_100.json.error"
+opened_out="$(opened_run 2>&1)"
+opened_rc=$?
+rm -f "$ARRIVAL/fixtures/repos_owner_repo_issues_91_timeline_per_page_100.json.error"
+check "an unreadable timeline exits 1, so the window is held" 0 "" test "$opened_rc" -eq 1
+check "...naming the incomplete check" 0 "" \
+  grep -qF '1 opened-issue check(s) incomplete' <<<"$opened_out"
+check "...after the rest of the board ran" 0 "" grep -qF 'issueflow: reconciled.' <<<"$opened_out"
+opened_out="$(GH_STUB_WRITE_FAILS='issue edit 91 *' opened_run 2>&1)"
+opened_rc=$?
+check "a failed mint exits 1 too" 0 "" test "$opened_rc" -eq 1
+check_absent "...and logs no mint" 0 "needs-triage (opened by" printf '%s' "$opened_out"
 
 arrival_fixture '{"user":{"login":"outsider"},"labels":[],"pull_request":{"url":"x"}}'
 pr_out="$(arrival_run 2>&1)"
