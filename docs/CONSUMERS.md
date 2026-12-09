@@ -1963,7 +1963,13 @@ the default anyone pastes.
 The operator merges by default, and the maintainer's verdict is advice
 ([MAINTAINER.md](../MAINTAINER.md)). Two settings in `.github/labels.conf`
 hand the press to the maintainer's `merge-approved`. They are independent
-of each other and of the sweep's `auto_merge` toggles above:
+of each other and of the sweep's `auto_merge` toggles above (under
+`driver=crew`, the `auto_merge=` and `auto_merge_release=` lines
+`ceremony-maintain` reads from the same file). The two families answer
+different questions: `auto_merge` lets the sweep merge a PR that is ready
+and green with nobody's say-so, and `maintainer_merge` lets one named
+identity's `merge-approved` merge it through the gate below. Both select
+release PRs by the `release` label, and either may be on alone:
 
 ```text
 maintainer=<login>

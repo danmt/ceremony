@@ -168,6 +168,8 @@ check "auto_merge= and auto_merge_release= in labels.conf pass through" 0 "AUTO_
   maintain --repo o/r --tree "$TMP/merging"
 check "...and the provenance names labels.conf as their source" 0 "AUTO_MERGE_SOURCE=this repository's .github/labels.conf" \
   maintain --repo o/r --tree "$TMP/merging"
+out="$(maintain --repo o/r --tree "$TMP/crew" 2>&1)"
+check "the labels step grades both guards in the housekeeping caller, as the sweep's default does" 0 "SELF_GRADED=refs-not-closing release-label" printf '%s' "$out"
 check "--dry-run narrates every step's writes" 0 "DRY_RUN=1" maintain --repo o/r --tree "$TMP/crew" --dry-run
 
 # ---- an incremental --repo pass -----------------------------------------------
@@ -336,8 +338,14 @@ check "...the body being the guard's own output, for that PR" 0 "STEP release-la
 check "...run with --repo, --pr and --format json" 0 "--repo o/r --pr 8 --format json" cat "$GH_LOG.posted"
 out="$(STUB_PRS="$REC_RERUN" STUB_TIMELINE="" STUB_GUARD="$GUARD" STUB_STEP_RC=2 maintain --repo o/r --tree "$TMP/crew" 2>&1)"
 check "a guard with no verdict posts nothing" 0 "gave no verdict (exit 2) — nothing posted" printf '%s' "$out"
+# A pinned ceremony older than the guard has no actions/release-label: the
+# step is skipped, silently.
+out="$(STUB_PRS="$REC_RERUN" STUB_TIMELINE="" STUB_GUARD="$TMP/no-such-guard.sh" maintain --repo o/r --tree "$TMP/crew" 2>&1)"
+check_absent "a ceremony without the guard skips the step" 0 "STEP release-label" printf '%s' "$out"
+check_absent "...and says nothing of it" 0 "step release-label" printf '%s' "$out"
+# This ceremony ships the guard, so a default pass runs it.
 out="$(STUB_PRS="$REC_RERUN" STUB_TIMELINE="" maintain --repo o/r --tree "$TMP/crew" 2>&1)"
-check_absent "a ceremony without the guard skips the step" 0 "release-label" printf '%s' "$out"
+check "this ceremony carries the guard: a default pass runs it" 0 "maintain: step release-label ok" printf '%s' "$out"
 
 # ---- the open-PR filter, through a real gojq -----------------------------------
 # gh runs --jq through gojq, whose regexes are RE2: a lookbehind there fails

@@ -102,10 +102,11 @@ MAINTAIN_FULL_EVERY=3600
 # its facts have stood still long enough to be judged.
 MAINTAIN_LOOKBACK=360
 # The housekeeping caller's `name:`. Its runs on a PR are the label machinery's
-# own, never graded toward blocker:ci-red — except the refs guard, a verdict
-# about the PR, where a repository still runs it in that caller.
+# own, never graded toward blocker:ci-red — except the refs guard and the
+# release guard, verdicts about the PR, where a repository still runs them
+# in that caller. The same list as the sweep's pr_workflow_graded default.
 MAINTAIN_SELF_WORKFLOW=housekeeping
-MAINTAIN_SELF_GRADED=refs-not-closing
+MAINTAIN_SELF_GRADED="refs-not-closing release-label"
 CURSOR_VERSION=v1
 # The release guard (#652's release-label check), run where this ceremony
 # carries it; a ceremony without it skips the step.
