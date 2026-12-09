@@ -2581,9 +2581,8 @@ step_0_8_0_driver_crew() {
   fi
 
   # The guard: into CI, unless a workflow that stays already runs it.
-  local ci_file="" ci_guard="" ci_plan=()
+  local ci_file="" ci_guard="" ci_plan=() ci_last="" ci_job_ids="" ci_ops=() guard_runson="" guard_perm=""
   if [ -n "${has[refs-not-closing]:-}" ]; then
-    local guard_runson guard_perm
     guard_runson="$(awk -F '\t' '$1 == "RUNSON" && $4 == "refs-not-closing" { print $2 }' <<<"$recs")"
     guard_perm="$(awk -F '\t' '$1 == "JPERM" && $4 == "refs-not-closing" { print $2 }' <<<"$recs")"
     if [ -z "$guard_runson" ] || [ -z "$guard_perm" ]; then
@@ -2628,6 +2627,34 @@ step_0_8_0_driver_crew() {
         ci_plan+=("      $f also runs the guard as a step, whose check is not named refs-not-closing; remove that step by hand if you like")
       done
     fi
+  fi
+
+  # The trigger audit's check: one release merge, one release run. Under the
+  # engine a merge raises push, so a hand dispatch left anywhere would start
+  # a second release run, and actions/release-trigger is what catches one.
+  # It goes into CI unless a workflow that stays already runs it.
+  local rt_have=""
+  for i in "${!pin_files[@]}"; do
+    f="${pin_files[$i]}"
+    ! is_deleted "$f" || continue
+    line="$(sed -n "${pin_lines[$i]}p" "$f")"
+    case "$line" in
+      *heavy-duty/ceremony/actions/release-trigger@*) rt_have="$f"; break ;;
+    esac
+  done
+  if [ -n "$rt_have" ]; then
+    ci_plan+=("    no release-trigger edit: $rt_have already runs actions/release-trigger")
+  else
+    step_0_8_0_release_trigger_into_ci
+  fi
+  if [ "${#ci_ops[@]}" -gt 0 ]; then
+    local ci_all=() m
+    for i in "${!pin_files[@]}"; do
+      [ "${pin_files[$i]}" != "$ci_file" ] || ci_all+=("${pin_lines[$i]}	mask	")
+    done
+    for m in "${ci_ops[@]}"; do ci_all+=("$m"); done
+    step_edit_files+=("$ci_file")
+    step_edit_opsof[$ci_file]="$(printf '%s\n' "${ci_all[@]}")"
   fi
 
   # The new caller, from the crew stub.
@@ -2775,18 +2802,18 @@ ci_shape() {
   '
 }
 
-# step_0_8_0_guard_into_ci — plan the guide's CI guard job into ci.yml, with
-# the housekeeping guard's runs-on and grant. Reads and sets the caller's
-# locals (bash's dynamic scope): guard_runson, guard_perm, ci_file, ci_plan,
-# head.
+# ci_prepare WHAT — find and read the CI workflow a job is added to, once per
+# run; WHAT names the job for the refusal that finds no ci.yml. Reads and
+# sets the crew step's locals (bash's dynamic scope): ci_file, ci_last,
+# ci_job_ids, head.
 #
-# THE INSERTION IS ONE BLOCK AFTER THE LAST LINE OF `jobs:`, and every read it
-# rests on is anchored: one CI file, triggered on pull_request (CI's
-# pull_request runs carry the read-only token the guard needs and no more),
-# with a `jobs:` block mapping whose job ids sit two spaces in, as the
-# snippet's do, and no job of its own already called refs-not-closing.
-step_0_8_0_guard_into_ci() {
-  local c shape on_inline on_keys jobs_line jobs_rest job_ind job_ids last snip block ops=() i l
+# THE INSERTION IS AFTER THE LAST LINE OF `jobs:`, and every read it rests
+# on is anchored: one CI file, run on every pull request (unfiltered — the
+# jobs added are checks a PR must always post), with a `jobs:` block mapping
+# whose job ids sit two spaces in, as the guide's snippets do.
+ci_prepare() {
+  [ -z "$ci_last" ] || return 0
+  local c shape on_inline on_keys jobs_line jobs_rest job_ind pr_filtered
   for c in "$GITHUB_DIR/workflows/ci.yml" "$GITHUB_DIR/workflows/ci.yaml"; do
     [ -e "$c" ] || continue
     [ -z "$ci_file" ] || step_refuse "$head" \
@@ -2794,29 +2821,62 @@ step_0_8_0_guard_into_ci() {
     ci_file="$c"
   done
   [ -n "$ci_file" ] || step_refuse "$head" \
-    "  This tree runs the refs guard in its housekeeping caller, and the" \
-    "  driver=crew caller has no PR trigger to run it on, so the guard moves" \
-    "  into CI — but there is no $GITHUB_DIR/workflows/ci.yml to fold it into." \
-    "  Add the guide's guard job to your CI workflow by hand."
+    "  The driver=crew move adds $1 to CI, but there is no" \
+    "  $GITHUB_DIR/workflows/ci.yml to add it to. Add the guide's job to your" \
+    "  CI workflow by hand."
   [ ! -L "$ci_file" ] || step_refuse "$head" \
-    "  $ci_file is a symlink, and the step would write the guard job through it."
+    "  $ci_file is a symlink, and the step would write a job through it."
   grep -q $'\r' "$ci_file" && step_refuse "$head" \
-    "  $ci_file has carriage returns (CRLF line endings); the guard job's lines" \
+    "  $ci_file has carriage returns (CRLF line endings); the added job's lines" \
     "  would not match them."
   shape="$(ci_shape "$ci_file")"
-  local pr_filtered
-  IFS=$'\t' read -r on_inline on_keys jobs_line jobs_rest job_ind job_ids pr_filtered <<<"$shape"
+  IFS=$'\t' read -r on_inline on_keys jobs_line jobs_rest job_ind ci_job_ids pr_filtered <<<"$shape"
   ci_every_pr "$ci_file" "$on_inline" "$on_keys" "$pr_filtered"
   if [ "$jobs_line" = "-" ] || [ "$jobs_rest" != "-" ] || [ "$job_ind" != 2 ]; then
     step_refuse "$head" \
       "  $ci_file has no \`jobs:\` block mapping whose job ids sit exactly two" \
-      "  spaces in. The guide's guard job is written at that indent, so the step" \
-      "  adds it only to a file indented the same way; add it by hand."
+      "  spaces in. The guide's jobs are written at that indent, so the step" \
+      "  adds them only to a file indented the same way; add them by hand."
   fi
-  [[ "$job_ids" != *" refs-not-closing "* ]] || step_refuse "$head" \
+  ci_last="$(block_body "$ci_file" "$jobs_line" | awk -F '\t' '$2 ~ /[^ \t]/ { n = $1 } END { print n }')"
+}
+
+# ci_add_block BLOCK — queue BLOCK's lines after the last line of `jobs:`.
+ci_add_block() {
+  local l
+  while IFS= read -r l; do
+    ci_ops+=("$ci_last	ins	$l")
+  done <<<"$1"
+}
+
+# ci_snippet_block SNIPPET — SNIPPET at the crossed tag, its runs-on swapped
+# for $scratch/ci-runson and its permissions block for $scratch/ci-perm where
+# those are non-empty.
+ci_snippet_block() {
+  printf '%s\n' "$1" | awk -v tag="$first_crossed" -v d="$scratch" '
+    function emit(p,    l) { while ((getline l < p) > 0) print l; close(p) }
+    function has(p,    l, any) { any = ((getline l < p) > 0); close(p); return any }
+    {
+      line = $0
+      gsub(/@<pinned-tag>/, "@" tag, line)
+      if (inperm && line ~ /^      /) next
+      inperm = 0
+      if (line ~ /^    runs-on:/ && has(d "/ci-runson")) { emit(d "/ci-runson"); next }
+      if (line ~ /^    permissions:/ && has(d "/ci-perm")) { print line; emit(d "/ci-perm"); inperm = 1; next }
+      print line
+    }
+  '
+}
+
+# step_0_8_0_guard_into_ci — plan the guide's CI guard job into ci.yml, with
+# the housekeeping guard's runs-on and grant, and no job of the CI file's own
+# already called refs-not-closing.
+step_0_8_0_guard_into_ci() {
+  local snip
+  ci_prepare "the refs guard (the driver=crew caller has no PR trigger to run it on)"
+  [[ "$ci_job_ids" != *" refs-not-closing "* ]] || step_refuse "$head" \
     "  $ci_file already has a job called refs-not-closing that does not run the" \
     "  guard action, and two jobs cannot share the name."
-  last="$(block_body "$ci_file" "$jobs_line" | awk -F '\t' '$2 ~ /[^ \t]/ { n = $1 } END { print n }')"
   snip="$(fenced_block "$guide_file" '^\*\*The refs guard moves into CI\.\*\*')"
   case "$snip" in
     "  refs-not-closing:"*) ;;
@@ -2825,27 +2885,35 @@ step_0_8_0_guard_into_ci() {
   esac
   printf '%s\n' "$guard_runson" >"$scratch/ci-runson"
   printf '%s\n' "$guard_perm" >"$scratch/ci-perm"
-  block="$(printf '%s\n' "$snip" | awk -v tag="$first_crossed" -v d="$scratch" '
-    function emit(p,    l) { while ((getline l < p) > 0) print l; close(p) }
-    {
-      line = $0
-      gsub(/@<pinned-tag>/, "@" tag, line)
-      if (inperm && line ~ /^      /) next
-      inperm = 0
-      if (line ~ /^    runs-on:/) { emit(d "/ci-runson"); next }
-      if (line ~ /^    permissions:/) { print line; emit(d "/ci-perm"); inperm = 1; next }
-      print line
-    }
-  ')"
-  for i in "${!pin_files[@]}"; do
-    [ "${pin_files[$i]}" != "$ci_file" ] || ops+=("${pin_lines[$i]}	mask	")
-  done
-  while IFS= read -r l; do
-    ops+=("$last	ins	$l")
-  done <<<"$block"
-  step_edit_files+=("$ci_file")
-  step_edit_opsof[$ci_file]="$(printf '%s\n' "${ops[@]}")"
-  ci_plan+=("    $ci_file — add the guide's refs-not-closing job after line $last, on pull_request, with the guard job's runs-on and permissions")
+  ci_add_block "$(ci_snippet_block "$snip")"
+  ci_plan+=("    $ci_file — add the guide's refs-not-closing job after line $ci_last, on pull_request, with the guard job's runs-on and permissions")
+}
+
+# step_0_8_0_release_trigger_into_ci — plan the guide's release-trigger job
+# into ci.yml. It takes the moved guard's runs-on where there was one, the
+# lane this repository already routes its PR checks to; otherwise the
+# snippet's own, which the plan names.
+step_0_8_0_release_trigger_into_ci() {
+  local snip
+  ci_prepare "actions/release-trigger (one release merge, one release run)"
+  [[ "$ci_job_ids" != *" release-trigger "* ]] || step_refuse "$head" \
+    "  $ci_file already has a job called release-trigger that does not run" \
+    "  actions/release-trigger, and two jobs cannot share the name."
+  snip="$(fenced_block "$guide_file" '^Where no CI job checks out the tree for it, give it a job of its own')"
+  case "$snip" in
+    "  release-trigger:"*) ;;
+    *) die "$SELF: $GUIDE_NAME at $first_crossed has no CI release-trigger job where" \
+      "  the guide promises one. Nothing was written." ;;
+  esac
+  printf '%s' "$guard_runson" >"$scratch/ci-runson"
+  : >"$scratch/ci-perm"
+  [ -z "$guard_runson" ] || printf '\n' >>"$scratch/ci-runson"
+  ci_add_block "$(ci_snippet_block "$snip")"
+  if [ -n "$guard_runson" ]; then
+    ci_plan+=("    $ci_file — add the guide's release-trigger job after line $ci_last, with the guard job's runs-on")
+  else
+    ci_plan+=("    $ci_file — add the guide's release-trigger job after line $ci_last, on the guide's runs-on: ubuntu-latest (route it as your other CI jobs by hand)")
+  fi
 }
 
 # flow_scalar VALUE — VALUE encoded so it can be written INSIDE a single-line

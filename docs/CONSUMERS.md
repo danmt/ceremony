@@ -1324,7 +1324,11 @@ job above to `ci.yml` with the old guard job's `runs-on:` and grant, unless
 a workflow that stays already has a `refs-not-closing` job running the
 guard: a guard step inside another job posts that job's check, not the one
 branch protection requires. Either way, the workflow carrying that job must
-run on every pull request, with no filter on its `pull_request` trigger. A tree still carrying the four callers from before
+run on every pull request, with no filter on its `pull_request` trigger. It
+also adds the `release-trigger` job from
+[The trigger audit](#the-trigger-audit-one-release-merge-one-release-run)
+to `ci.yml`, on the old guard job's `runs-on:` where there was one, unless a
+workflow that stays already runs `actions/release-trigger`. A tree still carrying the four callers from before
 `0.7.14` is read too: they are merged first, as the `0.7.14` crossing
 merges them. A repository on `0.7.13` or earlier moves straight to `0.8.0`
 in one PR: run the command twice, once per rung (the first run stops at
@@ -1333,7 +1337,7 @@ place — a job, key, trigger, `if:`, dispatch input or sweep input of your own,
 mode written as an expression, a `labels.conf` merge line that disagrees
 with the sweep, a `ci.yml` that is missing, is not triggered on
 `pull_request`, filters that trigger (`paths:`, `branches:`, `types:`) or
-already has a job called `refs-not-closing` that does not run the guard —
+already has a job called `refs-not-closing` or `release-trigger` that does not run that action —
 and a refusal leaves the tree byte-identical. Under `driver=actions`, or with no `driver=` line, the
 crossing asks your tree for nothing. A repository already pinned at `0.8.0`
 or later makes this move by hand.
@@ -1477,6 +1481,20 @@ merge. So:
 CI beside the other guards:
 
 ```yaml
+      - uses: heavy-duty/ceremony/actions/release-trigger@<pinned-tag>
+```
+
+Where no CI job checks out the tree for it, give it a job of its own. This
+is the job `ceremony-upgrade` adds to `ci.yml` when it moves a repository
+to `driver=crew`:
+
+```yaml
+  release-trigger:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: heavy-duty/ceremony/actions/release-trigger@<pinned-tag>
 ```
 
