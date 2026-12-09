@@ -436,13 +436,40 @@ step_rerun() { # $@ = PR numbers carrying rerun-owed
   step_report rerun "$rc"
 }
 
+# step_labels PR... — the sweep over these PRs. It runs after
+# step_release_label, so the release-label verdict it grades (and may merge
+# on) is this pass's, never the last one's. A PR in GUARD_HELD got no fresh
+# verdict this pass (the guard answered nothing, or its check did not post),
+# so a stale success on the same head could still read as green: it is swept
+# in a second run with auto-merge off, and merges on a later pass instead.
 step_labels() { # $@ = PR numbers
-  local rc=0
+  local n
+  local -a fresh=() held=()
   if [ $# -eq 0 ]; then say "step labels skipped — no pull request moved"; return 0; fi
+  if [ "$AUTO_MERGE_MODE" = off ] && [ "$AUTO_MERGE_RELEASE_MODE" = off ]; then
+    labels_run off off "$@" # nothing merges, so a stale verdict decides nothing
+    return
+  fi
+  for n in "$@"; do
+    case " ${GUARD_HELD[*]-} " in
+      *" $n "*) held+=("$n") ;;
+      *) fresh+=("$n") ;;
+    esac
+  done
+  [ "${#fresh[@]}" -eq 0 ] || labels_run "$AUTO_MERGE_MODE" "$AUTO_MERGE_RELEASE_MODE" "${fresh[@]}"
+  if [ "${#held[@]}" -gt 0 ]; then
+    say "step labels: no fresh release-label verdict for $(printf '#%s ' "${held[@]}")— swept with auto-merge off"
+    labels_run off off "${held[@]}"
+  fi
+}
+
+labels_run() { # $1 = AUTO_MERGE, $2 = AUTO_MERGE_RELEASE, rest = PR numbers
+  local rc=0 am="$1" amr="$2"
+  shift 2
   local -a envs
   mapfile -t envs < <(common_env)
   run_step labels "${envs[@]}" "PR_NUMBERS=$*" "BOOTSTRAP=no" "BOOTSTRAP_ONLY=no" \
-    "AUTO_MERGE=$AUTO_MERGE_MODE" "AUTO_MERGE_RELEASE=$AUTO_MERGE_RELEASE_MODE" \
+    "AUTO_MERGE=$am" "AUTO_MERGE_RELEASE=$amr" \
     "AUTO_MERGE_SOURCE=this repository's .github/labels.conf" \
     "MERGE_RAISES_PUSH=yes" "POST_MERGE_WORKFLOW=" "RELEASE_WORKFLOW=" \
     "SELF_WORKFLOW=$MAINTAIN_SELF_WORKFLOW" "SELF_GRADED=$MAINTAIN_SELF_GRADED" \
@@ -472,6 +499,7 @@ step_issues() {
 # step_release_label — the release guard's App check run, where this ceremony
 # carries the guard (actions/release-label). The guard prints the check-run
 # body on a verdict (exit 0 or 1) and nothing to post on exit 2.
+GUARD_HELD=() # PRs the guard gave no posted verdict this pass
 step_release_label() { # $@ = PR numbers
   local guard="$MAINTAIN_RELEASE_GUARD" n rc=0 out vrc
   [ -f "$guard" ] || return 0
@@ -487,11 +515,13 @@ step_release_label() { # $@ = PR numbers
           say "DRY_RUN: post release-label check run on #$n: $(jq -c '{head_sha, conclusion}' <<<"$out" 2>/dev/null || echo unreadable)"
         elif ! gh api -X POST "repos/$REPO/check-runs" --input - --silent <<<"$out"; then
           say "#$n: the release-label check run did not post"
+          GUARD_HELD+=("$n")
           rc=1
         fi
         ;;
       *)
         say "#$n: release-label gave no verdict (exit $vrc) — nothing posted"
+        GUARD_HELD+=("$n")
         ;;
     esac
   done
@@ -594,8 +624,9 @@ main() {
       *,rerun-owed,*) step_rerun "$pr" ;;
       *) step_rerun ;;
     esac
-    step_labels "$pr"
+    # The guard posts first: labels grades, and may merge on, its verdict.
     step_release_label "$pr"
+    step_labels "$pr"
     [ "${#FAILED_STEPS[@]}" -eq 0 ] || exit 1
     exit 0
   fi
@@ -636,8 +667,9 @@ main() {
     done <<<"$records"
     step_scope ${prs[@]+"${prs[@]}"}
     step_rerun ${rerun_prs[@]+"${rerun_prs[@]}"}
-    step_labels ${prs[@]+"${prs[@]}"}
+    # The guard posts first: labels grades, and may merge on, its verdict.
     step_release_label ${prs[@]+"${prs[@]}"}
+    step_labels ${prs[@]+"${prs[@]}"}
   fi
 
   # Issues: a full pass reconciles the whole board. An incremental pass takes

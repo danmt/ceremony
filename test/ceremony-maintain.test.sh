@@ -25,7 +25,7 @@ cat >"$TMP/bin/gh" <<'STUB'
 printf '%s\n' "$*" >>"$GH_LOG"
 args="$*"
 case "$args" in
-  *"check-runs"*) cat >>"$GH_LOG.posted"; exit "${STUB_POST_RC:-0}" ;;
+  *"check-runs"*) printf 'POST check-runs\n' >>"$GH_LOG.order"; cat >>"$GH_LOG.posted"; exit "${STUB_POST_RC:-0}" ;;
   "api graphql"*) [ -z "${STUB_FAIL_GRAPHQL:-}" ] || exit 1; printf '%s' "${STUB_PRS:-}" ;;
   *"issues?state=all"*) [ -z "${STUB_FAIL_MOVED:-}" ] || exit 1; printf '%s' "${STUB_MOVED:-}" ;;
   *"labels=blocked"*) printf '%s' "${STUB_BLOCKED:-}" ;;
@@ -75,10 +75,18 @@ export CEREMONY_ACTOR=maintain-bot
 maintain() {
   : >"$GH_LOG"
   : >"$GH_LOG.posted"
+  : >"$GH_LOG.order"
   bash -c '
     . "$1"
     shift
-    run_step() { local name="$1"; shift; printf "STEP %s %s\n" "$name" "$*"; [ "$name" != "${STUB_FAIL_STEP:-}" ] || return 1; return "${STUB_STEP_RC:-0}"; }
+    run_step() {
+      local name="$1"; shift
+      printf "STEP %s %s\n" "$name" "$*"
+      printf "STEP %s\n" "$name" >>"$GH_LOG.order"
+      [ "$name" != "${STUB_FAIL_STEP:-}" ] || return 1
+      if [ "$name" = release-label ] && [ -n "${STUB_GUARD_RC:-}" ]; then return "$STUB_GUARD_RC"; fi
+      return "${STUB_STEP_RC:-0}"
+    }
     [ -z "${STUB_GUARD:-}" ] || MAINTAIN_RELEASE_GUARD="$STUB_GUARD"
     main "$@"
   ' _ "$MAINTAIN" "$@"
@@ -169,7 +177,8 @@ check "auto_merge= and auto_merge_release= in labels.conf pass through" 0 "AUTO_
 check "...and the provenance names labels.conf as their source" 0 "AUTO_MERGE_SOURCE=this repository's .github/labels.conf" \
   maintain --repo o/r --tree "$TMP/merging"
 out="$(maintain --repo o/r --tree "$TMP/crew" 2>&1)"
-check "the labels step grades both guards in the housekeeping caller, as the sweep's default does" 0 "SELF_GRADED=refs-not-closing release-label" printf '%s' "$out"
+check "the labels step grades both guards in the housekeeping caller, as the sweep's default does" 0 "" \
+  grep -qE '^STEP labels .*SELF_GRADED=refs-not-closing release-label( |$)' <<<"$out"
 check "--dry-run narrates every step's writes" 0 "DRY_RUN=1" maintain --repo o/r --tree "$TMP/crew" --dry-run
 
 # ---- an incremental --repo pass -----------------------------------------------
@@ -338,6 +347,45 @@ check "...the body being the guard's own output, for that PR" 0 "STEP release-la
 check "...run with --repo, --pr and --format json" 0 "--repo o/r --pr 8 --format json" cat "$GH_LOG.posted"
 out="$(STUB_PRS="$REC_RERUN" STUB_TIMELINE="" STUB_GUARD="$GUARD" STUB_STEP_RC=2 maintain --repo o/r --tree "$TMP/crew" 2>&1)"
 check "a guard with no verdict posts nothing" 0 "gave no verdict (exit 2) — nothing posted" printf '%s' "$out"
+# The guard posts BEFORE labels grades and merges: under driver=crew it runs
+# nowhere else, so a labels step first would grade the last pass's verdict —
+# a PR whose `release` was just removed would merge on its stale success.
+order() { grep -E '^(STEP release-label|POST check-runs|STEP labels)$' "$GH_LOG.order" | paste -sd '|' -; }
+STUB_PRS="$REC_RERUN" STUB_TIMELINE="" STUB_GUARD="$GUARD" maintain --repo o/r --tree "$TMP/crew" >/dev/null 2>&1
+check "--repo: the guard runs and posts before the labels step" 0 "STEP release-label|POST check-runs|STEP labels" order
+STUB_ITEM=$'open\t' STUB_GUARD="$GUARD" maintain --repo o/r --pr 8 --tree "$TMP/crew" >/dev/null 2>&1
+check "--pr: the guard runs and posts before the labels step" 0 "STEP release-label|POST check-runs|STEP labels" order
+# With a fresh verdict the repository's merge policy applies unchanged.
+out="$(STUB_PRS="$REC_RERUN" STUB_TIMELINE="" STUB_GUARD="$GUARD" maintain --repo o/r --tree "$TMP/merging" 2>&1)"
+check "a fresh verdict: labels runs with the repository's merge policy" 0 "" \
+  grep -qE '^STEP labels .*PR_NUMBERS=8 .*AUTO_MERGE=squash AUTO_MERGE_RELEASE=merge ' <<<"$out"
+# No fresh verdict (the guard answered nothing, or its check did not post):
+# the same head may still carry the last pass's success, so the PR is swept
+# with auto-merge off and merges on a later pass.
+out="$(STUB_PRS="$REC_RERUN" STUB_TIMELINE="" STUB_GUARD="$GUARD" STUB_GUARD_RC=2 maintain --repo o/r --tree "$TMP/merging" 2>&1)"
+check "no verdict this pass: the PR is swept with auto-merge off" 0 "" \
+  grep -qE '^STEP labels .*PR_NUMBERS=8 .*AUTO_MERGE=off AUTO_MERGE_RELEASE=off ' <<<"$out"
+check_absent "...never under the merge policy" 0 "AUTO_MERGE=squash" printf '%s' "$out"
+check "...and says why" 0 "no fresh release-label verdict for #8" printf '%s' "$out"
+out="$(STUB_PRS="$REC_RERUN" STUB_TIMELINE="" STUB_GUARD="$GUARD" STUB_POST_RC=1 maintain --repo o/r --tree "$TMP/merging" 2>&1)"
+check "a verdict that did not post holds auto-merge too" 0 "" \
+  grep -qE '^STEP labels .*PR_NUMBERS=8 .*AUTO_MERGE=off AUTO_MERGE_RELEASE=off ' <<<"$out"
+out="$(STUB_ITEM=$'open\t' STUB_GUARD="$GUARD" STUB_POST_RC=1 maintain --repo o/r --pr 9 --tree "$TMP/merging" 2>&1)"
+check "--pr: a held verdict holds auto-merge on that path too" 0 "" \
+  grep -qE '^STEP labels .*PR_NUMBERS=9 .*AUTO_MERGE=off ' <<<"$out"
+# This pass's failing verdict blocks the merge in the same pass: the check
+# run it posts is the newest release-label entry at the head, so the rollup
+# labels grades reads is red — the stale success beneath it is collapsed
+# away, and the App check, in no workflow, is never excluded as the label
+# machinery's own.
+appcheck() { jq -n --arg o "$1" --arg t "$2" '{__typename:"CheckRun", workflowName:"", name:"release-label", conclusion:$o, completedAt:$t}'; }
+check "a failing verdict posted this pass reads red over the last pass's success" 0 "FAILURE" \
+  bash -c '. "$1"; SELF_WORKFLOW=housekeeping SELF_GRADED="refs-not-closing release-label" checks_state' _ "$ROOT/lib/checks.sh" \
+  <<<"$(jq -n --argjson a "$(appcheck SUCCESS "$(iso $((NOW - 600)))")" --argjson b "$(appcheck FAILURE "$(iso "$NOW")")" '{statusCheckRollup: [$a, $b]}')"
+check "...and the stale success alone would have read green, which is the race this order closes" 0 "SUCCESS" \
+  bash -c '. "$1"; SELF_WORKFLOW=housekeeping SELF_GRADED="refs-not-closing release-label" checks_state' _ "$ROOT/lib/checks.sh" \
+  <<<"$(jq -n --argjson a "$(appcheck SUCCESS "$(iso $((NOW - 600)))")" '{statusCheckRollup: [$a]}')"
+
 # A pinned ceremony older than the guard has no actions/release-label: the
 # step is skipped, silently.
 out="$(STUB_PRS="$REC_RERUN" STUB_TIMELINE="" STUB_GUARD="$TMP/no-such-guard.sh" maintain --repo o/r --tree "$TMP/crew" 2>&1)"

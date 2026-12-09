@@ -1319,7 +1319,10 @@ GH_TOKEN=… ceremony/bin/ceremony-maintain --repo owner/name --tree ./checkout 
 It runs ceremony's own scripts, the ones the Actions sweep runs:
 `labels-scope`, `ci-rerun`, `labels-reconcile` (with auto-merge) and
 `issueflow-reconcile`, plus the release guard where the pinned ceremony
-carries it. It never checks out a PR head. Its inputs are a GitHub token
+carries it. The guard posts its check before `labels-reconcile` grades and
+merges, so a merge is decided on this pass's verdict; a PR the guard gave
+no posted verdict this pass is swept with auto-merge off and merges on a
+later pass. It never checks out a PR head. Its inputs are a GitHub token
 (`GH_TOKEN`) and the checked-out default branch, for `.github/labels.conf`;
 `.github/labeler.yml` is read through the API at the default branch.
 
