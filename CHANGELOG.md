@@ -12,6 +12,30 @@ Entries arrive as fragments — one `changelog.d/<issue>.md` per PR, never
 an edit to this file — and the release PR assembles them into the next
 section here (`bin/changelog-assemble`, #112).
 
+## 0.8.0 — 2026-12-09
+
+### Added
+
+- The release guard: `actions/release-label` fails a PR that turns a version into a release without the `release` label, as the check `release-label`; the housekeeping caller gains the job, and `--format json` prints a check-run body for crew's engine (#652).
+- `.github/labels.conf` takes `version_file=` (default `VERSION`, several for release tracks), `maintainer=`, `maintainer_merge=` and `maintainer_merge_release=` (both `off` by default) (#652).
+- `bin/ceremony-merge-gate` answers whether the maintainer's `merge-approved` may merge a PR; MAINTAINER.md joins the vendored role files, and TRIAGE.md gains the crew path (#652).
+- `bin/ceremony-maintain --repo | --pr N | --issue N`: one entry point for the sweep, scope labels, rerun asks and the issue flow outside Actions. It is incremental from an opaque cursor, needs only `GH_TOKEN` and the default branch, and its flags, exit codes and lines are stable (#652).
+- `.github/labels.conf` gains `auto_merge=` and `auto_merge_release=`, the merge policy `ceremony-maintain` reads (#652).
+- `.github/labels.conf` gains `driver=crew|actions` (no line means actions) and `planning=crew`. Under `driver=crew` the Actions sweep runs on a hand dispatch only and the rerun service stands down; `planning=crew` turns the epic sweep and its nudges off (#652).
+- `actions/release-trigger` checks that one release merge starts exactly one release run: one push-started release caller per track, and no hand dispatch under `driver=crew` (#652).
+- `ceremony-upgrade` moves a tree whose `labels.conf` names `driver=crew` to the crew layout at the `0.8.0` crossing: `housekeeping.yml` becomes the dispatch-only stub, and the refs guard job moves into `ci.yml` (#652).
+- That move also adds the `release-trigger` job to `ci.yml` on `ubuntu-latest`, unless a workflow already runs it; where `ci.yml` cannot take it, the plan says to add it by hand (#652).
+- That move writes the sweep's `auto_merge` into `labels.conf`, and `auto_merge_release` only where a release workflow put it in force (#652).
+
+### Changed
+
+- The sweep's `pr_workflow_graded` default is `refs-not-closing release-label`, so a red release guard counts toward `blocker:ci-red` (#652).
+- A merge made by `ceremony-maintain` raises `push`, so it never dispatches `post_merge_workflow` or `release_workflow`, and release auto-merge no longer needs `release_workflow` there. The Actions sweep keeps both inputs (#652).
+
+### Fixed
+
+- `ceremony-upgrade`'s `0.7.14` crossing drops `edited` from the housekeeping caller's PR triggers, and the comment sentence about it, when it writes no refs guard job, so a body edit no longer starts a run whose every job skips (#650).
+
 ## 0.7.14 — 2026-12-07
 
 ### Added
