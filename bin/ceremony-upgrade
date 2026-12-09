@@ -157,7 +157,7 @@ MIGRATIONS=(
   "0.7.8|The guarded scaffold — ceremony owns a block, you own the rest|.github/pull_request_template.md gains a ceremony-owned block, read from the pin's docs/SCAFFOLDED.txt, and docs-sync --check goes RED until it is there. Run docs-sync --fix from the repo root and commit that file alongside .ceremony/ in the SAME PR that moves the ref — split them and the default branch is red in between. Where the template already exists, --fix appends the block and leaves your own content alone.|step_0_7_8_guarded_scaffold"
   "0.7.9|Release tracks: several version lines in one repository|release.yml gains two optional inputs, path and tag-prefix, and the four version guards gain an optional path. Their defaults are the repository's one track, so a caller valid below this tag is valid at it unchanged; a repository that releases several apps adds one caller per track by hand, as the guide describes.|step_0_7_9_release_tracks"
   "0.7.14|Housekeeping caller|THE FOUR BOOKKEEPING CALLERS BECOME ONE. Add .github/workflows/housekeeping.yml from the guide's stub, carrying each old caller's with: inputs, permissions block, cron and the refs guard's runs-on, and DELETE labels.yml, labels-sweep.yml, ci-rerun.yml and refs-guard.yml in the same PR. Keep both halves together: the old callers beside the new one double every run and every sweep.|step_0_7_14_housekeeping"
-  "0.8.0|Engine tools: the driver and ceremony-maintain|The engine tools arrive, and every one is opt-in. .github/labels.conf gains driver=crew or driver=actions (no line means actions, the only behaviour below this tag) and planning=crew; under driver=crew the Actions sweep and rerun service stand down unless dispatched by hand, and crew's engine runs bin/ceremony-maintain instead, so switch only once the engine drives this repository. Where .github/labels.conf already names driver=crew at this crossing, the step moves the tree to the driver=crew layout: housekeeping.yml becomes the guide's driver=crew stub, the sweep caller's auto_merge and auto_merge_release inputs move into labels.conf, and the refs guard job moves into ci.yml. ceremony-maintain reads the merge policy from .github/labels.conf, auto_merge= and auto_merge_release= (each off, merge, squash or rebase; default off): a repository moving to the driver=crew caller moves its sweep caller's auto_merge and auto_merge_release inputs there, or it stops auto-merging. The release guard arrives: housekeeping.yml gains an optional release-label job, added by hand from the guide's stub in a driver=actions repository, while crew's engine posts the same check for driver=crew; .github/labels.conf gains four optional settings, version_file= (default VERSION, space-separated paths for release tracks), maintainer=, maintainer_merge= and maintainer_merge_release= (each off, merge, squash or rebase; default off). Require release-label in branch protection only once something posts it, or every PR waits on it forever. MAINTAINER.md joins the vendored set, and .ceremony/ is short a file until the mirror is re-synced. Every new labels.conf line is a parse failure on an earlier pin and the whole label board goes down, so never move backwards across this tag with one written.|step_0_8_0_engine_tools"
+  "0.8.0|Engine tools: the driver and ceremony-maintain|The engine tools arrive, and every one is opt-in. .github/labels.conf gains driver=crew or driver=actions (no line means actions, the only behaviour below this tag) and planning=crew; under driver=crew the Actions sweep and rerun service stand down unless dispatched by hand, and crew's engine runs bin/ceremony-maintain instead, so switch only once the engine drives this repository. Where .github/labels.conf already names driver=crew at this crossing, the step moves the tree to the driver=crew layout: housekeeping.yml becomes the guide's driver=crew stub, the sweep caller's auto_merge and auto_merge_release inputs move into labels.conf, the refs guard job moves into ci.yml, and ci.yml gains the release-trigger job unless a workflow already runs it. ceremony-maintain reads the merge policy from .github/labels.conf, auto_merge= and auto_merge_release= (each off, merge, squash or rebase; default off): a repository moving to the driver=crew caller moves its sweep caller's auto_merge and auto_merge_release inputs there, or it stops auto-merging. The release guard arrives: housekeeping.yml gains an optional release-label job, added by hand from the guide's stub in a driver=actions repository, while crew's engine posts the same check for driver=crew; .github/labels.conf gains four optional settings, version_file= (default VERSION, space-separated paths for release tracks), maintainer=, maintainer_merge= and maintainer_merge_release= (each off, merge, squash or rebase; default off). Require release-label in branch protection only once something posts it, or every PR waits on it forever. MAINTAINER.md joins the vendored set, and .ceremony/ is short a file until the mirror is re-synced. Every new labels.conf line is a parse failure on an earlier pin and the whole label board goes down, so never move backwards across this tag with one written.|step_0_8_0_engine_tools"
 )
 
 die() {
@@ -2285,6 +2285,8 @@ step_0_8_0_engine_tools() {
 step_0_8_0_driver_crew() {
   local hk="$GITHUB_DIR/workflows/housekeeping.yml" conf="$GITHUB_DIR/labels.conf"
   local src="$scratch/hk-src.yml" from="" head
+  local ci_file="" ci_guard="" ci_plan=() ci_last="" ci_job_ids="" ci_ops=() guard_runson="" guard_perm=""
+  local ci_mode=strict ci_soft_why=""
   head="  THE APPLIED STEP FOR $first_crossed CANNOT RUN ON THIS TREE"
   [ ! -e "${hk%.yml}.yaml" ] || step_refuse "$head" \
     "  ${hk%.yml}.yaml exists. The driver=crew caller is written as $hk, and a" \
@@ -2329,9 +2331,12 @@ step_0_8_0_driver_crew() {
       "  link reaches wherever it points."
   else
     step_plan+=(
-      "    no edit to this tree: it names driver=crew but carries no housekeeping"
-      "    caller to rewrite, so this run is the refs and the mirror."
+      "    no caller edit: the tree names driver=crew but carries no housekeeping"
+      "    caller to rewrite."
     )
+    [ -n "$guide_file" ] || load_guide "$first_crossed"
+    step_0_8_0_release_trigger
+    [ "${#ci_plan[@]}" -eq 0 ] || step_plan+=("${ci_plan[@]}")
     return 0
   fi
   [ -n "$guide_file" ] || load_guide "$first_crossed"
@@ -2362,10 +2367,11 @@ step_0_8_0_driver_crew() {
     [ "$(hk_field "$recs" ON | grep '^  [^ ]' | tr '\n' '|')" = "  workflow_dispatch:|" ]; then
     step_delete_files=()
     step_plan+=(
-      "    no edit to this tree: $hk is already a driver=crew caller — no PR"
-      "    or issue trigger, no schedule, the sweep alone — so this run is the"
-      "    refs and the mirror."
+      "    no caller edit: $hk is already a driver=crew caller — no PR"
+      "    or issue trigger, no schedule, the sweep alone."
     )
+    step_0_8_0_release_trigger
+    [ "${#ci_plan[@]}" -eq 0 ] || step_plan+=("${ci_plan[@]}")
     return 0
   fi
   # The triggers and each job's `if:` must be the four-job stub's own: the
@@ -2581,9 +2587,7 @@ step_0_8_0_driver_crew() {
   fi
 
   # The guard: into CI, unless a workflow that stays already runs it.
-  local ci_file="" ci_guard="" ci_plan=()
   if [ -n "${has[refs-not-closing]:-}" ]; then
-    local guard_runson guard_perm
     guard_runson="$(awk -F '\t' '$1 == "RUNSON" && $4 == "refs-not-closing" { print $2 }' <<<"$recs")"
     guard_perm="$(awk -F '\t' '$1 == "JPERM" && $4 == "refs-not-closing" { print $2 }' <<<"$recs")"
     if [ -z "$guard_runson" ] || [ -z "$guard_perm" ]; then
@@ -2614,7 +2618,7 @@ step_0_8_0_driver_crew() {
       if [ "$j" = refs-not-closing ]; then
         ci_guard="$f"
         local g_on_inline g_on_keys g_pr_filtered
-        IFS=$'\t' read -r g_on_inline g_on_keys _ _ _ _ g_pr_filtered < <(ci_shape "$f")
+        IFS=$'\t' read -r g_on_inline g_on_keys _ _ _ _ g_pr_filtered _ _ < <(ci_shape "$f")
         ci_every_pr "$f" "$g_on_inline" "$g_on_keys" "$g_pr_filtered"
         break
       fi
@@ -2629,6 +2633,8 @@ step_0_8_0_driver_crew() {
       done
     fi
   fi
+
+  step_0_8_0_release_trigger
 
   # The new caller, from the crew stub.
   local stub_crew
@@ -2709,23 +2715,59 @@ step_0_8_0_driver_crew() {
 # GitHub's defaults) skips some, and a required check that never posts blocks
 # them forever. An inline `on:` carries a filter only as a flow mapping,
 # which is refused too.
-ci_every_pr() {
+ci_every_pr() { # FILE ON_INLINE ON_KEYS PR_FILTERED [BRANCHES_ONLY BRANCHES]
+  if [ "$ci_mode" = soft ]; then
+    ci_every_pr_soft "$@"
+    return
+  fi
   if [ "$4" = 1 ] || grep -qE 'pull_request[ ]*:[ ]*[^ ,}]' <<<"$2"; then
-    step_refuse "$head" \
+    ci_fail \
       "  $1's pull_request trigger carries a filter (paths, branches or" \
       "  types), so some PRs would never post the required refs-not-closing" \
-      "  check. Fold the guard in by hand where every PR runs it."
+      "  check. Fold the guard in by hand where every PR runs it." || return 1
   fi
   if ! grep -qE '(^|[^A-Za-z_])pull_request([^A-Za-z_]|$)' <<<"$2" &&
     [[ "$3" != *" pull_request "* ]]; then
-    step_refuse "$head" \
+    ci_fail \
       "  $1 is not triggered on pull_request, so the required refs-not-closing" \
-      "  check would never post on a PR. Fold the guard in by hand."
+      "  check would never post on a PR. Fold the guard in by hand." || return 1
   fi
 }
 
-# ci_shape FILE — on_inline, on_keys, jobs_line, jobs_rest, job_ind, job_ids
-# and pr_filtered, tab-separated, "-" for an empty field.
+# ci_every_pr_soft — ci_every_pr for release-trigger, which is not a required
+# check: it must run on every PR that can carry a release merge, so a filter
+# that is only `branches:` admitting the default branch is enough. The
+# default branch is read from origin/HEAD; where the clone does not record
+# one, no branches filter is trusted and the plan says to add it by hand.
+ci_every_pr_soft() {
+  local def
+  if [ "$4" = 1 ] || grep -qE 'pull_request[ ]*:[ ]*[^ ,}]' <<<"$2"; then
+    def="$(default_branch)"
+    if [ "${5:-0}" != 1 ]; then
+      ci_fail "$1's pull_request trigger carries a paths or types filter, so it" \
+        "may skip a release PR. release-trigger is not a required check: add it" \
+        "by hand where every PR to the default branch runs." || return 1
+    elif [ -z "$def" ]; then
+      ci_fail "$1's pull_request trigger carries a branches filter, and this clone" \
+        "records no default branch (no origin/HEAD) to check it against." \
+        "release-trigger is not a required check: add it by hand where every PR" \
+        "to the default branch runs." || return 1
+    elif [[ ",${6:-}," != *",$def,"* ]]; then
+      ci_fail "$1's pull_request trigger carries a branches filter that leaves out" \
+        "the default branch, $def. release-trigger is not a required check: add" \
+        "it by hand where every PR to the default branch runs." || return 1
+    fi
+  fi
+  if ! grep -qE '(^|[^A-Za-z_])pull_request([^A-Za-z_]|$)' <<<"$2" &&
+    [[ "$3" != *" pull_request "* ]]; then
+    ci_fail "$1 is not triggered on pull_request. release-trigger is not a" \
+      "required check: add it by hand where every PR to the default branch runs." || return 1
+  fi
+}
+
+# ci_shape FILE — on_inline, on_keys, jobs_line, jobs_rest, job_ind, job_ids,
+# pr_filtered, pr_branches_only (the one filter is an inline `branches:`)
+# and that branch list, tab-separated, "-" for an empty field.
 ci_shape() {
   yaml_uncomment <"$1" | awk '
     function indent(s) { match(s, /^ */); return RLENGTH }
@@ -2744,11 +2786,14 @@ ci_shape() {
         k = substr($0, on_ind + 1); sub(/:.*$/, "", k); on_keys = on_keys " " k " "
         cur = k
         r = substr($0, on_ind + 1); sub(/^[^:]*:[ \t]*/, "", r)
-        if (k == "pull_request" && r != "" && r != "{}" && r != "null" && r != "~") pr_filtered = 1
+        if (k == "pull_request" && r != "" && r != "{}" && r != "null" && r != "~") { pr_filtered = 1; other_filter = 1 }
       } else if (cur == "pull_request") {
         # The default types, written out, filter nothing.
         t = $0; sub(/^ */, "", t)
-        if (t ~ /^types:[ \t]*\[.*\]$/) {
+        if (t ~ /^branches:[ \t]*\[.*\]$/) {
+          b = t; sub(/^branches:[ \t]*\[/, "", b); sub(/\][ \t]*$/, "", b); gsub(/[ \t"\047]/, "", b)
+          branches = b; pr_filtered = 1; saw_branches = 1
+        } else if (t ~ /^types:[ \t]*\[.*\]$/) {
           sub(/^types:[ \t]*\[/, "", t); sub(/\][ \t]*$/, "", t); gsub(/[ \t"\047]/, "", t)
           # All three, each once: [opened, opened, opened] never runs on a push.
           n = split(t, ty, ","); okt = (n == 3); split("", seen_t); distinct = 0
@@ -2757,8 +2802,8 @@ ci_shape() {
             if (!(ty[x] in seen_t)) { seen_t[ty[x]] = 1; distinct++ }
           }
           if (distinct != 3) okt = 0
-          if (!okt) pr_filtered = 1
-        } else pr_filtered = 1
+          if (!okt) { pr_filtered = 1; other_filter = 1 }
+        } else { pr_filtered = 1; other_filter = 1 }
       }
       next
     }
@@ -2768,55 +2813,150 @@ ci_shape() {
       next
     }
     END {
-      printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", on_inline == "" ? "-" : on_inline, on_keys == "" ? "-" : on_keys,
+      printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", on_inline == "" ? "-" : on_inline, on_keys == "" ? "-" : on_keys,
         jobs_line == "" ? "-" : jobs_line, jobs_rest == "" ? "-" : jobs_rest, job_ind + 0, job_ids == "" ? "-" : job_ids,
-        pr_filtered + 0
+        pr_filtered + 0, (saw_branches && !other_filter) ? 1 : 0, branches == "" ? "-" : branches
+    }
+  '
+}
+
+# step_0_8_0_release_trigger — the trigger audit's check, one release merge
+# and one release run, for every tree the rung leaves on driver=crew: a hand
+# dispatch left anywhere would start a second release run once the engine's
+# merge raises push, and actions/release-trigger is what catches one. It is
+# added to ci.yml unless a workflow that stays already runs it on pull_request
+# or push. Placing it never blocks the crossing — it is not a required check —
+# so a CI file it cannot be placed in is a plan line saying to add it by hand.
+# Then the CI file's queued ops, the guard's included, become its edit.
+step_0_8_0_release_trigger() {
+  local f rt_have="" g_on_inline g_on_keys
+  for f in "$GITHUB_DIR"/workflows/*.yml "$GITHUB_DIR"/workflows/*.yaml; do
+    [ -f "$f" ] || continue
+    ! is_deleted "$f" || continue
+    # A quoted `uses:` is the same step, though no pin pattern sees it.
+    yaml_uncomment <"$f" |
+      grep -qE "^[[:space:]]*(-[[:space:]]*)?uses:[[:space:]]*[\"']?heavy-duty/ceremony/actions/release-trigger@" ||
+      continue
+    IFS=$'\t' read -r g_on_inline g_on_keys _ <<<"$(ci_shape "$f")"
+    if grep -qE '(^|[^A-Za-z_])(pull_request|push)([^A-Za-z_]|$)' <<<"$g_on_inline" ||
+      [[ "$g_on_keys" == *" pull_request "* || "$g_on_keys" == *" push "* ]]; then
+      rt_have="$f"
+      break
+    fi
+  done
+  if [ -n "$rt_have" ]; then
+    ci_plan+=("    no release-trigger edit: $rt_have already runs actions/release-trigger")
+  else
+    step_0_8_0_release_trigger_into_ci
+  fi
+  if [ "${#ci_ops[@]}" -gt 0 ]; then
+    local ci_all=() m i
+    for i in "${!pin_files[@]}"; do
+      [ "${pin_files[$i]}" != "$ci_file" ] || ci_all+=("${pin_lines[$i]}	mask	")
+    done
+    for m in "${ci_ops[@]}"; do ci_all+=("$m"); done
+    step_edit_files+=("$ci_file")
+    step_edit_opsof[$ci_file]="$(printf '%s\n' "${ci_all[@]}")"
+  fi
+}
+
+# ci_fail LINE... — under ci_mode=strict a refusal; under soft, the reason
+# kept in ci_soft_why and a non-zero return, for the caller to plan around.
+ci_fail() {
+  if [ "$ci_mode" = soft ]; then
+    ci_soft_why="$(printf '%s\n' "$@" | sed 's/^ *//' | tr '\n' ' ' | sed 's/ $//')"
+    return 1
+  fi
+  step_refuse "$head" "$@"
+}
+
+# default_branch — the checkout's default branch, from origin/HEAD, or
+# nothing where the clone does not record one. Only the release-trigger
+# placement reads it, to accept a branches filter that admits it; an unknown
+# default accepts none (a guess of `main` would write the job behind
+# `branches: [main]` in a repository whose default is master).
+default_branch() {
+  local b
+  b="$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null || true)"
+  printf '%s\n' "${b#origin/}"
+}
+
+# ci_prepare WHAT — find and read the CI workflow a job is added to, once per
+# run; WHAT names the job for the refusal that finds no ci.yml. Reads and
+# sets the crew step's locals (bash's dynamic scope): ci_file, ci_last,
+# ci_job_ids, head.
+#
+# THE INSERTION IS AFTER THE LAST LINE OF `jobs:`, and every read it rests
+# on is anchored: one CI file, run on every pull request (unfiltered — the
+# jobs added are checks a PR must always post), with a `jobs:` block mapping
+# whose job ids sit two spaces in, as the guide's snippets do.
+ci_prepare() {
+  [ -z "$ci_last" ] || return 0
+  local c shape on_inline on_keys jobs_line jobs_rest job_ind pr_filtered
+  for c in "$GITHUB_DIR/workflows/ci.yml" "$GITHUB_DIR/workflows/ci.yaml"; do
+    [ -e "$c" ] || continue
+    [ -z "$ci_file" ] || { ci_fail \
+      "  Both $ci_file and $c exist; which one is CI is this tree's owner's call." || return 1; }
+    ci_file="$c"
+  done
+  [ -n "$ci_file" ] || { ci_fail \
+    "  The driver=crew move adds $1 to CI, but there is no" \
+    "  $GITHUB_DIR/workflows/ci.yml to add it to. Add the guide's job to your" \
+    "  CI workflow by hand." || return 1; }
+  [ ! -L "$ci_file" ] || { ci_fail \
+    "  $ci_file is a symlink, and the step would write a job through it." || return 1; }
+  ! grep -q $'\r' "$ci_file" || { ci_fail \
+    "  $ci_file has carriage returns (CRLF line endings); the added job's lines" \
+    "  would not match them." || return 1; }
+  local pr_branches_only pr_branches
+  shape="$(ci_shape "$ci_file")"
+  IFS=$'\t' read -r on_inline on_keys jobs_line jobs_rest job_ind ci_job_ids pr_filtered pr_branches_only pr_branches <<<"$shape"
+  ci_every_pr "$ci_file" "$on_inline" "$on_keys" "$pr_filtered" "$pr_branches_only" "$pr_branches" || return 1
+  if [ "$jobs_line" = "-" ] || [ "$jobs_rest" != "-" ] || [ "$job_ind" != 2 ]; then
+    ci_fail \
+      "  $ci_file has no \`jobs:\` block mapping whose job ids sit exactly two" \
+      "  spaces in. The guide's jobs are written at that indent, so the step" \
+      "  adds them only to a file indented the same way; add them by hand." || return 1
+  fi
+  ci_last="$(block_body "$ci_file" "$jobs_line" | awk -F '\t' '$2 ~ /[^ \t]/ { n = $1 } END { print n }')"
+}
+
+# ci_add_block BLOCK — queue BLOCK's lines after the last line of `jobs:`.
+ci_add_block() {
+  local l
+  while IFS= read -r l; do
+    ci_ops+=("$ci_last	ins	$l")
+  done <<<"$1"
+}
+
+# ci_snippet_block SNIPPET — SNIPPET at the crossed tag, its runs-on swapped
+# for $scratch/ci-runson and its permissions block for $scratch/ci-perm where
+# those are non-empty.
+ci_snippet_block() {
+  printf '%s\n' "$1" | awk -v tag="$first_crossed" -v d="$scratch" '
+    function emit(p,    l) { while ((getline l < p) > 0) print l; close(p) }
+    function has(p,    l, any) { any = ((getline l < p) > 0); close(p); return any }
+    {
+      line = $0
+      gsub(/@<pinned-tag>/, "@" tag, line)
+      if (inperm && line ~ /^      /) next
+      inperm = 0
+      if (line ~ /^    runs-on:/ && has(d "/ci-runson")) { emit(d "/ci-runson"); next }
+      if (line ~ /^    permissions:/ && has(d "/ci-perm")) { print line; emit(d "/ci-perm"); inperm = 1; next }
+      print line
     }
   '
 }
 
 # step_0_8_0_guard_into_ci — plan the guide's CI guard job into ci.yml, with
-# the housekeeping guard's runs-on and grant. Reads and sets the caller's
-# locals (bash's dynamic scope): guard_runson, guard_perm, ci_file, ci_plan,
-# head.
-#
-# THE INSERTION IS ONE BLOCK AFTER THE LAST LINE OF `jobs:`, and every read it
-# rests on is anchored: one CI file, triggered on pull_request (CI's
-# pull_request runs carry the read-only token the guard needs and no more),
-# with a `jobs:` block mapping whose job ids sit two spaces in, as the
-# snippet's do, and no job of its own already called refs-not-closing.
+# the housekeeping guard's runs-on and grant, and no job of the CI file's own
+# already called refs-not-closing.
 step_0_8_0_guard_into_ci() {
-  local c shape on_inline on_keys jobs_line jobs_rest job_ind job_ids last snip block ops=() i l
-  for c in "$GITHUB_DIR/workflows/ci.yml" "$GITHUB_DIR/workflows/ci.yaml"; do
-    [ -e "$c" ] || continue
-    [ -z "$ci_file" ] || step_refuse "$head" \
-      "  Both $ci_file and $c exist; which one is CI is this tree's owner's call."
-    ci_file="$c"
-  done
-  [ -n "$ci_file" ] || step_refuse "$head" \
-    "  This tree runs the refs guard in its housekeeping caller, and the" \
-    "  driver=crew caller has no PR trigger to run it on, so the guard moves" \
-    "  into CI — but there is no $GITHUB_DIR/workflows/ci.yml to fold it into." \
-    "  Add the guide's guard job to your CI workflow by hand."
-  [ ! -L "$ci_file" ] || step_refuse "$head" \
-    "  $ci_file is a symlink, and the step would write the guard job through it."
-  grep -q $'\r' "$ci_file" && step_refuse "$head" \
-    "  $ci_file has carriage returns (CRLF line endings); the guard job's lines" \
-    "  would not match them."
-  shape="$(ci_shape "$ci_file")"
-  local pr_filtered
-  IFS=$'\t' read -r on_inline on_keys jobs_line jobs_rest job_ind job_ids pr_filtered <<<"$shape"
-  ci_every_pr "$ci_file" "$on_inline" "$on_keys" "$pr_filtered"
-  if [ "$jobs_line" = "-" ] || [ "$jobs_rest" != "-" ] || [ "$job_ind" != 2 ]; then
-    step_refuse "$head" \
-      "  $ci_file has no \`jobs:\` block mapping whose job ids sit exactly two" \
-      "  spaces in. The guide's guard job is written at that indent, so the step" \
-      "  adds it only to a file indented the same way; add it by hand."
-  fi
-  [[ "$job_ids" != *" refs-not-closing "* ]] || step_refuse "$head" \
+  local snip
+  ci_prepare "the refs guard (the driver=crew caller has no PR trigger to run it on)"
+  [[ "$ci_job_ids" != *" refs-not-closing "* ]] || step_refuse "$head" \
     "  $ci_file already has a job called refs-not-closing that does not run the" \
     "  guard action, and two jobs cannot share the name."
-  last="$(block_body "$ci_file" "$jobs_line" | awk -F '\t' '$2 ~ /[^ \t]/ { n = $1 } END { print n }')"
   snip="$(fenced_block "$guide_file" '^\*\*The refs guard moves into CI\.\*\*')"
   case "$snip" in
     "  refs-not-closing:"*) ;;
@@ -2825,27 +2965,42 @@ step_0_8_0_guard_into_ci() {
   esac
   printf '%s\n' "$guard_runson" >"$scratch/ci-runson"
   printf '%s\n' "$guard_perm" >"$scratch/ci-perm"
-  block="$(printf '%s\n' "$snip" | awk -v tag="$first_crossed" -v d="$scratch" '
-    function emit(p,    l) { while ((getline l < p) > 0) print l; close(p) }
-    {
-      line = $0
-      gsub(/@<pinned-tag>/, "@" tag, line)
-      if (inperm && line ~ /^      /) next
-      inperm = 0
-      if (line ~ /^    runs-on:/) { emit(d "/ci-runson"); next }
-      if (line ~ /^    permissions:/) { print line; emit(d "/ci-perm"); inperm = 1; next }
-      print line
-    }
-  ')"
-  for i in "${!pin_files[@]}"; do
-    [ "${pin_files[$i]}" != "$ci_file" ] || ops+=("${pin_lines[$i]}	mask	")
-  done
-  while IFS= read -r l; do
-    ops+=("$last	ins	$l")
-  done <<<"$block"
-  step_edit_files+=("$ci_file")
-  step_edit_opsof[$ci_file]="$(printf '%s\n' "${ops[@]}")"
-  ci_plan+=("    $ci_file — add the guide's refs-not-closing job after line $last, on pull_request, with the guard job's runs-on and permissions")
+  ci_add_block "$(ci_snippet_block "$snip")"
+  ci_plan+=("    $ci_file — add the guide's refs-not-closing job after line $ci_last, on pull_request, with the guard job's runs-on and permissions")
+}
+
+# step_0_8_0_release_trigger_into_ci — plan the guide's release-trigger job
+# into ci.yml, ON THE GUIDE'S RUNNER, ubuntu-latest, and never the guard's
+# lane: the action reads the workflows with mikefarah's yq v4, which GitHub's
+# runners carry and a self-hosted lane need not. Placement is soft: where the
+# CI file cannot take the job, the plan says to add it by hand instead.
+step_0_8_0_release_trigger_into_ci() {
+  local snip why=""
+  snip="$(fenced_block "$guide_file" '^Where no CI job checks out the tree for it, give it a job of its own')"
+  case "$snip" in
+    "  release-trigger:"*) ;;
+    *) die "$SELF: $GUIDE_NAME at $first_crossed has no CI release-trigger job where" \
+      "  the guide promises one. Nothing was written." ;;
+  esac
+  ci_mode=soft
+  if ! ci_prepare "actions/release-trigger (one release merge, one release run)"; then
+    why="$ci_soft_why"
+  elif [[ "$ci_job_ids" == *" release-trigger "* ]]; then
+    why="$ci_file already has a job called release-trigger that does not run the action."
+  fi
+  ci_mode=strict
+  if [ -n "$why" ]; then
+    ci_plan+=(
+      "    no release-trigger edit: $why"
+      "      Add the release-trigger job by hand, from $GUIDE_NAME § \"The trigger audit:"
+      "      one release merge, one release run\"."
+    )
+    return 0
+  fi
+  : >"$scratch/ci-runson"
+  : >"$scratch/ci-perm"
+  ci_add_block "$(ci_snippet_block "$snip")"
+  ci_plan+=("    $ci_file — add the guide's release-trigger job after line $ci_last, on runs-on: ubuntu-latest, the guide's (the action needs mikefarah yq v4, which GitHub's runners carry)")
 }
 
 # flow_scalar VALUE — VALUE encoded so it can be written INSIDE a single-line

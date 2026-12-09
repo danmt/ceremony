@@ -120,6 +120,9 @@ MD
     # shellcheck disable=SC2016 # the program runs in the nested shell or awk, not here
     printf '```\n\n**The refs guard moves into CI.** With no PR trigger left:\n\n```yaml\n'
     guide_block '^\*\*The refs guard moves into CI\.\*\*'
+    # shellcheck disable=SC2016 # the program runs in the nested shell or awk, not here
+    printf '```\n\nWhere no CI job checks out the tree for it, give it a job of its own:\n\n```yaml\n'
+    guide_block '^Where no CI job checks out the tree for it, give it a job of its own'
     printf '```\n'
   } >"$1/docs/CONSUMERS.md"
 }
@@ -1741,7 +1744,7 @@ check "the driver=crew crossing completes" 0 \
   "0.7.14 -> 0.8.0 done, including the applied step for 0.8.0" replay_run "$CREW_RUN"
 check "the run says it replaced the caller" 0 \
   "replaced .github/workflows/housekeeping.yml at @0.8.0" replay_run "$CREW_RUN"
-check "every ref is at 0.8.0: release, ci's two, the sweep" 0 "4 0.8.0" refs crew
+check "every ref is at 0.8.0: release, ci's three, the sweep" 0 "5 0.8.0" refs crew
 check "the caller keeps the sweep alone" 0 "sweep " crew_jobs crew
 check_absent "...with no PR trigger" 0 "pull_request" crew_hk crew
 check "...no issue trigger and no schedule: the dispatch is its one trigger" 0 \
@@ -1781,6 +1784,20 @@ check "ci.yml gains the guard job, with the old guard's lane and grant" 0 \
       pull-requests: read
     steps:
       - uses: heavy-duty/ceremony/actions/refs-not-closing@0.8.0" crew_ci crew
+# The guard rode a self-hosted lane; release-trigger needs yq v4, which only
+# GitHub's runners are sure to carry, so it takes ubuntu-latest regardless.
+check "ci.yml gains the release-trigger job after the guard, on ubuntu-latest, not the guard's self-hosted lane" 0 \
+  "      - uses: heavy-duty/ceremony/actions/refs-not-closing@0.8.0
+  release-trigger:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: heavy-duty/ceremony/actions/release-trigger@0.8.0" crew_ci crew
+check "the plan names the release-trigger job" 0 \
+  ".github/workflows/ci.yml — add the guide's release-trigger job after line 7, on runs-on: ubuntu-latest, the guide's (the action needs mikefarah yq v4" \
+  replay_run "$CREW_RUN"
 if command -v actionlint >/dev/null 2>&1; then
   # shellcheck disable=SC2016 # the program runs in the nested shell or awk, not here
   check "the written caller and CI pass actionlint" 0 "" \
@@ -1838,21 +1855,41 @@ check "the second run moves the caller to the crew layout" 0 \
   "0.7.14 -> 0.8.0 done, including the applied step for 0.8.0" \
   in_consumer crew-climb --fix --source "$SRC" 0.8.0
 check "...ending in the crew layout" 0 "sweep " crew_jobs crew-climb
-check "...with every ref at 0.8.0: release, ci's three, the sweep" 0 "5 0.8.0" refs crew-climb
+check "...with every ref at 0.8.0: release, ci's four, the sweep" 0 "6 0.8.0" refs crew-climb
 
 # A caller already in the crew shape is not moved again.
 crew_consumer crew-done
 sed 's/@0\.8\.0/@0.7.14/' "$TMP/crew/.github/workflows/housekeeping.yml" \
   >"$TMP/crew-done/.github/workflows/housekeeping.yml"
 cp "$TMP/crew-done/.github/workflows/housekeeping.yml" "$TMP/crew-done-hk-before"
-check "a caller already in the crew shape is asked for nothing" 0 \
-  "no edit to this tree: .github/workflows/housekeeping.yml is already a driver=crew caller" \
+check "a caller already in the crew shape is not moved again" 0 \
+  "no caller edit: .github/workflows/housekeeping.yml is already a driver=crew caller" \
+  in_consumer crew-done --check --source "$SRC" 0.8.0
+check "...but it still gets the release-trigger job" 0 \
+  ".github/workflows/ci.yml — add the guide's release-trigger job after line 8" \
   in_consumer crew-done --check --source "$SRC" 0.8.0
 capture_run "$TMP/crew-done-run" in_consumer crew-done --fix --source "$SRC" 0.8.0
 check "...and its crossing completes" 0 "0.7.14 -> 0.8.0 done" replay_run "$TMP/crew-done-run"
 # shellcheck disable=SC2016 # the program runs in the nested shell or awk, not here
 check "...moving only its ref" 0 "" \
   bash -c 'diff <(sed "s/@0.7.14/@0.8.0/" "$1") "$2"' _ "$TMP/crew-done-hk-before" "$TMP/crew-done/.github/workflows/housekeeping.yml"
+check "...and ci.yml carries the release-trigger job" 0 \
+  "  release-trigger:
+    runs-on: ubuntu-latest" crew_ci crew-done
+
+# A driver=crew tree with no housekeeping caller at all still gets it.
+hk_consumer crew-nocaller
+rm "$TMP/crew-nocaller/.github/workflows/"{labels,labels-sweep,ci-rerun,refs-guard}.yml
+sed -i 's/@0\.7\.13/@0.7.14/' "$TMP/crew-nocaller/.github/workflows/"*.yml
+printf 'triage-actors=alice\ndriver=crew\n' >"$TMP/crew-nocaller/.github/labels.conf"
+check "a driver=crew tree with no caller plans no caller edit" 0 \
+  "no caller edit: the tree names driver=crew but carries no housekeeping" \
+  in_consumer crew-nocaller --check --source "$SRC" 0.8.0
+capture_run "$TMP/crew-nocaller-run" in_consumer crew-nocaller --fix --source "$SRC" 0.8.0
+check "...and its crossing completes" 0 "0.7.14 -> 0.8.0 done" replay_run "$TMP/crew-nocaller-run"
+check "...with the release-trigger job in ci.yml" 0 \
+  "  release-trigger:
+    runs-on: ubuntu-latest" crew_ci crew-nocaller
 
 # driver=actions, written out: the caller stays as it is.
 crew_consumer crew-actions
@@ -1920,6 +1957,196 @@ check "the sweep keeps its pr_workflow_graded" 0 \
   "      runner: \${{ vars.LANE_TRUSTED || '[\"self-hosted\",\"trusted\"]' }}
       pr_workflow_graded: refs-not-closing" crew_hk crew-graded
 
+# release-trigger: added on the guide's runner when no guard moved, skipped
+# when a staying workflow already runs it, refused where it cannot be placed.
+crew_noguard() { # <name> — crew_consumer whose tree never had a refs guard caller
+  hk_consumer "$1"
+  rm "$TMP/$1/.github/workflows/refs-guard.yml"
+  in_consumer "$1" --fix --source "$SRC" 0.7.14 >/dev/null 2>&1 ||
+    echo "FAIL: fixture $1 — the 0.7.14 rung did not run"
+  printf 'triage-actors=alice\ndriver=crew\n' >"$TMP/$1/.github/labels.conf"
+}
+origin_head() { # <name> <branch> — make the tree a clone whose origin/HEAD names <branch>
+  git -C "$TMP/$1" init -q &&
+    git -C "$TMP/$1" symbolic-ref refs/remotes/origin/HEAD "refs/remotes/origin/$2"
+}
+crew_noguard crew-rtonly
+check "with no guard to carry, release-trigger takes the guide's runner too, and says so" 0 \
+  "add the guide's release-trigger job after line 8, on runs-on: ubuntu-latest, the guide's" \
+  in_consumer crew-rtonly --check --source "$SRC" 0.8.0
+capture_run "$TMP/crew-rtonly-run" in_consumer crew-rtonly --fix --source "$SRC" 0.8.0
+check "...and the crossing completes" 0 "0.7.14 -> 0.8.0 done" replay_run "$TMP/crew-rtonly-run"
+check "...writing the guide's job verbatim at the tag" 0 \
+  "      - uses: heavy-duty/ceremony/actions/refs-not-closing@0.8.0
+  release-trigger:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: heavy-duty/ceremony/actions/release-trigger@0.8.0" crew_ci crew-rtonly
+if command -v actionlint >/dev/null 2>&1; then
+  # shellcheck disable=SC2016 # the program runs in the nested shell or awk, not here
+  check "...and ci.yml passes actionlint" 0 "" \
+    bash -c 'cd "$1" && actionlint .github/workflows/ci.yml' _ "$TMP/crew-rtonly"
+fi
+
+crew_noguard crew-rthave
+sed -i 's|^      - uses: heavy-duty/ceremony/actions/refs-not-closing@0.7.14$|&\n      - uses: heavy-duty/ceremony/actions/release-trigger@0.7.14|' \
+  "$TMP/crew-rthave/.github/workflows/ci.yml"
+check "a staying workflow that runs release-trigger gets no second one" 0 \
+  "no release-trigger edit: .github/workflows/ci.yml already runs actions/release-trigger" \
+  in_consumer crew-rthave --check --source "$SRC" 0.8.0
+check_absent "...and the plan adds no release-trigger job" 0 "add the guide's release-trigger job" \
+  in_consumer crew-rthave --check --source "$SRC" 0.8.0
+
+# Placement never blocks the crossing: release-trigger is not a required
+# check, so a CI file it cannot go into is a plan line, not a refusal.
+rt_by_hand() { # <desc> <fixture> <reason substring>
+  check "$1 — the plan says to add it by hand" 0 "$3" \
+    in_consumer "$2" --check --source "$SRC" 0.8.0
+  check "$1 — ...naming the guide section" 0 \
+    "Add the release-trigger job by hand, from docs/CONSUMERS.md § \"The trigger audit:" \
+    in_consumer "$2" --check --source "$SRC" 0.8.0
+  capture_run "$TMP/$2-run" in_consumer "$2" --fix --source "$SRC" 0.8.0
+  check "$1 — ...and the crossing completes" 0 "0.7.14 -> 0.8.0 done" replay_run "$TMP/$2-run"
+  # shellcheck disable=SC2016 # the program runs in the nested shell or awk, not here
+  check_absent "$1 — ...writing no release-trigger job" 0 "release-trigger:" \
+    bash -c 'cat "$1" 2>/dev/null || true' _ "$TMP/$2/.github/workflows/ci.yml"
+}
+crew_noguard crew-rtjob
+sed -i 's/^  guards:$/  release-trigger:/' "$TMP/crew-rtjob/.github/workflows/ci.yml"
+cp "$TMP/crew-rtjob/.github/workflows/ci.yml" "$TMP/crew-rtjob-ci-before"
+check "a CI job already named release-trigger is a plan line, not a refusal" 0 \
+  "no release-trigger edit: .github/workflows/ci.yml already has a job called release-trigger that does not run the action." \
+  in_consumer crew-rtjob --check --source "$SRC" 0.8.0
+capture_run "$TMP/crew-rtjob-run" in_consumer crew-rtjob --fix --source "$SRC" 0.8.0
+check "...and the crossing completes" 0 "0.7.14 -> 0.8.0 done" replay_run "$TMP/crew-rtjob-run"
+# shellcheck disable=SC2016 # the program runs in the nested shell or awk, not here
+check "...moving only ci.yml's refs" 0 "" \
+  bash -c 'diff <(sed "s/@0.7.14/@0.8.0/" "$1") "$2"' _ "$TMP/crew-rtjob-ci-before" "$TMP/crew-rtjob/.github/workflows/ci.yml"
+
+crew_noguard crew-rtnoci
+rm "$TMP/crew-rtnoci/.github/workflows/ci.yml"
+rt_by_hand "release-trigger with no ci.yml" crew-rtnoci \
+  "there is no .github/workflows/ci.yml to add it to"
+
+crew_noguard crew-rtdevelop
+origin_head crew-rtdevelop main
+sed -i 's/^on: \[pull_request\]$/on:\n  pull_request:\n    branches: [develop]/' "$TMP/crew-rtdevelop/.github/workflows/ci.yml"
+rt_by_hand "release-trigger into a ci.yml filtered away from the default branch" crew-rtdevelop \
+  "no release-trigger edit: .github/workflows/ci.yml's pull_request trigger carries a branches filter that leaves out the default branch, main. release-trigger is not a required check: add it by hand where every PR to the default branch runs."
+check_absent "...and none of the guard's wording" 0 "refs-not-closing check" \
+  in_consumer crew-rtdevelop --check --source "$SRC" 0.8.0
+
+crew_noguard crew-rtpush
+sed -i 's/^on: \[pull_request\]$/on: [push]/' "$TMP/crew-rtpush/.github/workflows/ci.yml"
+rt_by_hand "release-trigger into a ci.yml not triggered on pull_request" crew-rtpush \
+  "no release-trigger edit: .github/workflows/ci.yml is not triggered on pull_request. release-trigger is not a required check: add it by hand where every PR to the default branch runs."
+check_absent "...and none of the guard's wording" 0 "Fold the guard in" \
+  in_consumer crew-rtpush --check --source "$SRC" 0.8.0
+
+# The default branch is read, never guessed: with no origin/HEAD a
+# branches: [main] filter may hide a master-default repository's PRs.
+crew_noguard crew-rtnohead
+sed -i 's/^on: \[pull_request\]$/on:\n  pull_request:\n    branches: [main]/' "$TMP/crew-rtnohead/.github/workflows/ci.yml"
+rt_by_hand "release-trigger behind a branches filter with no origin/HEAD" crew-rtnohead \
+  "carries a branches filter, and this clone records no default branch (no origin/HEAD) to check it against."
+crew_noguard crew-rtmaster
+origin_head crew-rtmaster master
+sed -i 's/^on: \[pull_request\]$/on:\n  pull_request:\n    branches: [main]/' "$TMP/crew-rtmaster/.github/workflows/ci.yml"
+rt_by_hand "release-trigger behind branches: [main] in a master-default clone" crew-rtmaster \
+  "leaves out the default branch, master."
+
+# branches: naming the default is enough only on its own: paths:, a
+# non-default types: or a flow mapping beside it may skip a release PR.
+crew_noguard crew-rtpaths
+origin_head crew-rtpaths main
+sed -i 's/^on: \[pull_request\]$/on:\n  pull_request:\n    branches: [main]\n    paths:\n      - src\/**/' "$TMP/crew-rtpaths/.github/workflows/ci.yml"
+rt_by_hand "release-trigger behind branches: [main] plus paths:" crew-rtpaths \
+  "pull_request trigger carries a paths or types filter, so it may skip a release PR."
+crew_noguard crew-rttypes
+origin_head crew-rttypes main
+sed -i 's/^on: \[pull_request\]$/on:\n  pull_request:\n    types: [labeled]\n    branches: [main]/' "$TMP/crew-rttypes/.github/workflows/ci.yml"
+rt_by_hand "release-trigger behind branches: [main] plus types: [labeled]" crew-rttypes \
+  "pull_request trigger carries a paths or types filter, so it may skip a release PR."
+crew_noguard crew-rtflow
+origin_head crew-rtflow main
+sed -i 's/^on: \[pull_request\]$/on:\n  pull_request: { branches: [main] }/' "$TMP/crew-rtflow/.github/workflows/ci.yml"
+rt_by_hand "release-trigger behind a flow-mapping pull_request filter" crew-rtflow \
+  "pull_request trigger carries a paths or types filter, so it may skip a release PR."
+
+crew_noguard crew-rtindent
+cat >"$TMP/crew-rtindent/.github/workflows/ci.yml" <<'CI'
+name: ci
+on: [pull_request]
+jobs:
+    guards:
+      runs-on: ubuntu-latest
+      steps:
+        - uses: heavy-duty/ceremony/actions/docs-sync@0.7.14
+CI
+rt_by_hand "release-trigger into a ci.yml indented four spaces" crew-rtindent \
+  "whose job ids sit exactly two spaces in"
+
+# A branches filter admitting the default branch covers every PR a release
+# merge can come from, so release-trigger goes in.
+crew_noguard crew-rtfilter
+origin_head crew-rtfilter main
+sed -i 's/^on: \[pull_request\]$/on:\n  pull_request:\n    branches: [main]/' "$TMP/crew-rtfilter/.github/workflows/ci.yml"
+check "release-trigger goes into a ci.yml filtered to the default branch" 0 \
+  ".github/workflows/ci.yml — add the guide's release-trigger job" \
+  in_consumer crew-rtfilter --check --source "$SRC" 0.8.0
+
+# Present only where it runs: a workflow dispatched by hand is not CI.
+crew_noguard crew-rtdispatch
+cat >"$TMP/crew-rtdispatch/.github/workflows/audit.yml" <<'CI'
+name: audit
+on: [workflow_dispatch]
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: heavy-duty/ceremony/actions/release-trigger@0.7.14
+CI
+check "release-trigger in a dispatch-only workflow does not count" 0 \
+  ".github/workflows/ci.yml — add the guide's release-trigger job" \
+  in_consumer crew-rtdispatch --check --source "$SRC" 0.8.0
+
+# A quoted uses: is the same step.
+crew_noguard crew-rtquoted
+sed -i 's|^      - uses: heavy-duty/ceremony/actions/refs-not-closing@0.7.14$|&\n      - uses: "heavy-duty/ceremony/actions/release-trigger@0.7.14"|' \
+  "$TMP/crew-rtquoted/.github/workflows/ci.yml"
+check "a quoted release-trigger uses: counts as present" 0 \
+  "no release-trigger edit: .github/workflows/ci.yml already runs actions/release-trigger" \
+  in_consumer crew-rtquoted --check --source "$SRC" 0.8.0
+
+# A push-only workflow runs it on the release merge itself: present.
+crew_noguard crew-rtpushwf
+cat >"$TMP/crew-rtpushwf/.github/workflows/audit.yml" <<'CI'
+name: audit
+on:
+  push:
+    branches: [main]
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: heavy-duty/ceremony/actions/release-trigger@0.7.14
+CI
+check "release-trigger in a push-only workflow counts as present" 0 \
+  "no release-trigger edit: .github/workflows/audit.yml already runs actions/release-trigger" \
+  in_consumer crew-rtpushwf --check --source "$SRC" 0.8.0
+
+# The guard stays strict: a branches filter naming the default branch still
+# skips PRs to other branches, and a required check must post on every PR.
+crew_consumer crew-guardfilter
+origin_head crew-guardfilter main
+sed -i '/actions\/refs-not-closing@/d' "$TMP/crew-guardfilter/.github/workflows/ci.yml"
+sed -i 's/^on: \[pull_request\]$/on:\n  pull_request:\n    branches: [main]/' "$TMP/crew-guardfilter/.github/workflows/ci.yml"
+crew_refuses "the guard move into a ci.yml filtered to the default branch is a refusal" \
+  "pull_request trigger carries a filter (paths, branches or" crew-guardfilter
+
 # --- the driver=crew refusals: one change each, and the tree byte-identical --
 crew_consumer crew-bogus
 printf 'triage-actors=alice\ndriver=crews\n' >"$TMP/crew-bogus/.github/labels.conf"
@@ -1965,7 +2192,8 @@ crew_refuses "both caller layouts at once is a refusal" \
 crew_consumer crew-noci
 rm "$TMP/crew-noci/.github/workflows/ci.yml"
 crew_refuses "a guard with no ci.yml to move into is a refusal" \
-  "there is no .github/workflows/ci.yml to fold it into" crew-noci
+  "there is no
+  .github/workflows/ci.yml to add it to" crew-noci
 
 crew_consumer crew-push
 sed -i '/actions\/refs-not-closing@/d; s/^on: \[pull_request\]$/on: [push]/' "$TMP/crew-push/.github/workflows/ci.yml"
