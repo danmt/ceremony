@@ -2381,6 +2381,11 @@ step_0_8_0_driver_crew() {
   esac
   printf '%s\n' "$stub_hk" >"$scratch/hk-stub.yml"
   stub_recs="$(hk_read "$scratch/hk-stub.yml" jobperm)"
+  # A flow `on:` (`on: [a, b]`) carries its triggers on the key's own line,
+  # where no ON record reads them; the step reads the block form only.
+  [ -z "$(awk -F '\t' '$1 == "TOP" && $2 == "on" { print $3 }' <<<"$recs")" ] || step_refuse "$head" \
+    "  $from writes its \`on:\` on one line. The step reads the stub's block" \
+    "  form only, so it cannot tell which triggers it would drop."
   while IFS= read -r on_key; do
     case "$on_key" in
       "  pull_request_target:"* | "  issues:"* | "  schedule:"* | "  workflow_dispatch:"*) ;;
@@ -2391,12 +2396,24 @@ step_0_8_0_driver_crew() {
         "  where yours goes is this tree's owner's call." ;;
     esac
   done < <(hk_field "$recs" ON | grep '^  [^ ]' || true)
-  while IFS=$'\037' read -r jv j; do
+  # The dispatch's inputs are the stub's bootstrap and nothing else: the crew
+  # stub's dispatch replaces them, and an input of your own would vanish.
+  local dispatch_block
+  dispatch_block='/^  workflow_dispatch:/ { on = 1; print; next } on && /^  [^ ]/ { exit } on'
+  [ "$(hk_field "$recs" ON | awk "$dispatch_block")" = "$(hk_field "$stub_recs" ON | awk "$dispatch_block")" ] ||
+    step_refuse "$head" \
+      "  $from's \`workflow_dispatch:\` is not the stub's, with its one bootstrap" \
+      "  input. The driver=crew caller dispatches with that input alone, so an" \
+      "  input of your own is yours to place."
+  # Every job's `if:`, a missing one included: a job with none runs on every
+  # event, which is a condition the stub does not state either.
+  for j in $(hk_field "$recs" JOB); do
+    jv="$(awk -F '\t' -v j="$j" '$1 == "JKEY" && $2 == "if" && $4 == j { print $3 }' <<<"$recs")"
     stub_if="$(awk -F '\t' -v j="$j" '$1 == "JKEY" && $2 == "if" && $4 == j { print $3 }' <<<"$stub_recs")"
     [ "$jv" = "$stub_if" ] || step_refuse "$head" \
-      "  $from's $j job runs \`if: $jv\`, not the stub's condition. The step" \
+      "  $from's $j job runs \`if: ${jv:-(none, so every event)}\`, not the stub's condition. The step" \
       "  drops or rewrites that job, and a condition of your own is yours to place."
-  done < <(awk -F '\t' '$1 == "JKEY" && $2 == "if" { printf "%s\037%s\n", $3, $4 }' <<<"$recs")
+  done
   local -A has=()
   for j in $jobs; do
     case "$j" in
@@ -2538,6 +2555,13 @@ step_0_8_0_driver_crew() {
       last_conf="$(awk 'END { print NR }' "$conf")"
       conf_ops+=("$last_conf	ins	$key=${moved[$key]}")
       conf_plan+=("      add $key=${moved[$key]} — the sweep's $key input, which ceremony-maintain reads here")
+    elif [ "$cur" != "${moved[$key]}" ] && [ "$key" = auto_merge_release ] &&
+      [ -n "$release_not_in_force" ]; then
+      step_refuse "$head" \
+        "  $conf says auto_merge_release=$cur. The sweep passes auto_merge_release:" \
+        "  $release_not_in_force but no release_workflow, so that mode was never in force: the" \
+        "  Actions sweep merged no release PR. Under the engine the line would start" \
+        "  merging them, which is this tree's owner's call to make by hand."
     elif [ "$cur" != "${moved[$key]}" ]; then
       step_refuse "$head" \
         "  $conf says $key=$cur and the sweep passes $key: ${moved[$key]}. Which" \
@@ -2582,11 +2606,14 @@ step_0_8_0_driver_crew() {
       j="$(awk -v n="${pin_lines[$i]}" '
         NR > n { exit }
         /^[^ #]/ { injobs = ($0 ~ /^jobs:/); job = ""; next }
-        injobs && /^  [^ #]/ { job = $0; sub(/^  /, "", job); sub(/:.*$/, "", job) }
+        injobs && /^  [^ #]/ { job = $0; sub(/^  /, "", job); sub(/:.*$/, "", job); gsub(/^["\047]|["\047]$/, "", job) }
         END { print job }
       ' "$f")"
       if [ "$j" = refs-not-closing ]; then
         ci_guard="$f"
+        local g_on_inline g_on_keys g_pr_filtered
+        IFS=$'\t' read -r g_on_inline g_on_keys _ _ _ _ g_pr_filtered < <(ci_shape "$f")
+        ci_every_pr "$f" "$g_on_inline" "$g_on_keys" "$g_pr_filtered"
         break
       fi
       guard_steps+=("$f${j:+ (job $j)}")
@@ -2673,6 +2700,74 @@ step_0_8_0_driver_crew() {
   fi
 }
 
+# ci_every_pr FILE ON_INLINE ON_KEYS PR_FILTERED — refuse unless FILE runs on
+# every pull request. The workflow carrying the required refs-not-closing
+# check, whether the step writes the job or finds it there, must post it on
+# every PR: a filtered pull_request (paths, branches, types other than
+# GitHub's defaults) skips some, and a required check that never posts blocks
+# them forever. An inline `on:` carries a filter only as a flow mapping,
+# which is refused too.
+ci_every_pr() {
+  if [ "$4" = 1 ] || grep -qE 'pull_request[ ]*:[ ]*[^ ,}]' <<<"$2"; then
+    step_refuse "$head" \
+      "  $1's pull_request trigger carries a filter (paths, branches or" \
+      "  types), so some PRs would never post the required refs-not-closing" \
+      "  check. Fold the guard in by hand where every PR runs it."
+  fi
+  if ! grep -qE '(^|[^A-Za-z_])pull_request([^A-Za-z_]|$)' <<<"$2" &&
+    [[ "$3" != *" pull_request "* ]]; then
+    step_refuse "$head" \
+      "  $1 is not triggered on pull_request, so the required refs-not-closing" \
+      "  check would never post on a PR. Fold the guard in by hand."
+  fi
+}
+
+# ci_shape FILE — on_inline, on_keys, jobs_line, jobs_rest, job_ind, job_ids
+# and pr_filtered, tab-separated, "-" for an empty field.
+ci_shape() {
+  yaml_uncomment <"$1" | awk '
+    function indent(s) { match(s, /^ */); return RLENGTH }
+    /^[ \t]*$/ { next }
+    /^[^ ]/ {
+      key = $0; sub(/:.*$/, "", key)
+      rest = $0; sub(/^[^:]*:[ \t]*/, "", rest)
+      sect = key
+      if (key == "on") on_inline = rest
+      if (key == "jobs") { jobs_line = NR; jobs_rest = rest }
+      next
+    }
+    sect == "on" {
+      if (on_ind == 0) on_ind = indent($0)
+      if (indent($0) == on_ind) {
+        k = substr($0, on_ind + 1); sub(/:.*$/, "", k); on_keys = on_keys " " k " "
+        cur = k
+        r = substr($0, on_ind + 1); sub(/^[^:]*:[ \t]*/, "", r)
+        if (k == "pull_request" && r != "" && r != "{}" && r != "null" && r != "~") pr_filtered = 1
+      } else if (cur == "pull_request") {
+        # The default types, written out, filter nothing.
+        t = $0; sub(/^ */, "", t)
+        if (t ~ /^types:[ \t]*\[.*\]$/) {
+          sub(/^types:[ \t]*\[/, "", t); sub(/\][ \t]*$/, "", t); gsub(/[ \t"\047]/, "", t)
+          n = split(t, ty, ","); okt = (n == 3)
+          for (x = 1; x <= n; x++) if (ty[x] != "opened" && ty[x] != "synchronize" && ty[x] != "reopened") okt = 0
+          if (!okt) pr_filtered = 1
+        } else pr_filtered = 1
+      }
+      next
+    }
+    sect == "jobs" {
+      if (job_ind == 0) job_ind = indent($0)
+      if (indent($0) == job_ind) { k = substr($0, job_ind + 1); sub(/:.*$/, "", k); gsub(/^["\047]|["\047]$/, "", k); job_ids = job_ids " " k " " }
+      next
+    }
+    END {
+      printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", on_inline == "" ? "-" : on_inline, on_keys == "" ? "-" : on_keys,
+        jobs_line == "" ? "-" : jobs_line, jobs_rest == "" ? "-" : jobs_rest, job_ind + 0, job_ids == "" ? "-" : job_ids,
+        pr_filtered + 0
+    }
+  '
+}
+
 # step_0_8_0_guard_into_ci — plan the guide's CI guard job into ci.yml, with
 # the housekeeping guard's runs-on and grant. Reads and sets the caller's
 # locals (bash's dynamic scope): guard_runson, guard_perm, ci_file, ci_plan,
@@ -2701,59 +2796,15 @@ step_0_8_0_guard_into_ci() {
   grep -q $'\r' "$ci_file" && step_refuse "$head" \
     "  $ci_file has carriage returns (CRLF line endings); the guard job's lines" \
     "  would not match them."
-  shape="$(yaml_uncomment <"$ci_file" | awk '
-    function indent(s) { match(s, /^ */); return RLENGTH }
-    /^[ \t]*$/ { next }
-    /^[^ ]/ {
-      key = $0; sub(/:.*$/, "", key)
-      rest = $0; sub(/^[^:]*:[ \t]*/, "", rest)
-      sect = key
-      if (key == "on") on_inline = rest
-      if (key == "jobs") { jobs_line = NR; jobs_rest = rest }
-      next
-    }
-    sect == "on" {
-      if (on_ind == 0) on_ind = indent($0)
-      if (indent($0) == on_ind) {
-        k = substr($0, on_ind + 1); sub(/:.*$/, "", k); on_keys = on_keys " " k " "
-        cur = k
-        r = substr($0, on_ind + 1); sub(/^[^:]*:[ \t]*/, "", r)
-        if (k == "pull_request" && r != "" && r != "{}" && r != "null" && r != "~") pr_filtered = 1
-      } else if (cur == "pull_request") pr_filtered = 1
-      next
-    }
-    sect == "jobs" {
-      if (job_ind == 0) job_ind = indent($0)
-      if (indent($0) == job_ind) { k = substr($0, job_ind + 1); sub(/:.*$/, "", k); job_ids = job_ids " " k " " }
-      next
-    }
-    END {
-      printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", on_inline == "" ? "-" : on_inline, on_keys == "" ? "-" : on_keys,
-        jobs_line == "" ? "-" : jobs_line, jobs_rest == "" ? "-" : jobs_rest, job_ind + 0, job_ids == "" ? "-" : job_ids,
-        pr_filtered + 0
-    }
-  ')"
+  shape="$(ci_shape "$ci_file")"
   local pr_filtered
   IFS=$'\t' read -r on_inline on_keys jobs_line jobs_rest job_ind job_ids pr_filtered <<<"$shape"
-  # A filtered pull_request (paths, branches, types) skips some PRs, and a
-  # required check that never posts blocks them forever. An inline `on:`
-  # cannot carry a filter except as a flow mapping, which is refused too.
-  if [ "$pr_filtered" = 1 ] || grep -qE 'pull_request[ ]*:[ ]*[^ ,}]' <<<"$on_inline"; then
-    step_refuse "$head" \
-      "  $ci_file's pull_request trigger carries a filter (paths, branches or" \
-      "  types), so some PRs would never post the required refs-not-closing" \
-      "  check. Fold the guard in by hand where every PR runs it."
-  fi
-  if ! grep -qE '(^|[^A-Za-z_])pull_request([^A-Za-z_]|$)' <<<"$on_inline" &&
-    [[ "$on_keys" != *" pull_request "* ]]; then
-    step_refuse "$head" \
-      "  $ci_file is not triggered on pull_request, where the guard runs with the" \
-      "  read-only token a fork PR gets. Fold the guard in by hand."
-  fi
+  ci_every_pr "$ci_file" "$on_inline" "$on_keys" "$pr_filtered"
   if [ "$jobs_line" = "-" ] || [ "$jobs_rest" != "-" ] || [ "$job_ind" != 2 ]; then
     step_refuse "$head" \
-      "  $ci_file has no \`jobs:\` block mapping with its job ids two spaces in, which" \
-      "  is where the step adds the guard job."
+      "  $ci_file has no \`jobs:\` block mapping whose job ids sit exactly two" \
+      "  spaces in. The guide's guard job is written at that indent, so the step" \
+      "  adds it only to a file indented the same way; add it by hand."
   fi
   [[ "$job_ids" != *" refs-not-closing "* ]] || step_refuse "$head" \
     "  $ci_file already has a job called refs-not-closing that does not run the" \

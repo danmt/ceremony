@@ -1323,12 +1323,13 @@ release PR, so no line is written and the plan says so. It adds the guard
 job above to `ci.yml` with the old guard job's `runs-on:` and grant, unless
 a workflow that stays already has a `refs-not-closing` job running the
 guard: a guard step inside another job posts that job's check, not the one
-branch protection requires. A tree still carrying the four callers from before
+branch protection requires. Either way, the workflow carrying that job must
+run on every pull request, with no filter on its `pull_request` trigger. A tree still carrying the four callers from before
 `0.7.14` is read too: they are merged first, as the `0.7.14` crossing
 merges them. A repository on `0.7.13` or earlier moves straight to `0.8.0`
 in one PR: run the command twice, once per rung (the first run stops at
 `0.7.14`), and commit both runs together. It refuses whatever it cannot
-place — a job, key, trigger, `if:` or sweep input of your own, a merge
+place — a job, key, trigger, `if:`, dispatch input or sweep input of your own, a merge
 mode written as an expression, a `labels.conf` merge line that disagrees
 with the sweep, a `ci.yml` that is missing, is not triggered on
 `pull_request`, filters that trigger (`paths:`, `branches:`, `types:`) or

@@ -1997,6 +1997,87 @@ sed -i '/actions\/refs-not-closing@/d; s/^on: \[pull_request\]$/on:\n  pull_requ
 crew_refuses "a filtered pull_request in ci.yml is a refusal" \
   "pull_request trigger carries a filter (paths, branches or" crew-prfilter
 
+crew_consumer crew-flowon
+awk '/^on:/ { print "on: [repository_dispatch, workflow_dispatch]"; skip = 1; next }
+     skip && /^[^ #]/ { skip = 0 } !skip' \
+  "$TMP/crew-flowon/.github/workflows/housekeeping.yml" >"$TMP/crew-flowon-hk"
+mv "$TMP/crew-flowon-hk" "$TMP/crew-flowon/.github/workflows/housekeeping.yml"
+crew_refuses "a flow on: is a refusal, whatever triggers it lists" \
+  "writes its \`on:\` on one line" crew-flowon
+
+crew_consumer crew-noif
+sed -i "/^    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'$/d" \
+  "$TMP/crew-noif/.github/workflows/housekeeping.yml"
+crew_refuses "a job with no if: at all is a refusal" \
+  "sweep job runs \`if: (none, so every event)\`, not the stub's condition" crew-noif
+
+crew_consumer crew-dryrun
+sed -i 's/^    inputs:$/    inputs:\n      dry_run:\n        type: boolean/' "$TMP/crew-dryrun/.github/workflows/housekeeping.yml"
+crew_refuses "a dispatch input of the consumer's own is a refusal" \
+  "\`workflow_dispatch:\` is not the stub's, with its one bootstrap" crew-dryrun
+
+crew_consumer crew-releaseconf
+sed -i 's/^      auto_merge: squash$/      auto_merge: squash\n      auto_merge_release: squash/' \
+  "$TMP/crew-releaseconf/.github/workflows/housekeeping.yml"
+printf 'auto_merge_release=squash\n' >>"$TMP/crew-releaseconf/.github/labels.conf"
+crew_refuses "a labels.conf release mode the sweep never put in force is a refusal" \
+  "no release_workflow, so that mode was never in force" crew-releaseconf
+
+# The workflow already holding the guard job must run it on every PR too.
+crew_consumer crew-guardpaths
+cat >"$TMP/crew-guardpaths/.github/workflows/ci.yml" <<'CI'
+name: ci
+on:
+  pull_request:
+    paths: [src/**]
+jobs:
+  refs-not-closing:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: heavy-duty/ceremony/actions/refs-not-closing@0.7.14
+CI
+crew_refuses "an existing guard job behind a paths filter is a refusal" \
+  ".github/workflows/ci.yml's pull_request trigger carries a filter" crew-guardpaths
+crew_consumer crew-guardpush
+cat >"$TMP/crew-guardpush/.github/workflows/ci.yml" <<'CI'
+name: ci
+on: [push]
+jobs:
+  refs-not-closing:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: heavy-duty/ceremony/actions/refs-not-closing@0.7.14
+CI
+crew_refuses "an existing guard job not run on pull_request is a refusal" \
+  ".github/workflows/ci.yml is not triggered on pull_request" crew-guardpush
+
+# A quoted job id is the same job.
+crew_consumer crew-quotedjob
+cat >"$TMP/crew-quotedjob/.github/workflows/ci.yml" <<'CI'
+name: ci
+on: [pull_request]
+jobs:
+  "refs-not-closing":
+    runs-on: ubuntu-latest
+    steps:
+      - uses: heavy-duty/ceremony/actions/refs-not-closing@0.7.14
+CI
+check "a quoted refs-not-closing job id is recognised as the guard job" 0 \
+  "no CI edit: .github/workflows/ci.yml already has a refs-not-closing job running the guard" \
+  in_consumer crew-quotedjob --check --source "$SRC" 0.8.0
+crew_consumer crew-quotedother
+sed -i "/actions\/refs-not-closing@/d; s/^  guards:$/  'refs-not-closing':/" "$TMP/crew-quotedother/.github/workflows/ci.yml"
+crew_refuses "a quoted refs-not-closing id on another job is a refusal, not a duplicate key" \
+  "already has a job called refs-not-closing that does not run the" crew-quotedother
+
+# GitHub's default types, written out, are not a filter.
+crew_consumer crew-prtypes
+sed -i '/actions\/refs-not-closing@/d; s/^on: \[pull_request\]$/on:\n  pull_request:\n    types: [opened, synchronize, reopened]/' \
+  "$TMP/crew-prtypes/.github/workflows/ci.yml"
+check "pull_request with the default types written out takes the guard" 0 \
+  ".github/workflows/ci.yml — add the guide's refs-not-closing job" \
+  in_consumer crew-prtypes --check --source "$SRC" 0.8.0
+
 crew_consumer crew-cijob
 sed -i '/actions\/refs-not-closing@/d; s/^  guards:$/  refs-not-closing:/' "$TMP/crew-cijob/.github/workflows/ci.yml"
 crew_refuses "a CI job already named refs-not-closing is a refusal" \
