@@ -2368,6 +2368,35 @@ step_0_8_0_driver_crew() {
     )
     return 0
   fi
+  # The triggers and each job's `if:` must be the four-job stub's own: the
+  # move replaces both with the crew stub's, so a trigger or a condition of
+  # the consumer's own would be dropped without a word. The 0.7.14 path holds
+  # the four callers to the same surface before it merges them.
+  local stub_hk stub_recs on_key stub_if
+  stub_hk="$(fenced_block "$guide_file" '^The complete housekeeping caller, .\.github/workflows/housekeeping\.yml.:$')"
+  case "$stub_hk" in
+    "# category: housekeeping"*) ;;
+    *) die "$SELF: $GUIDE_NAME at $first_crossed has no housekeeping caller stub" \
+      "  where the guide promises one. Nothing was written." ;;
+  esac
+  printf '%s\n' "$stub_hk" >"$scratch/hk-stub.yml"
+  stub_recs="$(hk_read "$scratch/hk-stub.yml" jobperm)"
+  while IFS= read -r on_key; do
+    case "$on_key" in
+      "  pull_request_target:"* | "  issues:"* | "  schedule:"* | "  workflow_dispatch:"*) ;;
+      *) step_refuse "$head" \
+        "  $from is triggered on \`${on_key#  }\`, which is not one of the stub's" \
+        "  pull_request_target, issues, schedule and workflow_dispatch. The" \
+        "  driver=crew caller drops the triggers it replaces and no other;" \
+        "  where yours goes is this tree's owner's call." ;;
+    esac
+  done < <(hk_field "$recs" ON | grep '^  [^ ]' || true)
+  while IFS=$'\037' read -r jv j; do
+    stub_if="$(awk -F '\t' -v j="$j" '$1 == "JKEY" && $2 == "if" && $4 == j { print $3 }' <<<"$stub_recs")"
+    [ "$jv" = "$stub_if" ] || step_refuse "$head" \
+      "  $from's $j job runs \`if: $jv\`, not the stub's condition. The step" \
+      "  drops or rewrites that job, and a condition of your own is yours to place."
+  done < <(awk -F '\t' '$1 == "JKEY" && $2 == "if" { printf "%s\037%s\n", $3, $4 }' <<<"$recs")
   local -A has=()
   for j in $jobs; do
     case "$j" in
@@ -2467,6 +2496,20 @@ step_0_8_0_driver_crew() {
         "  $from passes the sweep \`$k\`, an input the step does not know." ;;
     esac
   done <<<"$pairs"
+  # WHAT WAS IN FORCE, NOT WHAT WAS WRITTEN. The Actions sweep merges a
+  # release PR only when it can dispatch the release workflow after, so
+  # auto_merge_release with no release_workflow never merged one. Under the
+  # engine a merge raises push and needs no dispatch, so copying the mode
+  # across would start merging release PRs, and cutting releases, that a
+  # human merged until now. Off is what was in force, and off is the default.
+  local release_wf=""
+  [ -z "${seen[release_workflow]:-}" ] || release_wf="$(printf '%s\n' "${dropped[@]}" | sed -n 's/^release_workflow: //p')"
+  release_wf="${release_wf#\'}"; release_wf="${release_wf%\'}"; release_wf="${release_wf#\"}"; release_wf="${release_wf%\"}"
+  local release_not_in_force=""
+  if [ -n "${moved[auto_merge_release]:-}" ] && [ "${moved[auto_merge_release]}" != off ] && [ -z "$release_wf" ]; then
+    release_not_in_force="${moved[auto_merge_release]}"
+    moved[auto_merge_release]=off
+  fi
   local sweep_perm
   sweep_perm="$(awk -F '\t' '$1 == "JPERM" && $4 == "sweep" { print $2 }' <<<"$recs")"
   [ -n "$sweep_perm" ] || step_refuse "$head" \
@@ -2482,6 +2525,12 @@ step_0_8_0_driver_crew() {
     cur="$(conf_one_setting "$conf" "$key" "<none>" off merge squash rebase 2>"$scratch/conf-err")" ||
       step_refuse "$head" "  $(sed 's/^driver: //' "$scratch/conf-err" | head -n 1)."
     if [ "$cur" = "<none>" ]; then
+      if [ "$key" = auto_merge_release ] && [ -n "$release_not_in_force" ]; then
+        conf_plan+=("      no auto_merge_release= line: the sweep passes auto_merge_release: $release_not_in_force"
+          "      but no release_workflow, so it never merged a release PR; off, the"
+          "      default, is what was in force. Add the line by hand to start.")
+        continue
+      fi
       if [ "${moved[$key]}" = off ]; then
         conf_plan+=("      no $key= line for the sweep's $key: off — off is the default")
         continue
@@ -2516,18 +2565,39 @@ step_0_8_0_driver_crew() {
         "  $from's refs guard job has no \`runs-on:\` or no \`permissions:\` block" \
         "  to carry into CI."
     fi
+    # A DUPLICATE IS THE CHECK, NOT THE ACTION. Branch protection requires
+    # a check named refs-not-closing, which only a job of that id posts; the
+    # action run as a step inside another job posts that job's check. So
+    # only a workflow that stays and has a refs-not-closing job running the
+    # action already carries the check; anywhere else the job is added.
+    local guard_steps=()
     for i in "${!pin_files[@]}"; do
       f="${pin_files[$i]}"
       ! is_deleted "$f" || continue
       line="$(sed -n "${pin_lines[$i]}p" "$f")"
       case "$line" in
-        *heavy-duty/ceremony/actions/refs-not-closing@*) ci_guard="$f"; break ;;
+        *heavy-duty/ceremony/actions/refs-not-closing@*) ;;
+        *) continue ;;
       esac
+      j="$(awk -v n="${pin_lines[$i]}" '
+        NR > n { exit }
+        /^[^ #]/ { injobs = ($0 ~ /^jobs:/); job = ""; next }
+        injobs && /^  [^ #]/ { job = $0; sub(/^  /, "", job); sub(/:.*$/, "", job) }
+        END { print job }
+      ' "$f")"
+      if [ "$j" = refs-not-closing ]; then
+        ci_guard="$f"
+        break
+      fi
+      guard_steps+=("$f${j:+ (job $j)}")
     done
     if [ -n "$ci_guard" ]; then
-      ci_plan+=("    no CI edit: $ci_guard already runs the refs guard, and a second job would be a duplicate check")
+      ci_plan+=("    no CI edit: $ci_guard already has a refs-not-closing job running the guard, which posts the check")
     else
       step_0_8_0_guard_into_ci
+      for f in "${guard_steps[@]}"; do
+        ci_plan+=("      $f also runs the guard as a step, whose check is not named refs-not-closing; remove that step by hand if you like")
+      done
     fi
   fi
 
@@ -2581,7 +2651,7 @@ step_0_8_0_driver_crew() {
   [ -z "${has[release-label]:-}" ] || step_plan+=("      no release-label job — crew's engine posts that check")
   if [ -n "${has[refs-not-closing]:-}" ]; then
     if [ -n "$ci_guard" ]; then
-      step_plan+=("      no refs-not-closing job — $ci_guard already runs the guard")
+      step_plan+=("      no refs-not-closing job — $ci_guard already has one")
     else
       step_plan+=("      no refs-not-closing job — it moves into $ci_file, below")
     fi
@@ -2644,7 +2714,12 @@ step_0_8_0_guard_into_ci() {
     }
     sect == "on" {
       if (on_ind == 0) on_ind = indent($0)
-      if (indent($0) == on_ind) { k = substr($0, on_ind + 1); sub(/:.*$/, "", k); on_keys = on_keys " " k " " }
+      if (indent($0) == on_ind) {
+        k = substr($0, on_ind + 1); sub(/:.*$/, "", k); on_keys = on_keys " " k " "
+        cur = k
+        r = substr($0, on_ind + 1); sub(/^[^:]*:[ \t]*/, "", r)
+        if (k == "pull_request" && r != "" && r != "{}" && r != "null" && r != "~") pr_filtered = 1
+      } else if (cur == "pull_request") pr_filtered = 1
       next
     }
     sect == "jobs" {
@@ -2653,11 +2728,22 @@ step_0_8_0_guard_into_ci() {
       next
     }
     END {
-      printf "%s\t%s\t%s\t%s\t%s\t%s\n", on_inline == "" ? "-" : on_inline, on_keys == "" ? "-" : on_keys,
-        jobs_line == "" ? "-" : jobs_line, jobs_rest == "" ? "-" : jobs_rest, job_ind + 0, job_ids == "" ? "-" : job_ids
+      printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", on_inline == "" ? "-" : on_inline, on_keys == "" ? "-" : on_keys,
+        jobs_line == "" ? "-" : jobs_line, jobs_rest == "" ? "-" : jobs_rest, job_ind + 0, job_ids == "" ? "-" : job_ids,
+        pr_filtered + 0
     }
   ')"
-  IFS=$'\t' read -r on_inline on_keys jobs_line jobs_rest job_ind job_ids <<<"$shape"
+  local pr_filtered
+  IFS=$'\t' read -r on_inline on_keys jobs_line jobs_rest job_ind job_ids pr_filtered <<<"$shape"
+  # A filtered pull_request (paths, branches, types) skips some PRs, and a
+  # required check that never posts blocks them forever. An inline `on:`
+  # cannot carry a filter except as a flow mapping, which is refused too.
+  if [ "$pr_filtered" = 1 ] || grep -qE 'pull_request[ ]*:[ ]*[^ ,}]' <<<"$on_inline"; then
+    step_refuse "$head" \
+      "  $ci_file's pull_request trigger carries a filter (paths, branches or" \
+      "  types), so some PRs would never post the required refs-not-closing" \
+      "  check. Fold the guard in by hand where every PR runs it."
+  fi
   if ! grep -qE '(^|[^A-Za-z_])pull_request([^A-Za-z_]|$)' <<<"$on_inline" &&
     [[ "$on_keys" != *" pull_request "* ]]; then
     step_refuse "$head" \

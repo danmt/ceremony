@@ -1791,8 +1791,9 @@ check "a second run has nothing to do" 0 "nothing to do — the pin was already 
 unchanged "...and writes nothing" "$TMP/crew" in_consumer crew --fix --source "$SRC" 0.8.0
 
 # The four callers still in the tree at 0.7.14: merged as 0.7.14 merges them,
-# then moved. ci.yml already runs the guard as a step, so it is left alone,
-# and labels.conf already says what the sweep says.
+# then moved. ci.yml runs the guard as a step of its own `guards` job, whose
+# check is not named refs-not-closing, so the job is added beside it; and
+# labels.conf already says what the sweep says.
 hk_consumer crew-four
 sed -i 's/@0\.7\.13/@0.7.14/' "$TMP/crew-four/.github/workflows/"*.yml
 printf 'triage-actors=alice\ndriver=crew\nauto_merge=squash\n' >"$TMP/crew-four/.github/labels.conf"
@@ -1803,8 +1804,11 @@ check "from the four callers, the plan creates the crew caller" 0 \
 check "...deleting the four" 0 \
   "delete .github/workflows/refs-guard.yml — replaced by .github/workflows/housekeeping.yml" \
   in_consumer crew-four --check --source "$SRC" 0.8.0
-check "a guard CI already runs is not added twice" 0 \
-  "no CI edit: .github/workflows/ci.yml already runs the refs guard" \
+check "a guard step inside another CI job does not stand in for the check" 0 \
+  ".github/workflows/ci.yml — add the guide's refs-not-closing job after line 8" \
+  in_consumer crew-four --check --source "$SRC" 0.8.0
+check "...and the plan names the step that stays" 0 \
+  ".github/workflows/ci.yml (job guards) also runs the guard as a step, whose check is not named refs-not-closing" \
   in_consumer crew-four --check --source "$SRC" 0.8.0
 check "a labels.conf merge line that agrees is kept" 0 \
   "keep auto_merge=squash — the sweep's auto_merge input says the same" \
@@ -1815,9 +1819,10 @@ check "the four-caller crossing completes" 0 \
 check "the four callers are gone and the crew caller is there" 0 \
   "ci.yml housekeeping.yml release.yml " hk_workflows crew-four
 check "...with the sweep alone" 0 "sweep " crew_jobs crew-four
-# shellcheck disable=SC2016 # the program runs in the nested shell or awk, not here
-check "ci.yml moved its refs and nothing else" 0 "" \
-  bash -c 'diff <(sed "s/@0.7.14/@0.8.0/" "$1") "$2"' _ "$TMP/crew-four-ci-before" "$TMP/crew-four/.github/workflows/ci.yml"
+check "ci.yml keeps its guard step and gains the refs-not-closing job" 0 \
+  "      - uses: heavy-duty/ceremony/actions/refs-not-closing@0.8.0
+  refs-not-closing:
+    if: github.event_name == 'pull_request'" crew_ci crew-four
 check "labels.conf is untouched" 0 "triage-actors=alice
 driver=crew
 auto_merge=squash" crew_conf crew-four
@@ -1833,7 +1838,7 @@ check "the second run moves the caller to the crew layout" 0 \
   "0.7.14 -> 0.8.0 done, including the applied step for 0.8.0" \
   in_consumer crew-climb --fix --source "$SRC" 0.8.0
 check "...ending in the crew layout" 0 "sweep " crew_jobs crew-climb
-check "...with every ref at 0.8.0: release, ci's two, the sweep" 0 "4 0.8.0" refs crew-climb
+check "...with every ref at 0.8.0: release, ci's three, the sweep" 0 "5 0.8.0" refs crew-climb
 
 # A caller already in the crew shape is not moved again.
 crew_consumer crew-done
@@ -1863,6 +1868,57 @@ check "...moving only the caller's refs" 0 "" \
   bash -c 'diff <(sed "s/@0.7.14/@0.8.0/" "$1") "$2"' _ "$TMP/crew-actions-hk-before" "$TMP/crew-actions/.github/workflows/housekeeping.yml"
 check "...and leaving labels.conf alone" 0 "triage-actors=alice
 driver=actions" crew_conf crew-actions
+
+
+# A refs-not-closing JOB that stays already posts the check: no second one.
+crew_consumer crew-cijobguard
+cat >"$TMP/crew-cijobguard/.github/workflows/ci.yml" <<'CI'
+name: ci
+on: [pull_request]
+jobs:
+  refs-not-closing:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: heavy-duty/ceremony/actions/refs-not-closing@0.7.14
+CI
+check "a refs-not-closing job that stays is not added twice" 0 \
+  "no CI edit: .github/workflows/ci.yml already has a refs-not-closing job running the guard" \
+  in_consumer crew-cijobguard --check --source "$SRC" 0.8.0
+
+# Release auto-merge as it was in force: with no release_workflow the Actions
+# sweep never merged a release PR, so no auto_merge_release= line is written.
+crew_consumer crew-release
+sed -i 's/^      auto_merge: squash$/      auto_merge: squash\n      auto_merge_release: squash/' \
+  "$TMP/crew-release/.github/workflows/housekeeping.yml"
+check "release auto-merge with no release_workflow was not in force" 0 \
+  "no auto_merge_release= line: the sweep passes auto_merge_release: squash" \
+  in_consumer crew-release --check --source "$SRC" 0.8.0
+capture_run "$TMP/crew-release-run" in_consumer crew-release --fix --source "$SRC" 0.8.0
+check "...and the crossing completes" 0 "0.7.14 -> 0.8.0 done" replay_run "$TMP/crew-release-run"
+# shellcheck disable=SC2016 # the program runs in the nested shell or awk, not here
+check "...writing auto_merge and no auto_merge_release line" 0 "[triage-actors=alice
+driver=crew
+auto_merge=squash]" bash -c 'printf "[%s]" "$(cat "$1")"' _ "$TMP/crew-release/.github/labels.conf"
+crew_consumer crew-releasewf
+sed -i 's/^      auto_merge: squash$/      auto_merge: squash\n      auto_merge_release: rebase\n      release_workflow: release.yml/' \
+  "$TMP/crew-releasewf/.github/workflows/housekeeping.yml"
+capture_run "$TMP/crew-releasewf-run" in_consumer crew-releasewf --fix --source "$SRC" 0.8.0
+# shellcheck disable=SC2016 # the program runs in the nested shell or awk, not here
+check "release auto-merge with a release_workflow moves as it was" 0 "[triage-actors=alice
+driver=crew
+auto_merge=squash
+auto_merge_release=rebase]" bash -c 'printf "[%s]" "$(cat "$1")"' _ "$TMP/crew-releasewf/.github/labels.conf"
+check "...and the dispatch it needed is dropped" 0 \
+  "not the sweep input release_workflow: release.yml" replay_run "$TMP/crew-releasewf-run"
+
+# pr_workflow_graded rides along with the routing.
+crew_consumer crew-graded
+sed -i 's/^      auto_merge: squash$/      auto_merge: squash\n      pr_workflow_graded: refs-not-closing/' \
+  "$TMP/crew-graded/.github/workflows/housekeeping.yml"
+capture_run "$TMP/crew-graded-run" in_consumer crew-graded --fix --source "$SRC" 0.8.0
+check "the sweep keeps its pr_workflow_graded" 0 \
+  "      runner: \${{ vars.LANE_TRUSTED || '[\"self-hosted\",\"trusted\"]' }}
+      pr_workflow_graded: refs-not-closing" crew_hk crew-graded
 
 # --- the driver=crew refusals: one change each, and the tree byte-identical --
 crew_consumer crew-bogus
@@ -1915,6 +1971,31 @@ crew_consumer crew-push
 sed -i '/actions\/refs-not-closing@/d; s/^on: \[pull_request\]$/on: [push]/' "$TMP/crew-push/.github/workflows/ci.yml"
 crew_refuses "a ci.yml not triggered on pull_request is a refusal" \
   ".github/workflows/ci.yml is not triggered on pull_request" crew-push
+
+
+crew_consumer crew-nosweep
+awk '/^  sweep:$/ { skip = 1; next } skip && /^  [a-z]/ { skip = 0 } !skip' \
+  "$TMP/crew-nosweep/.github/workflows/housekeeping.yml" >"$TMP/crew-nosweep-hk"
+mv "$TMP/crew-nosweep-hk" "$TMP/crew-nosweep/.github/workflows/housekeeping.yml"
+crew_refuses "a caller with no sweep job is a refusal" \
+  "has no sweep job. The driver=crew caller is the sweep a human" crew-nosweep
+
+crew_consumer crew-trigger
+sed -i 's/^  workflow_dispatch:$/  repository_dispatch:\n  workflow_dispatch:/' "$TMP/crew-trigger/.github/workflows/housekeeping.yml"
+crew_refuses "a trigger of the consumer's own is a refusal" \
+  "is triggered on \`repository_dispatch:\`, which is not one of the stub's" crew-trigger
+
+crew_consumer crew-if
+sed -i "s/^    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'$/    if: github.event_name == 'schedule'/" \
+  "$TMP/crew-if/.github/workflows/housekeeping.yml"
+crew_refuses "an if: of the consumer's own is a refusal" \
+  "sweep job runs \`if: github.event_name == 'schedule'\`, not the stub's condition" crew-if
+
+crew_consumer crew-prfilter
+sed -i '/actions\/refs-not-closing@/d; s/^on: \[pull_request\]$/on:\n  pull_request:\n    paths: [src\/**]/' \
+  "$TMP/crew-prfilter/.github/workflows/ci.yml"
+crew_refuses "a filtered pull_request in ci.yml is a refusal" \
+  "pull_request trigger carries a filter (paths, branches or" crew-prfilter
 
 crew_consumer crew-cijob
 sed -i '/actions\/refs-not-closing@/d; s/^  guards:$/  refs-not-closing:/' "$TMP/crew-cijob/.github/workflows/ci.yml"

@@ -1317,18 +1317,23 @@ crossed tag, carrying the sweep job's `permissions:` block and its
 `auto_merge` and `auto_merge_release` inputs into `.github/labels.conf` (a
 line already there must agree), and drops `post_merge_workflow`,
 `release_workflow` and the jobs crew's engine now does: `labels`,
-`ci-rerun` and `release-label`. It adds the guard job above to `ci.yml`
-with the old guard job's `runs-on:` and grant, unless a workflow that stays
-already runs the guard. A tree still carrying the four callers from before
+`ci-rerun` and `release-label`. `auto_merge_release` moves only if it was
+in force: with no `release_workflow` the Actions sweep never merged a
+release PR, so no line is written and the plan says so. It adds the guard
+job above to `ci.yml` with the old guard job's `runs-on:` and grant, unless
+a workflow that stays already has a `refs-not-closing` job running the
+guard: a guard step inside another job posts that job's check, not the one
+branch protection requires. A tree still carrying the four callers from before
 `0.7.14` is read too: they are merged first, as the `0.7.14` crossing
 merges them. A repository on `0.7.13` or earlier moves straight to `0.8.0`
 in one PR: run the command twice, once per rung (the first run stops at
 `0.7.14`), and commit both runs together. It refuses whatever it cannot
-place — a job, key or sweep input of your own, a merge mode written as an
-expression, a `labels.conf` merge line that disagrees with the sweep, a
-`ci.yml` that is missing, is not triggered on `pull_request` or already has
-a job called `refs-not-closing` — and a refusal leaves the tree
-byte-identical. Under `driver=actions`, or with no `driver=` line, the
+place — a job, key, trigger, `if:` or sweep input of your own, a merge
+mode written as an expression, a `labels.conf` merge line that disagrees
+with the sweep, a `ci.yml` that is missing, is not triggered on
+`pull_request`, filters that trigger (`paths:`, `branches:`, `types:`) or
+already has a job called `refs-not-closing` that does not run the guard —
+and a refusal leaves the tree byte-identical. Under `driver=actions`, or with no `driver=` line, the
 crossing asks your tree for nothing. A repository already pinned at `0.8.0`
 or later makes this move by hand.
 
