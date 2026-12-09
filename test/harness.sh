@@ -19,7 +19,10 @@ check() {
     FAIL=$((FAIL + 1))
     return
   fi
-  if [ -n "$substring" ] && ! printf '%s' "$output" | grep -qF -e "$substring"; then
+  # A literal substring of the whole output, newlines included: a multi-line
+  # want is one block, matched in order, never "any one of its lines" — which
+  # is what `grep -F` makes of a pattern with newlines in it.
+  if [ -n "$substring" ] && [[ "$output" != *"$substring"* ]]; then
     echo "FAIL: $desc — output missing '$substring'"
     printf '%s\n' "$output" | sed 's/^/    /'
     FAIL=$((FAIL + 1))

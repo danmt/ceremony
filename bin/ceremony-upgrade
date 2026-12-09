@@ -157,7 +157,7 @@ MIGRATIONS=(
   "0.7.8|The guarded scaffold — ceremony owns a block, you own the rest|.github/pull_request_template.md gains a ceremony-owned block, read from the pin's docs/SCAFFOLDED.txt, and docs-sync --check goes RED until it is there. Run docs-sync --fix from the repo root and commit that file alongside .ceremony/ in the SAME PR that moves the ref — split them and the default branch is red in between. Where the template already exists, --fix appends the block and leaves your own content alone.|step_0_7_8_guarded_scaffold"
   "0.7.9|Release tracks: several version lines in one repository|release.yml gains two optional inputs, path and tag-prefix, and the four version guards gain an optional path. Their defaults are the repository's one track, so a caller valid below this tag is valid at it unchanged; a repository that releases several apps adds one caller per track by hand, as the guide describes.|step_0_7_9_release_tracks"
   "0.7.14|Housekeeping caller|THE FOUR BOOKKEEPING CALLERS BECOME ONE. Add .github/workflows/housekeeping.yml from the guide's stub, carrying each old caller's with: inputs, permissions block, cron and the refs guard's runs-on, and DELETE labels.yml, labels-sweep.yml, ci-rerun.yml and refs-guard.yml in the same PR. Keep both halves together: the old callers beside the new one double every run and every sweep.|step_0_7_14_housekeeping"
-  "0.8.0|Engine tools: the driver and ceremony-maintain|The engine tools arrive, and every one is opt-in. .github/labels.conf gains driver=crew or driver=actions (no line means actions, the only behaviour below this tag) and planning=crew; under driver=crew the Actions sweep and rerun service stand down unless dispatched by hand, and crew's engine runs bin/ceremony-maintain instead, so switch only once the engine drives this repository and the housekeeping caller is the guide's driver=crew stub. ceremony-maintain reads the merge policy from .github/labels.conf, auto_merge= and auto_merge_release= (each off, merge, squash or rebase; default off): a repository moving to the driver=crew caller moves its sweep caller's auto_merge and auto_merge_release inputs there, or it stops auto-merging. The release guard arrives: housekeeping.yml gains an optional release-label job, added by hand from the guide's stub in a driver=actions repository, while crew's engine posts the same check for driver=crew; .github/labels.conf gains four optional settings, version_file= (default VERSION, space-separated paths for release tracks), maintainer=, maintainer_merge= and maintainer_merge_release= (each off, merge, squash or rebase; default off). Require release-label in branch protection only once something posts it, or every PR waits on it forever. MAINTAINER.md joins the vendored set, and .ceremony/ is short a file until the mirror is re-synced. Every new labels.conf line is a parse failure on an earlier pin and the whole label board goes down, so never move backwards across this tag with one written.|step_0_8_0_engine_tools"
+  "0.8.0|Engine tools: the driver and ceremony-maintain|The engine tools arrive, and every one is opt-in. .github/labels.conf gains driver=crew or driver=actions (no line means actions, the only behaviour below this tag) and planning=crew; under driver=crew the Actions sweep and rerun service stand down unless dispatched by hand, and crew's engine runs bin/ceremony-maintain instead, so switch only once the engine drives this repository. Where .github/labels.conf already names driver=crew at this crossing, the step moves the tree to the driver=crew layout: housekeeping.yml becomes the guide's driver=crew stub, the sweep caller's auto_merge and auto_merge_release inputs move into labels.conf, and the refs guard job moves into ci.yml. ceremony-maintain reads the merge policy from .github/labels.conf, auto_merge= and auto_merge_release= (each off, merge, squash or rebase; default off): a repository moving to the driver=crew caller moves its sweep caller's auto_merge and auto_merge_release inputs there, or it stops auto-merging. The release guard arrives: housekeeping.yml gains an optional release-label job, added by hand from the guide's stub in a driver=actions repository, while crew's engine posts the same check for driver=crew; .github/labels.conf gains four optional settings, version_file= (default VERSION, space-separated paths for release tracks), maintainer=, maintainer_merge= and maintainer_merge_release= (each off, merge, squash or rebase; default off). Require release-label in branch protection only once something posts it, or every PR waits on it forever. MAINTAINER.md joins the vendored set, and .ceremony/ is short a file until the mirror is re-synced. Every new labels.conf line is a parse failure on an earlier pin and the whole label board goes down, so never move backwards across this tag with one written.|step_0_8_0_engine_tools"
 )
 
 die() {
@@ -798,6 +798,21 @@ step_edit_file=""
 step_edit_ops=()
 step_delete_files=()
 step_next_crossed=""
+# A step that edits more than one file (0.8.0 edits labels.conf and ci.yml)
+# lists the others here, each with its ops newline-joined in the same format.
+# step_edit_file and step_edit_ops are folded in at the front once the step
+# has planned, so the apply and verify passes read one list. Several `ins`
+# ops may name one line: they are emitted after it in the order planned.
+step_edit_files=()
+declare -A step_edit_opsof=()
+
+is_edited() { # FILE — does the plan edit it in place?
+  local e
+  for e in "${step_edit_files[@]}"; do
+    [ "$e" != "$1" ] || return 0
+  done
+  return 1
+}
 
 is_deleted() { # FILE — does the plan delete it?
   local d
@@ -1701,26 +1716,6 @@ step_0_7_9_release_tracks() {
   )
 }
 
-# --- 0.8.0: the engine tools, a crossing that asks the tree for nothing ------
-#
-# 0.7.9's class exactly. Every 0.8.0 setting is optional and every default is
-# the behaviour below the tag: no driver= line means driver=actions, no
-# planning= line keeps ceremony's epic sweep, and the release guard's job and
-# settings are additions a consumer makes by hand. So a tree valid at 0.7.14
-# is valid at 0.8.0 unchanged and this step writes no byte. Moving a
-# repository to driver=crew rewrites its housekeeping caller, but that is a
-# new use of the tag, taken when crew's engine drives the repository — not a
-# migration across it.
-step_0_8_0_engine_tools() {
-  step_plan+=(
-    "    no edit to this tree: $first_crossed asks it for nothing. driver=, planning="
-    "    and the release guard's settings are optional, and each default is the"
-    "    behaviour below this tag. $GUIDE_NAME § \"Engine tools: the driver and"
-    "    ceremony-maintain\" describes moving to driver=crew. So this run is the"
-    "    refs and the mirror."
-  )
-}
-
 # --- 0.7.14: the one housekeeping caller ------------------------------------
 #
 # Four caller files become one (#644): labels.yml, labels-sweep.yml,
@@ -1753,10 +1748,17 @@ step_0_8_0_engine_tools() {
 #   WITHFLOW <rest> | RUNSON <raw line> | STEP <uncommented line>
 # The structure is read from the uncommented text and line-aligned with the
 # raw file, so a permissions block or a runs-on carried over keeps its bytes.
+# A record read inside a job carries that job's id as a fourth field, so one
+# file of several jobs (0.8.0 reads housekeeping.yml) is read by this same
+# reader. With a second argument, `jobperm`, a job's own `permissions:` block
+# is read as JPERM <raw line> records instead of refused as a nested value.
 hk_read() {
-  yaml_uncomment <"$1" | awk -v raw="$1" '
+  yaml_uncomment <"$1" | awk -v raw="$1" -v jobperm="${2:-}" '
     BEGIN { sq = sprintf("%c", 39); dq = sprintf("%c", 34) }
-    function rec(a, b, c) { printf "%s\t%s\t%s\n", a, b, c }
+    function rec(a, b, c) {
+      if (job != "") printf "%s\t%s\t%s\t%s\n", a, b, c, job
+      else printf "%s\t%s\t%s\n", a, b, c
+    }
     {
       getline r < raw
       line = $0
@@ -1768,6 +1770,7 @@ hk_read() {
       if (r ~ /\t/) { rec("ERR", NR, "a tab character, which the step cannot carry"); next }
       if (line ~ /^(---|\.\.\.)/) { rec("ERR", NR, "a YAML document marker"); next }
       if (line ~ /^[^ ]/) {
+        job = ""; jkey = ""
         key = line; sub(/:.*$/, "", key)
         rest = line; sub(/^[^:]*:[ \t]*/, "", rest)
         sect = key
@@ -1812,6 +1815,7 @@ hk_read() {
       }
       if (jkey == "runs-on") { rec("RUNSON", r, ""); next }
       if (jkey == "steps") { rec("STEP", line, ""); next }
+      if (jkey == "permissions" && jobperm != "" && line ~ /^      [^ ]/) { rec("JPERM", r, ""); next }
       rec("ERR", NR, "a nested value under " jkey ":")
     }
   '
@@ -2136,6 +2140,20 @@ step_0_7_14_housekeeping() {
         if (line ~ /^jobs:/) { injobs = 1; print line; continue }
         if (!injobs) {
           if (line ~ /^  schedule:/) line = sched
+          # No guard job, no `edited` (#650): a body edit routes to the guard
+          # alone, so without one every edit would start a run whose every
+          # job skips. The type goes, and so does the sentence about it in
+          # the comment above it, whose previous clause then ends the comment.
+          if (!have_refs) {
+            if (line ~ /^  [^ #]/) in_prt = (line ~ /^  pull_request_target:/)
+            if (dropping) {
+              if (line ~ /^ *#/) { if (line ~ /\.$/) dropping = 0; continue }
+              dropping = 0
+            }
+            if (line ~ /^ *# edited wakes the refs guard alone/) { dropping = (line !~ /\.$/); continue }
+            if (line ~ /^ *#.*;$/ && body[i + 1] ~ /^ *# edited wakes the refs guard alone/) sub(/;$/, ".", line)
+            if (in_prt && line ~ /^    types: \[.*, edited\]$/) sub(/, edited\]$/, "]", line)
+          }
           print line; continue
         }
         if (line ~ /^  [a-z][a-z-]*:$/) {
@@ -2183,8 +2201,11 @@ step_0_7_14_housekeeping() {
     fi
   done
   step_plan+=("      the cron of ${caller[sweep]}: ${sched_line#  }")
-  [ -z "${caller[refs-not-closing]:-}" ] ||
+  if [ -n "${caller[refs-not-closing]:-}" ]; then
     step_plan+=("      the runs-on of ${caller[refs-not-closing]}")
+  else
+    step_plan+=("      no \`edited\` PR trigger — a body edit wakes only the refs guard, and this tree has none")
+  fi
   for f in "${step_delete_files[@]}"; do
     step_plan+=("    delete $f — its job is in $hk now (its comments are not carried)")
   done
@@ -2193,6 +2214,638 @@ step_0_7_14_housekeeping() {
     "    theirs by hand — $GUIDE_NAME § \"Workflow categories\" — because"
     "    which kind a workflow of your own is, is yours to say."
   )
+}
+
+# --- 0.8.0: the engine tools, and the driver=crew caller ---------------------
+#
+# FOR A TREE ON driver=actions THIS IS 0.7.9's CLASS EXACTLY. Every 0.8.0
+# setting is optional and every default is the behaviour below the tag: no
+# driver= line means driver=actions, no planning= line keeps ceremony's epic
+# sweep, and the release guard's job and settings are additions a consumer
+# makes by hand. So a tree valid at 0.7.14 is valid at 0.8.0 unchanged, and
+# the step writes no byte.
+#
+# FOR A TREE WHOSE .github/labels.conf NAMES driver=crew, THE STEP MOVES IT TO
+# THE driver=crew LAYOUT (#652), because the engine-tools decision moves each
+# remaining repository once, straight to 0.8.0, and that move is this
+# crossing. The line is the consumer's statement that crew's engine drives the
+# repository; the step reads it through lib/driver.sh, the one reader the
+# Actions gate and ceremony-maintain use, so a value the board would refuse is
+# refused here too. What the move is, from the guide's "Moving a repository
+# to driver=crew":
+#
+#   * housekeeping.yml becomes the guide's driver=crew stub at the crossed
+#     tag: no PR or issue trigger, no schedule, the sweep a human dispatches.
+#     It carries the sweep job's grant and its runner and pr_workflow_graded
+#     inputs, and nothing of the jobs the engine now does (labels, ci-rerun,
+#     release-label);
+#   * the sweep's auto_merge and auto_merge_release inputs move into
+#     labels.conf as auto_merge= and auto_merge_release= lines, or the
+#     repository stops auto-merging; post_merge_workflow and release_workflow
+#     are dropped, because an engine merge raises push as a human one does;
+#   * the refs guard job moves into ci.yml, from the guide's CI snippet, with
+#     the guard job's runs-on and grant — unless a workflow that stays already
+#     runs the guard, in which case a second one would be a duplicate check.
+#
+# EITHER LAYOUT IS READ. A housekeeping.yml is read as it stands. A tree still
+# carrying the four callers is first merged in memory by the 0.7.14 step's own
+# reads — every refusal of that step applies — and the merge is then read
+# like any housekeeping.yml. A housekeeping.yml that is already the crew shape
+# (dispatch only, the sweep alone) is left alone, so a tree moved by hand is
+# not moved twice. Anything the step cannot place — a job, key or input of the
+# consumer's own, a merge mode written as an expression, a labels.conf merge
+# line that disagrees with the sweep's input — is a refusal, and the tree is
+# byte-identical.
+DRIVER_LIB="$HERE/../lib/driver.sh"
+
+step_0_8_0_engine_tools() {
+  local conf="$GITHUB_DIR/labels.conf" driver="actions"
+  if [ -f "$conf" ]; then
+    # shellcheck source=lib/driver.sh
+    . "$DRIVER_LIB"
+    driver="$(conf_driver "$conf" 2>"$scratch/driver-err")" || step_refuse \
+      "  THE APPLIED STEP FOR $first_crossed CANNOT RUN ON THIS TREE" \
+      "  $(sed 's/^driver: //' "$scratch/driver-err" | head -n 1)." \
+      "  The step reads driver= to choose the housekeeping caller, and a line" \
+      "  it cannot read is one the board at $first_crossed refuses too."
+  fi
+  if [ "$driver" = crew ]; then
+    step_0_8_0_driver_crew
+    return 0
+  fi
+  step_plan+=(
+    "    no edit to this tree: $first_crossed asks it for nothing. driver=, planning="
+    "    and the release guard's settings are optional, and each default is the"
+    "    behaviour below this tag. $GUIDE_NAME § \"Engine tools: the driver and"
+    "    ceremony-maintain\" describes moving to driver=crew, which this step"
+    "    performs when $conf names it. So this run is the refs and the mirror."
+  )
+}
+
+step_0_8_0_driver_crew() {
+  local hk="$GITHUB_DIR/workflows/housekeeping.yml" conf="$GITHUB_DIR/labels.conf"
+  local src="$scratch/hk-src.yml" from="" head
+  head="  THE APPLIED STEP FOR $first_crossed CANNOT RUN ON THIS TREE"
+  [ ! -e "${hk%.yml}.yaml" ] || step_refuse "$head" \
+    "  ${hk%.yml}.yaml exists. The driver=crew caller is written as $hk, and a" \
+    "  housekeeping workflow under another spelling is its owner's to merge."
+
+  # The four callers, merged as 0.7.14 merges them. Its plan lines describe a
+  # file this step does not write, so they go; its deletions and its target
+  # path stay. A tree with a housekeeping.yml is read as it stands instead —
+  # and if another file still calls one of the reusables that file calls, it
+  # carries both layouts at once, which only its owner can untangle.
+  local i f line
+  if [ -e "$hk" ]; then
+    for i in "${!pin_files[@]}"; do
+      f="${pin_files[$i]}"
+      [ "$f" != "$hk" ] || continue
+      line="$(sed -n "${pin_lines[$i]}p" "$f")"
+      case "$line" in
+        *heavy-duty/ceremony/.github/workflows/labels.yml@* | \
+          *heavy-duty/ceremony/.github/workflows/labels-sweep.yml@* | \
+          *heavy-duty/ceremony/.github/workflows/ci-rerun.yml@*)
+          step_refuse "$head" \
+            "  $hk exists, and $f still calls a reusable workflow it calls too." \
+            "  The tree carries both caller layouts; which one stays is this" \
+            "  tree's owner's call." ;;
+      esac
+    done
+  else
+    step_0_7_14_housekeeping
+    step_plan=()
+  fi
+  if [ -n "$step_new_body" ]; then
+    printf '%s\n' "$step_new_body" >"$src"
+    from="the four bookkeeping callers"
+    step_new_body=""
+  elif [ -f "$hk" ] && [ ! -L "$hk" ]; then
+    cat "$hk" >"$src"
+    from="$hk"
+    step_delete_files+=("$hk")
+  elif [ -L "$hk" ]; then
+    step_refuse "$head" \
+      "  $hk is a symlink. The step replaces that file, and writing through a" \
+      "  link reaches wherever it points."
+  else
+    step_plan+=(
+      "    no edit to this tree: it names driver=crew but carries no housekeeping"
+      "    caller to rewrite, so this run is the refs and the mirror."
+    )
+    return 0
+  fi
+  [ -n "$guide_file" ] || load_guide "$first_crossed"
+
+  local recs why top j jk jv allowed expect
+  recs="$(hk_read "$src" jobperm)"
+  why="$(hk_field "$recs" ERR 3 | head -n 1)"
+  [ -z "$why" ] || step_refuse "$head" \
+    "  $from line $(hk_field "$recs" ERR | head -n 1): $why." \
+    "  The step reads the caller's shape exactly, and this one it cannot."
+  while IFS= read -r top; do
+    case "$top" in
+      name | on | permissions | concurrency | jobs) ;;
+      *) step_refuse "$head" \
+        "  $from declares a top-level \`$top:\`, which the driver=crew caller" \
+        "  does not carry. Where it belongs now is this tree's owner's call." ;;
+    esac
+  done < <(hk_field "$recs" TOP)
+  [ "$(hk_field "$recs" NAME)" = housekeeping ] || step_refuse "$head" \
+    "  $from is not named \`housekeeping\`. The driver=crew caller is, and its" \
+    "  sweep grades its own workflow by that name; renaming yours is your call."
+
+  local jobs
+  jobs="$(hk_field "$recs" JOB | tr '\n' ' ')"
+  # Already the crew shape: a dispatch and the sweep, nothing else. A tree
+  # moved by hand, or by an earlier run, is not moved again.
+  if [ "$from" = "$hk" ] && [ "$jobs" = "sweep " ] &&
+    [ "$(hk_field "$recs" ON | grep '^  [^ ]' | tr '\n' '|')" = "  workflow_dispatch:|" ]; then
+    step_delete_files=()
+    step_plan+=(
+      "    no edit to this tree: $hk is already a driver=crew caller — no PR"
+      "    or issue trigger, no schedule, the sweep alone — so this run is the"
+      "    refs and the mirror."
+    )
+    return 0
+  fi
+  # The triggers and each job's `if:` must be the four-job stub's own: the
+  # move replaces both with the crew stub's, so a trigger or a condition of
+  # the consumer's own would be dropped without a word. The 0.7.14 path holds
+  # the four callers to the same surface before it merges them.
+  local stub_hk stub_recs on_key stub_if
+  stub_hk="$(fenced_block "$guide_file" '^The complete housekeeping caller, .\.github/workflows/housekeeping\.yml.:$')"
+  case "$stub_hk" in
+    "# category: housekeeping"*) ;;
+    *) die "$SELF: $GUIDE_NAME at $first_crossed has no housekeeping caller stub" \
+      "  where the guide promises one. Nothing was written." ;;
+  esac
+  printf '%s\n' "$stub_hk" >"$scratch/hk-stub.yml"
+  stub_recs="$(hk_read "$scratch/hk-stub.yml" jobperm)"
+  # A flow `on:` (`on: [a, b]`) carries its triggers on the key's own line,
+  # where no ON record reads them; the step reads the block form only.
+  [ -z "$(awk -F '\t' '$1 == "TOP" && $2 == "on" { print $3 }' <<<"$recs")" ] || step_refuse "$head" \
+    "  $from writes its \`on:\` on one line. The step reads the stub's block" \
+    "  form only, so it cannot tell which triggers it would drop."
+  while IFS= read -r on_key; do
+    case "$on_key" in
+      "  pull_request_target:"* | "  issues:"* | "  schedule:"* | "  workflow_dispatch:"*) ;;
+      *) step_refuse "$head" \
+        "  $from is triggered on \`${on_key#  }\`, which is not one of the stub's" \
+        "  pull_request_target, issues, schedule and workflow_dispatch. The" \
+        "  driver=crew caller drops the triggers it replaces and no other;" \
+        "  where yours goes is this tree's owner's call." ;;
+    esac
+  done < <(hk_field "$recs" ON | grep '^  [^ ]' || true)
+  # The dispatch's inputs are the stub's bootstrap and nothing else: the crew
+  # stub's dispatch replaces them, and an input of your own would vanish.
+  local dispatch_block
+  dispatch_block='/^  workflow_dispatch:/ { on = 1; print; next } on && /^  [^ ]/ { exit } on'
+  [ "$(hk_field "$recs" ON | awk "$dispatch_block")" = "$(hk_field "$stub_recs" ON | awk "$dispatch_block")" ] ||
+    step_refuse "$head" \
+      "  $from's \`workflow_dispatch:\` block is not byte-for-byte the stub's." \
+      "  The step compares it exactly, because the driver=crew caller replaces it" \
+      "  with the stub's own. Make it the guide's block verbatim — the one" \
+      "  \`bootstrap\` choice input, \`default: \"yes\"\` quoted as the guide quotes" \
+      "  it — and move any input of your own by hand, then re-run."
+  # Every job's `if:`, a missing one included: a job with none runs on every
+  # event, which is a condition the stub does not state either.
+  for j in $(hk_field "$recs" JOB); do
+    jv="$(awk -F '\t' -v j="$j" '$1 == "JKEY" && $2 == "if" && $4 == j { print $3 }' <<<"$recs")"
+    stub_if="$(awk -F '\t' -v j="$j" '$1 == "JKEY" && $2 == "if" && $4 == j { print $3 }' <<<"$stub_recs")"
+    [ "$jv" = "$stub_if" ] || step_refuse "$head" \
+      "  $from's $j job runs \`if: ${jv:-(none, so every event)}\`, not the stub's condition. The step" \
+      "  drops or rewrites that job, and a condition of your own is yours to place."
+  done
+  local -A has=()
+  for j in $jobs; do
+    case "$j" in
+      labels | ci-rerun | sweep | refs-not-closing | release-label) has[$j]=1 ;;
+      *) step_refuse "$head" \
+        "  $from has a job \`$j\` of its own. The driver=crew caller keeps the" \
+        "  sweep alone, so where that job goes now is this tree's owner's call." ;;
+    esac
+  done
+  [ -n "${has[sweep]:-}" ] || step_refuse "$head" \
+    "  $from has no sweep job. The driver=crew caller is the sweep a human" \
+    "  dispatches, and a tree without one is not the layout this step moves."
+  # \037 between the fields, not a tab: tab is IFS whitespace, so an empty
+  # value (a block key's) would collapse into its neighbour.
+  while IFS=$'\037' read -r jk jv j; do
+    case "$j" in
+      labels | ci-rerun | sweep) allowed="if permissions uses with" ;;
+      *) allowed="if permissions runs-on steps" ;;
+    esac
+    case " $allowed " in
+      *" $jk "*) ;;
+      *) step_refuse "$head" \
+        "  $from's $j job carries \`$jk:\`, which the driver=crew layout has" \
+        "  no place for. A key of your own is yours to place." ;;
+    esac
+    [ "$jk" = uses ] || continue
+    case "$j" in
+      labels) expect=labels.yml ;;
+      ci-rerun) expect=ci-rerun.yml ;;
+      *) expect=labels-sweep.yml ;;
+    esac
+    case "$jv" in
+      "heavy-duty/ceremony/.github/workflows/$expect@"*) ;;
+      *) step_refuse "$head" \
+        "  $from's $j job calls \`$jv\`, not ceremony's $expect." ;;
+    esac
+  done < <(awk -F '\t' '$1 == "JKEY" { printf "%s\037%s\037%s\n", $2, $3, $4 }' <<<"$recs")
+  local steps
+  for j in refs-not-closing release-label; do
+    [ -n "${has[$j]:-}" ] || continue
+    steps="$(awk -F '\t' -v j="$j" '$1 == "STEP" && $4 == j { print $2 }' <<<"$recs" |
+      sed 's/@[^ ]*$/@REF/' | tr '\n' '|')"
+    case "$steps" in
+      "      - uses: heavy-duty/ceremony/actions/$j@REF|") ;;
+      "      - uses: actions/checkout@REF|      - uses: heavy-duty/ceremony/actions/$j@REF|") ;;
+      *) step_refuse "$head" \
+        "  $from's $j job runs steps other than a checkout and the $j" \
+        "  action, and the step drops or moves that job whole. A step of your" \
+        "  own is yours to place." ;;
+    esac
+  done
+
+  # The sweep's inputs: carried, moved into labels.conf, or dropped.
+  local flow pairs k v uv carried=""
+  local -A seen=() moved=()
+  local dropped=()
+  flow="$(awk -F '\t' '$1 == "WITHFLOW" && $4 == "sweep" { print $2 }' <<<"$recs")"
+  pairs="$(awk -F '\t' '$1 == "WITH" && $4 == "sweep" { printf "%s\t%s\n", $2, $3 }' <<<"$recs")"
+  if [ -n "$flow" ]; then
+    case "$flow" in
+      "{"*"}") pairs="$(printf '%s\n' "$flow" | flow_pairs strict)" ;;
+      *) step_refuse "$head" \
+        "  $from's sweep \`with:\` is neither a block mapping nor one flow mapping." ;;
+    esac
+  fi
+  while IFS=$'\t' read -r k v; do
+    [ -n "$k" ] || continue
+    [ "$k" != "<no-colon>" ] || step_refuse "$head" \
+      "  $from's sweep \`with:\` carries an entry with no value: $v."
+    case "$k" in
+      \'*\' | \"*\") k="${k:1:${#k}-2}" ;;
+    esac
+    case "$k" in
+      *[!A-Za-z0-9_-]* | "")
+        step_refuse "$head" "  $from's sweep \`with:\` has a key the step cannot read: $k." ;;
+    esac
+    [ -z "${seen[$k]:-}" ] || step_refuse "$head" \
+      "  $from's sweep \`with:\` passes \`$k\` twice."
+    seen[$k]=1
+    uv="$v"
+    uv="${uv#\'}"; uv="${uv%\'}"; uv="${uv#\"}"; uv="${uv%\"}"
+    case "$k" in
+      pr_workflow_name)
+        [ "$uv" = housekeeping ] || step_refuse "$head" \
+          "  $from's sweep names \`$v\` as the PR-facing workflow, not housekeeping." ;;
+      runner | pr_workflow_graded) carried+="      $k: $v"$'\n' ;;
+      auto_merge | auto_merge_release)
+        case "$uv" in
+          off | merge | squash | rebase) moved[$k]="$uv" ;;
+          *) step_refuse "$head" \
+            "  $from passes the sweep \`$k: $v\`. Under driver=crew the merge" \
+            "  policy is a $conf line taking off, merge, squash or rebase, so" \
+            "  an expression or any other value is yours to resolve." ;;
+        esac ;;
+      post_merge_workflow | release_workflow) dropped+=("$k: $v") ;;
+      *) step_refuse "$head" \
+        "  $from passes the sweep \`$k\`, an input the step does not know." ;;
+    esac
+  done <<<"$pairs"
+  # WHAT WAS IN FORCE, NOT WHAT WAS WRITTEN. The Actions sweep merges a
+  # release PR only when it can dispatch the release workflow after, so
+  # auto_merge_release with no release_workflow never merged one. Under the
+  # engine a merge raises push and needs no dispatch, so copying the mode
+  # across would start merging release PRs, and cutting releases, that a
+  # human merged until now. Off is what was in force, and off is the default.
+  local release_wf=""
+  [ -z "${seen[release_workflow]:-}" ] || release_wf="$(printf '%s\n' "${dropped[@]}" | sed -n 's/^release_workflow: //p')"
+  release_wf="${release_wf#\'}"; release_wf="${release_wf%\'}"; release_wf="${release_wf#\"}"; release_wf="${release_wf%\"}"
+  local release_not_in_force=""
+  if [ -n "${moved[auto_merge_release]:-}" ] && [ "${moved[auto_merge_release]}" != off ] && [ -z "$release_wf" ]; then
+    release_not_in_force="${moved[auto_merge_release]}"
+    moved[auto_merge_release]=off
+  fi
+  local sweep_perm
+  sweep_perm="$(awk -F '\t' '$1 == "JPERM" && $4 == "sweep" { print $2 }' <<<"$recs")"
+  [ -n "$sweep_perm" ] || step_refuse "$head" \
+    "  $from's sweep job has no \`permissions:\` block of its own to carry, and" \
+    "  the driver=crew caller grants nothing at the top."
+  local sched
+  sched="$(hk_field "$recs" ON | grep '^  schedule:' | head -n 1 || true)"
+
+  # labels.conf: the merge policy the sweep's inputs stated.
+  local key cur conf_ops=() conf_plan=() last_conf
+  for key in auto_merge auto_merge_release; do
+    [ -n "${moved[$key]:-}" ] || continue
+    cur="$(conf_one_setting "$conf" "$key" "<none>" off merge squash rebase 2>"$scratch/conf-err")" ||
+      step_refuse "$head" "  $(sed 's/^driver: //' "$scratch/conf-err" | head -n 1)."
+    if [ "$cur" = "<none>" ]; then
+      if [ "$key" = auto_merge_release ] && [ -n "$release_not_in_force" ]; then
+        conf_plan+=("      no auto_merge_release= line: the sweep passes auto_merge_release: $release_not_in_force"
+          "      but no release_workflow, so it never merged a release PR; off, the"
+          "      default, is what was in force. Add the line by hand to start.")
+        continue
+      fi
+      if [ "${moved[$key]}" = off ]; then
+        conf_plan+=("      no $key= line for the sweep's $key: off — off is the default")
+        continue
+      fi
+      last_conf="$(awk 'END { print NR }' "$conf")"
+      conf_ops+=("$last_conf	ins	$key=${moved[$key]}")
+      conf_plan+=("      add $key=${moved[$key]} — the sweep's $key input, which ceremony-maintain reads here")
+    elif [ "$cur" != "${moved[$key]}" ] && [ "$key" = auto_merge_release ] &&
+      [ -n "$release_not_in_force" ]; then
+      step_refuse "$head" \
+        "  $conf says auto_merge_release=$cur. The sweep passes auto_merge_release:" \
+        "  $release_not_in_force but no release_workflow, so that mode was never in force: the" \
+        "  Actions sweep merged no release PR. Under the engine the line would start" \
+        "  merging them, which is this tree's owner's call to make by hand."
+    elif [ "$cur" != "${moved[$key]}" ]; then
+      step_refuse "$head" \
+        "  $conf says $key=$cur and the sweep passes $key: ${moved[$key]}. Which" \
+        "  merge policy the engine keeps is this tree's owner's call."
+    else
+      conf_plan+=("      keep $key=$cur — the sweep's $key input says the same")
+    fi
+  done
+  if [ "${#conf_ops[@]}" -gt 0 ]; then
+    grep -q $'\r' "$conf" && step_refuse "$head" \
+      "  $conf has carriage returns (CRLF line endings); a line appended to it" \
+      "  would not match them."
+    step_edit_files+=("$conf")
+    step_edit_opsof[$conf]="$(printf '%s\n' "${conf_ops[@]}")"
+  fi
+
+  # The guard: into CI, unless a workflow that stays already runs it.
+  local ci_file="" ci_guard="" ci_plan=()
+  if [ -n "${has[refs-not-closing]:-}" ]; then
+    local guard_runson guard_perm
+    guard_runson="$(awk -F '\t' '$1 == "RUNSON" && $4 == "refs-not-closing" { print $2 }' <<<"$recs")"
+    guard_perm="$(awk -F '\t' '$1 == "JPERM" && $4 == "refs-not-closing" { print $2 }' <<<"$recs")"
+    if [ -z "$guard_runson" ] || [ -z "$guard_perm" ]; then
+      step_refuse "$head" \
+        "  $from's refs guard job has no \`runs-on:\` or no \`permissions:\` block" \
+        "  to carry into CI."
+    fi
+    # A DUPLICATE IS THE CHECK, NOT THE ACTION. Branch protection requires
+    # a check named refs-not-closing, which only a job of that id posts; the
+    # action run as a step inside another job posts that job's check. So
+    # only a workflow that stays and has a refs-not-closing job running the
+    # action already carries the check; anywhere else the job is added.
+    local guard_steps=()
+    for i in "${!pin_files[@]}"; do
+      f="${pin_files[$i]}"
+      ! is_deleted "$f" || continue
+      line="$(sed -n "${pin_lines[$i]}p" "$f")"
+      case "$line" in
+        *heavy-duty/ceremony/actions/refs-not-closing@*) ;;
+        *) continue ;;
+      esac
+      j="$(awk -v n="${pin_lines[$i]}" '
+        NR > n { exit }
+        /^[^ #]/ { injobs = ($0 ~ /^jobs:/); job = ""; next }
+        injobs && /^  [^ #]/ { job = $0; sub(/^  /, "", job); sub(/:.*$/, "", job); gsub(/^["\047]|["\047]$/, "", job) }
+        END { print job }
+      ' "$f")"
+      if [ "$j" = refs-not-closing ]; then
+        ci_guard="$f"
+        local g_on_inline g_on_keys g_pr_filtered
+        IFS=$'\t' read -r g_on_inline g_on_keys _ _ _ _ g_pr_filtered < <(ci_shape "$f")
+        ci_every_pr "$f" "$g_on_inline" "$g_on_keys" "$g_pr_filtered"
+        break
+      fi
+      guard_steps+=("$f${j:+ (job $j)}")
+    done
+    if [ -n "$ci_guard" ]; then
+      ci_plan+=("    no CI edit: $ci_guard already has a refs-not-closing job running the guard, which posts the check")
+    else
+      step_0_8_0_guard_into_ci
+      for f in "${guard_steps[@]}"; do
+        ci_plan+=("      $f also runs the guard as a step, whose check is not named refs-not-closing; remove that step by hand if you like")
+      done
+    fi
+  fi
+
+  # The new caller, from the crew stub.
+  local stub_crew
+  # shellcheck disable=SC2016 # a literal backtick in the guide's anchor line
+  stub_crew="$(fenced_block "$guide_file" '^The complete housekeeping caller for a `driver=crew` repository:$')"
+  case "$stub_crew" in
+    "# category: housekeeping"*) ;;
+    *) die "$SELF: $GUIDE_NAME at $first_crossed has no driver=crew housekeeping caller" \
+      "  stub where the guide promises one. Nothing was written." ;;
+  esac
+  if [ -n "$carried" ] && ! grep -q '^    with:' <<<"$stub_crew"; then
+    die "$SELF: the driver=crew stub at $first_crossed has no sweep \`with:\` to carry" \
+      "  this tree's inputs into. Nothing was written."
+  fi
+  printf '%s' "$carried" >"$scratch/crew-with"
+  printf '%s\n' "$sweep_perm" >"$scratch/crew-perm"
+  step_new_body="$(printf '%s\n' "$stub_crew" | awk -v tag="$first_crossed" -v d="$scratch" '
+    function emit(p,    l) { while ((getline l < p) > 0) print l; close(p) }
+    {
+      line = $0
+      gsub(/@<pinned-tag>/, "@" tag, line)
+      if (inperm && line ~ /^      /) next
+      inperm = 0
+      if (inwith && line !~ /^      /) { emit(d "/crew-with"); inwith = 0 }
+      if (line ~ /^    permissions:/) { print line; emit(d "/crew-perm"); inperm = 1; next }
+      if (line ~ /^    with:/) { print line; inwith = 1; next }
+      print line
+    }
+    END { if (inwith) emit(d "/crew-with") }
+  ')"
+  step_new_file="$hk"
+
+  # The plan, in the order a reviewer checks it.
+  if is_deleted "$hk"; then
+    step_plan+=("    replace $hk with the guide's driver=crew caller at $first_crossed —")
+  else
+    step_plan+=("    create $hk — the guide's driver=crew caller at $first_crossed,")
+  fi
+  step_plan+=(
+    "    no PR or issue trigger and no schedule, only the sweep and the bootstrap a"
+    "    human dispatches. From $from it carries:"
+    "      the sweep job's permissions block"
+  )
+  while IFS= read -r line; do
+    [ -n "$line" ] && step_plan+=("        and its input ${line#      }")
+  done <<<"$carried"
+  [ -z "${has[labels]:-}" ] || step_plan+=("      no labels job — crew's engine scopes, labels and grades each pull request")
+  [ -z "${has[ci-rerun]:-}" ] || step_plan+=("      no ci-rerun job — crew's engine services rerun asks")
+  [ -z "${has[release-label]:-}" ] || step_plan+=("      no release-label job — crew's engine posts that check")
+  if [ -n "${has[refs-not-closing]:-}" ]; then
+    if [ -n "$ci_guard" ]; then
+      step_plan+=("      no refs-not-closing job — $ci_guard already has one")
+    else
+      step_plan+=("      no refs-not-closing job — it moves into $ci_file, below")
+    fi
+  fi
+  [ -z "$sched" ] || step_plan+=("      not ${sched#  } — crew's engine ticks in its place")
+  for line in "${dropped[@]}"; do
+    step_plan+=("      not the sweep input $line — an engine merge raises push, as a human one does")
+  done
+  for f in "${step_delete_files[@]}"; do
+    [ "$f" != "$hk" ] || continue
+    step_plan+=("    delete $f — replaced by $hk (its comments are not carried)")
+  done
+  if [ "${#conf_plan[@]}" -gt 0 ]; then
+    step_plan+=("    $conf — the merge policy moves out of the sweep's inputs:" "${conf_plan[@]}")
+  fi
+  [ "${#ci_plan[@]}" -eq 0 ] || step_plan+=("${ci_plan[@]}")
+  if [ -n "${has[refs-not-closing]:-}" ]; then
+    step_plan+=("    Branch protection keeps requiring refs-not-closing: the check name is unchanged.")
+  fi
+}
+
+# ci_every_pr FILE ON_INLINE ON_KEYS PR_FILTERED — refuse unless FILE runs on
+# every pull request. The workflow carrying the required refs-not-closing
+# check, whether the step writes the job or finds it there, must post it on
+# every PR: a filtered pull_request (paths, branches, types other than
+# GitHub's defaults) skips some, and a required check that never posts blocks
+# them forever. An inline `on:` carries a filter only as a flow mapping,
+# which is refused too.
+ci_every_pr() {
+  if [ "$4" = 1 ] || grep -qE 'pull_request[ ]*:[ ]*[^ ,}]' <<<"$2"; then
+    step_refuse "$head" \
+      "  $1's pull_request trigger carries a filter (paths, branches or" \
+      "  types), so some PRs would never post the required refs-not-closing" \
+      "  check. Fold the guard in by hand where every PR runs it."
+  fi
+  if ! grep -qE '(^|[^A-Za-z_])pull_request([^A-Za-z_]|$)' <<<"$2" &&
+    [[ "$3" != *" pull_request "* ]]; then
+    step_refuse "$head" \
+      "  $1 is not triggered on pull_request, so the required refs-not-closing" \
+      "  check would never post on a PR. Fold the guard in by hand."
+  fi
+}
+
+# ci_shape FILE — on_inline, on_keys, jobs_line, jobs_rest, job_ind, job_ids
+# and pr_filtered, tab-separated, "-" for an empty field.
+ci_shape() {
+  yaml_uncomment <"$1" | awk '
+    function indent(s) { match(s, /^ */); return RLENGTH }
+    /^[ \t]*$/ { next }
+    /^[^ ]/ {
+      key = $0; sub(/:.*$/, "", key)
+      rest = $0; sub(/^[^:]*:[ \t]*/, "", rest)
+      sect = key
+      if (key == "on") on_inline = rest
+      if (key == "jobs") { jobs_line = NR; jobs_rest = rest }
+      next
+    }
+    sect == "on" {
+      if (on_ind == 0) on_ind = indent($0)
+      if (indent($0) == on_ind) {
+        k = substr($0, on_ind + 1); sub(/:.*$/, "", k); on_keys = on_keys " " k " "
+        cur = k
+        r = substr($0, on_ind + 1); sub(/^[^:]*:[ \t]*/, "", r)
+        if (k == "pull_request" && r != "" && r != "{}" && r != "null" && r != "~") pr_filtered = 1
+      } else if (cur == "pull_request") {
+        # The default types, written out, filter nothing.
+        t = $0; sub(/^ */, "", t)
+        if (t ~ /^types:[ \t]*\[.*\]$/) {
+          sub(/^types:[ \t]*\[/, "", t); sub(/\][ \t]*$/, "", t); gsub(/[ \t"\047]/, "", t)
+          # All three, each once: [opened, opened, opened] never runs on a push.
+          n = split(t, ty, ","); okt = (n == 3); split("", seen_t); distinct = 0
+          for (x = 1; x <= n; x++) {
+            if (ty[x] != "opened" && ty[x] != "synchronize" && ty[x] != "reopened") okt = 0
+            if (!(ty[x] in seen_t)) { seen_t[ty[x]] = 1; distinct++ }
+          }
+          if (distinct != 3) okt = 0
+          if (!okt) pr_filtered = 1
+        } else pr_filtered = 1
+      }
+      next
+    }
+    sect == "jobs" {
+      if (job_ind == 0) job_ind = indent($0)
+      if (indent($0) == job_ind) { k = substr($0, job_ind + 1); sub(/:.*$/, "", k); gsub(/^["\047]|["\047]$/, "", k); job_ids = job_ids " " k " " }
+      next
+    }
+    END {
+      printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", on_inline == "" ? "-" : on_inline, on_keys == "" ? "-" : on_keys,
+        jobs_line == "" ? "-" : jobs_line, jobs_rest == "" ? "-" : jobs_rest, job_ind + 0, job_ids == "" ? "-" : job_ids,
+        pr_filtered + 0
+    }
+  '
+}
+
+# step_0_8_0_guard_into_ci — plan the guide's CI guard job into ci.yml, with
+# the housekeeping guard's runs-on and grant. Reads and sets the caller's
+# locals (bash's dynamic scope): guard_runson, guard_perm, ci_file, ci_plan,
+# head.
+#
+# THE INSERTION IS ONE BLOCK AFTER THE LAST LINE OF `jobs:`, and every read it
+# rests on is anchored: one CI file, triggered on pull_request (CI's
+# pull_request runs carry the read-only token the guard needs and no more),
+# with a `jobs:` block mapping whose job ids sit two spaces in, as the
+# snippet's do, and no job of its own already called refs-not-closing.
+step_0_8_0_guard_into_ci() {
+  local c shape on_inline on_keys jobs_line jobs_rest job_ind job_ids last snip block ops=() i l
+  for c in "$GITHUB_DIR/workflows/ci.yml" "$GITHUB_DIR/workflows/ci.yaml"; do
+    [ -e "$c" ] || continue
+    [ -z "$ci_file" ] || step_refuse "$head" \
+      "  Both $ci_file and $c exist; which one is CI is this tree's owner's call."
+    ci_file="$c"
+  done
+  [ -n "$ci_file" ] || step_refuse "$head" \
+    "  This tree runs the refs guard in its housekeeping caller, and the" \
+    "  driver=crew caller has no PR trigger to run it on, so the guard moves" \
+    "  into CI — but there is no $GITHUB_DIR/workflows/ci.yml to fold it into." \
+    "  Add the guide's guard job to your CI workflow by hand."
+  [ ! -L "$ci_file" ] || step_refuse "$head" \
+    "  $ci_file is a symlink, and the step would write the guard job through it."
+  grep -q $'\r' "$ci_file" && step_refuse "$head" \
+    "  $ci_file has carriage returns (CRLF line endings); the guard job's lines" \
+    "  would not match them."
+  shape="$(ci_shape "$ci_file")"
+  local pr_filtered
+  IFS=$'\t' read -r on_inline on_keys jobs_line jobs_rest job_ind job_ids pr_filtered <<<"$shape"
+  ci_every_pr "$ci_file" "$on_inline" "$on_keys" "$pr_filtered"
+  if [ "$jobs_line" = "-" ] || [ "$jobs_rest" != "-" ] || [ "$job_ind" != 2 ]; then
+    step_refuse "$head" \
+      "  $ci_file has no \`jobs:\` block mapping whose job ids sit exactly two" \
+      "  spaces in. The guide's guard job is written at that indent, so the step" \
+      "  adds it only to a file indented the same way; add it by hand."
+  fi
+  [[ "$job_ids" != *" refs-not-closing "* ]] || step_refuse "$head" \
+    "  $ci_file already has a job called refs-not-closing that does not run the" \
+    "  guard action, and two jobs cannot share the name."
+  last="$(block_body "$ci_file" "$jobs_line" | awk -F '\t' '$2 ~ /[^ \t]/ { n = $1 } END { print n }')"
+  snip="$(fenced_block "$guide_file" '^\*\*The refs guard moves into CI\.\*\*')"
+  case "$snip" in
+    "  refs-not-closing:"*) ;;
+    *) die "$SELF: $GUIDE_NAME at $first_crossed has no CI refs guard job where the" \
+      "  guide promises one. Nothing was written." ;;
+  esac
+  printf '%s\n' "$guard_runson" >"$scratch/ci-runson"
+  printf '%s\n' "$guard_perm" >"$scratch/ci-perm"
+  block="$(printf '%s\n' "$snip" | awk -v tag="$first_crossed" -v d="$scratch" '
+    function emit(p,    l) { while ((getline l < p) > 0) print l; close(p) }
+    {
+      line = $0
+      gsub(/@<pinned-tag>/, "@" tag, line)
+      if (inperm && line ~ /^      /) next
+      inperm = 0
+      if (line ~ /^    runs-on:/) { emit(d "/ci-runson"); next }
+      if (line ~ /^    permissions:/) { print line; emit(d "/ci-perm"); inperm = 1; next }
+      print line
+    }
+  ')"
+  for i in "${!pin_files[@]}"; do
+    [ "${pin_files[$i]}" != "$ci_file" ] || ops+=("${pin_lines[$i]}	mask	")
+  done
+  while IFS= read -r l; do
+    ops+=("$last	ins	$l")
+  done <<<"$block"
+  step_edit_files+=("$ci_file")
+  step_edit_opsof[$ci_file]="$(printf '%s\n' "${ops[@]}")"
+  ci_plan+=("    $ci_file — add the guide's refs-not-closing job after line $last, on pull_request, with the guard job's runs-on and permissions")
 }
 
 # flow_scalar VALUE — VALUE encoded so it can be written INSIDE a single-line
@@ -2289,6 +2942,10 @@ if [ "${#crossed[@]}" -gt 0 ]; then
     done
   done
   "$first_crossed_step"
+  if [ -n "$step_edit_file" ]; then
+    step_edit_files=("$step_edit_file" "${step_edit_files[@]}")
+    step_edit_opsof[$step_edit_file]="$(printf '%s\n' "${step_edit_ops[@]}")"
+  fi
 fi
 
 # --- the plan, and (only in --fix) the writes ------------------------------
@@ -2415,30 +3072,35 @@ done
 # One writer, and it is here rather than in the step: the step declared what
 # to do and this is the only code that does it, so a step cannot write outside
 # the plan, outside the snapshot, or past the verification below.
-if [ "$step_active" -eq 1 ] && [ -n "$step_edit_file" ]; then
-  printf '%s\n' "${step_edit_ops[@]}" >"$scratch/edit-ops"
-  final_nl=1
-  if [ -s "$step_edit_file" ] && [ "$(tail -c 1 "$step_edit_file" | wc -l)" -eq 0 ]; then
-    final_nl=0
-  fi
-  awk -v ops="$scratch/edit-ops" '
+# apply_edit_ops FILE OPS — FILE as the ops say, on stdout.
+apply_edit_ops() {
+  awk -v ops="$2" '
     BEGIN {
       FS = "\t"
       while ((getline l < ops) > 0) {
         split(l, f, "\t")
-        kind[f[1] + 0] = f[2]
-        text[f[1] + 0] = f[3]
+        n = f[1] + 0
+        if (f[2] == "ins") { nins[n]++; ins[n, nins[n]] = f[3] }
+        else { kind[n] = f[2]; text[n] = f[3] }
       }
     }
     {
-      if (NR in kind) {
-        if (kind[NR] == "del") next
-        if (kind[NR] == "sub") { print text[NR]; next }
-        if (kind[NR] == "ins") { print; print text[NR]; next }
-      }
-      print
+      if (kind[NR] == "sub") print text[NR]
+      else if (kind[NR] != "del") print
+      for (j = 1; j <= nins[NR]; j++) print ins[NR, j]
     }
-  ' "$step_edit_file" >"$scratch/edited"
+  ' "$1"
+}
+edit_n=0
+for f in "${step_edit_files[@]}"; do
+  [ "$step_active" -eq 1 ] || break
+  edit_n=$((edit_n + 1))
+  printf '%s\n' "${step_edit_opsof[$f]}" >"$scratch/edit-ops.$edit_n"
+  final_nl=1
+  if [ -s "$f" ] && [ "$(tail -c 1 "$f" | wc -l)" -eq 0 ]; then
+    final_nl=0
+  fi
+  apply_edit_ops "$f" "$scratch/edit-ops.$edit_n" >"$scratch/edited"
   if [ "$final_nl" -eq 0 ]; then
     size="$(wc -c <"$scratch/edited")"
     if [ "$size" -gt 0 ]; then
@@ -2446,9 +3108,20 @@ if [ "$step_active" -eq 1 ] && [ -n "$step_edit_file" ]; then
       mv "$scratch/trimmed" "$scratch/edited"
     fi
   fi
-  cat "$scratch/edited" >"$step_edit_file"
-fi
+  cat "$scratch/edited" >"$f"
+  # An inserted line carrying a ceremony pin is one more ref the
+  # re-enumeration must find, and one more file if this one had none.
+  added_pins="$(awk -F '\t' '$2 == "ins" { print $3 }' "$scratch/edit-ops.$edit_n" | grep -cE "$PIN_RE" || true)"
+  if [ "$added_pins" -gt 0 ]; then
+    expected_refs=$((expected_refs + added_pins))
+    [ -n "$(pin_lines_in "$f")" ] || expected_files=$((expected_files + 1))
+  fi
+done
 if [ "$step_active" -eq 1 ] && [ -n "$step_new_file" ]; then
+  # A file the plan both deletes and creates is REPLACED (0.8.0 rewrites
+  # housekeeping.yml): its old bytes go first, so the create below finds the
+  # path free exactly as it does for a file that never existed.
+  ! is_deleted "$step_new_file" || rm -f -- "$step_new_file"
   [ ! -e "$step_new_file" ] || die \
     "$SELF: $step_new_file appeared between the plan and the write." \
     "  Nothing further will be written; the tree is rolled back."
@@ -2469,6 +3142,7 @@ fi
 # above — they were not rewritten, and the tree must not carry them after.
 if [ "$step_active" -eq 1 ] && [ "${#step_delete_files[@]}" -gt 0 ]; then
   for f in "${step_delete_files[@]}"; do
+    [ "$f" != "$step_new_file" ] || continue
     rm -f -- "$f"
   done
 fi
@@ -2527,8 +3201,9 @@ walk_edit_ops() {
     BEGIN {
       while ((getline l < ops) > 0) {
         split(l, f, "\t")
-        kind[f[1] + 0] = f[2]
-        text[f[1] + 0] = f[3]
+        n = f[1] + 0
+        if (f[2] == "ins") { nins[n]++; ins[n, nins[n]] = f[3] }
+        else { kind[n] = f[2]; text[n] = f[3] }
       }
       na = 0; nb = 0
       while ((getline l < after) > 0) a[++na] = l
@@ -2536,19 +3211,16 @@ walk_edit_ops() {
       ai = 1
       for (bi = 1; bi <= nb; bi++) {
         k = (bi in kind) ? kind[bi] : "keep"
-        if (k == "del") continue
-        if (ai > na) { print "the result ends at line " ai - 1 ", before the plan does"; exit }
-        if (k == "mask") { ai++; continue }
-        if (k == "sub") {
-          if (a[ai] != text[bi]) { print "line " bi " was rewritten to something the plan did not announce"; exit }
+        if (k != "del") {
+          if (ai > na) { print "the result ends at line " ai - 1 ", before the plan does"; exit }
+          if (k == "sub") {
+            if (a[ai] != text[bi]) { print "line " bi " was rewritten to something the plan did not announce"; exit }
+          } else if (k != "mask" && a[ai] != b[bi]) { print "line " bi " changed and the plan never named it"; exit }
           ai++
-          continue
         }
-        if (a[ai] != b[bi]) { print "line " bi " changed and the plan never named it"; exit }
-        ai++
-        if (k == "ins") {
+        for (j = 1; j <= nins[bi]; j++) {
           if (ai > na) { print "the line the plan inserts after line " bi " is not there"; exit }
-          if (a[ai] != text[bi]) { print "the line inserted after line " bi " is not the one the plan announced"; exit }
+          if (a[ai] != ins[bi, j]) { print "the line inserted after line " bi " is not the one the plan announced"; exit }
           ai++
         }
       }
@@ -2559,10 +3231,11 @@ walk_edit_ops() {
 
 verify_failures=()
 for f in "${step_delete_files[@]}"; do
+  [ "$f" != "$step_new_file" ] || continue
   [ ! -e "$f" ] || verify_failures+=("the plan deletes $f and it is still there")
 done
 for f in "${pin_file_list[@]}"; do
-  if [ "$step_active" -eq 1 ] && [ "$f" = "$step_edit_file" ]; then
+  if [ "$step_active" -eq 1 ] && is_edited "$f"; then
     continue
   fi
   if is_deleted "$f"; then
@@ -2579,13 +3252,16 @@ for f in "${pin_file_list[@]}"; do
   fi
 done
 
-if [ "$step_active" -eq 1 ] && [ -n "$step_edit_file" ]; then
-  walked="$(walk_edit_ops "$SNAP/$step_edit_file" "$step_edit_file" "$scratch/edit-ops")"
-  [ -z "$walked" ] || verify_failures+=("$step_edit_file: $walked")
-  if [ "$(has_final_newline "$SNAP/$step_edit_file")" != "$(has_final_newline "$step_edit_file")" ]; then
-    verify_failures+=("$step_edit_file's final newline changed, and that byte is in no line the plan named")
+edit_n=0
+for f in "${step_edit_files[@]}"; do
+  [ "$step_active" -eq 1 ] || break
+  edit_n=$((edit_n + 1))
+  walked="$(walk_edit_ops "$SNAP/$f" "$f" "$scratch/edit-ops.$edit_n")"
+  [ -z "$walked" ] || verify_failures+=("$f: $walked")
+  if [ "$(has_final_newline "$SNAP/$f")" != "$(has_final_newline "$f")" ]; then
+    verify_failures+=("$f's final newline changed, and that byte is in no line the plan named")
   fi
-fi
+done
 if [ "$step_active" -eq 1 ] && [ -n "$step_new_file" ]; then
   if [ ! -f "$step_new_file" ]; then
     verify_failures+=("the plan creates $step_new_file and it is not there")
@@ -2625,9 +3301,18 @@ if [ "${#verify_failures[@]}" -gt 0 ]; then
 fi
 echo "$SELF: rewrote $planned_refs ceremony ref(s) in $rewritten file(s) to @$target, and verified the tree against the plan."
 if [ "$step_active" -eq 1 ] && [ -n "$step_new_file" ]; then
-  echo "$SELF: created $step_new_file at @$target, and verified it against the bytes the plan announced."
+  if is_deleted "$step_new_file"; then
+    echo "$SELF: replaced $step_new_file at @$target, and verified it against the bytes the plan announced."
+  else
+    echo "$SELF: created $step_new_file at @$target, and verified it against the bytes the plan announced."
+  fi
 fi
+for f in "${step_edit_files[@]}"; do
+  [ "$step_active" -eq 1 ] || break
+  echo "$SELF: edited $f, as the plan announced."
+done
 for f in "${step_delete_files[@]}"; do
+  [ "$f" != "$step_new_file" ] || continue
   echo "$SELF: deleted $f, as the plan announced."
 done
 

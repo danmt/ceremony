@@ -1039,8 +1039,11 @@ consumer adopts it in **one PR**: bump every ceremony ref, add
 `ci-rerun.yml` and `refs-guard.yml` — whichever of the four it carries. A
 job whose old file the repository never had is left out: a repository with
 no `ci-rerun.yml` gets no `ci-rerun` job, and one with no `refs-guard.yml`
-gets no guard. Keep both halves in the same PR: the old callers beside the
-new one double every run and every sweep, and the new one alone without the
+gets no guard — and no `edited` in its `pull_request_target` types, nor the
+stub's comment sentence about it: a body edit wakes only the guard, so
+without one every edit would start a run whose every job skips. Keep both
+halves in the same PR: the old callers beside the new one double every run
+and every sweep, and the new one alone without the
 deletions is the same thing.
 
 **The PR that makes this move runs no refs guard of its own.** A
@@ -1064,8 +1067,9 @@ to rerun a queue-displaced run.
 this migration for you**: it writes `housekeeping.yml` from the stub above
 at the crossed tag, carries over your runner routing (each reusable call's
 `with:` inputs, and the guard's `runs-on:`) and your cron, deletes the old
-callers, and moves every other ceremony ref. It refuses whenever it cannot
-read one of the four files unambiguously — a `housekeeping.yml` already in
+callers, and moves every other ceremony ref. Where it writes no guard job
+it drops `edited` and its comment sentence, as above. It refuses whenever
+it cannot read one of the four files unambiguously — a `housekeeping.yml` already in
 the tree, a job, trigger, `if:`, `env:`, `concurrency:` or `steps:` of your
 own in one of them, an `on:` surface other than the stub's (a `branches:` or
 `paths:` filter included), a guard caller whose job is not the one
@@ -1304,6 +1308,35 @@ stub above passes neither, and a repository that skips this stops
 auto-merging), replace `housekeeping.yml` with the stub above (keeping your
 `runner:` routing), and add the guard job to CI. Branch protection keeps
 requiring `refs-not-closing`; the check name is unchanged.
+
+**[`ceremony-upgrade`](#ceremony-upgrade--the-bump-run-for-you) makes this
+move at the `0.8.0` crossing** when `.github/labels.conf` already names
+`driver=crew`. It replaces `housekeeping.yml` with the stub above at the
+crossed tag, carrying the sweep job's `permissions:` block and its
+`runner:` and `pr_workflow_graded` inputs. It writes the sweep's
+`auto_merge` and `auto_merge_release` inputs into `.github/labels.conf` (a
+line already there must agree), and drops `post_merge_workflow`,
+`release_workflow` and the jobs crew's engine now does: `labels`,
+`ci-rerun` and `release-label`. `auto_merge_release` moves only if it was
+in force: with no `release_workflow` the Actions sweep never merged a
+release PR, so no line is written and the plan says so. It adds the guard
+job above to `ci.yml` with the old guard job's `runs-on:` and grant, unless
+a workflow that stays already has a `refs-not-closing` job running the
+guard: a guard step inside another job posts that job's check, not the one
+branch protection requires. Either way, the workflow carrying that job must
+run on every pull request, with no filter on its `pull_request` trigger. A tree still carrying the four callers from before
+`0.7.14` is read too: they are merged first, as the `0.7.14` crossing
+merges them. A repository on `0.7.13` or earlier moves straight to `0.8.0`
+in one PR: run the command twice, once per rung (the first run stops at
+`0.7.14`), and commit both runs together. It refuses whatever it cannot
+place — a job, key, trigger, `if:`, dispatch input or sweep input of your own, a merge
+mode written as an expression, a `labels.conf` merge line that disagrees
+with the sweep, a `ci.yml` that is missing, is not triggered on
+`pull_request`, filters that trigger (`paths:`, `branches:`, `types:`) or
+already has a job called `refs-not-closing` that does not run the guard —
+and a refusal leaves the tree byte-identical. Under `driver=actions`, or with no `driver=` line, the
+crossing asks your tree for nothing. A repository already pinned at `0.8.0`
+or later makes this move by hand.
 
 ### `ceremony-maintain`
 
@@ -2582,7 +2615,7 @@ The refusals, and what each one means:
 | **the refs are not all at one ref** | two ceremony refs in one tree, so it has no single pin — usually a bump that moved some lines and not others | put them on one ref by hand, then re-run; the message names the files that differ |
 | **the current pin is not a released tag** | a branch or a commit SHA cannot be placed on the release ladder, so which migrations the move crosses is unknowable | pin to a released tag first |
 | **the target tag does not exist** | the tag was never cut — check it against the [releases page](https://github.com/heavy-duty/ceremony/releases), or pass `--source` to preview an unreleased tree | — |
-| **the move crosses a migration** | the interval between your pin and the target contains a tag whose note in this guide asks something of your tree | it depends on the first crossed tag. Where that tag carries an **applied step** — [`0.4.1`](#labels-automation)'s two-caller split, [`0.5.0`](#labels-automation)'s panel rows, [`0.6.0`](#doctrine-mirror)'s doctrine-mirror crossing, [`0.7.0`](#the-artifact-hook)'s rc release path, [`0.7.8`](#the-guarded-scaffold--ceremony-owns-a-block-you-own-the-rest)'s guarded scaffold, and [`0.7.14`](#housekeeping-caller)'s housekeeping caller, the tags mechanised so far — the command performs that tag for you, the refs and whatever edits that tag needs in one pass, then stops there and names the pin it left you at and what still stands between that pin and the tag you asked for; run it again from the new pin for the next rung. Where the first crossed tag has no applied step, and where a step cannot anchor one of its edits in your tree, the crossing is hand-only: perform the first crossed tag's edits and move the ceremony refs to that tag in the same commit, because tree edits alone do not change the pinned interval. When a released tag exists between the current pin and that first crossing, the message emits that shorter runnable move; otherwise it says no shorter move exists |
+| **the move crosses a migration** | the interval between your pin and the target contains a tag whose note in this guide asks something of your tree | it depends on the first crossed tag. Where that tag carries an **applied step** — [`0.4.1`](#labels-automation)'s two-caller split, [`0.5.0`](#labels-automation)'s panel rows, [`0.6.0`](#doctrine-mirror)'s doctrine-mirror crossing, [`0.7.0`](#the-artifact-hook)'s rc release path, [`0.7.8`](#the-guarded-scaffold--ceremony-owns-a-block-you-own-the-rest)'s guarded scaffold, [`0.7.14`](#housekeeping-caller)'s housekeeping caller, and [`0.8.0`](#the-housekeeping-caller-under-drivercrew)'s `driver=crew` caller, the tags mechanised so far — the command performs that tag for you, the refs and whatever edits that tag needs in one pass, then stops there and names the pin it left you at and what still stands between that pin and the tag you asked for; run it again from the new pin for the next rung. Where the first crossed tag has no applied step, and where a step cannot anchor one of its edits in your tree, the crossing is hand-only: perform the first crossed tag's edits and move the ceremony refs to that tag in the same commit, because tree edits alone do not change the pinned interval. When a released tag exists between the current pin and that first crossing, the message emits that shorter runnable move; otherwise it says no shorter move exists |
 | **the move is backwards** | a downgrade; this guide's notes are written forwards and none of them says how to undo a tag | undo the crossed migrations deliberately and move the refs by hand |
 
 Every refusal names the tags it is refusing over and the section of this
