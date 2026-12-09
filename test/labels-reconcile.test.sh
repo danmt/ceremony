@@ -3077,6 +3077,16 @@ expect "...while the merge still lands once" 1 "$(am_merges 981)"
 # this sweep and passes what it judged per PR (RELEASE_JUDGED). A `release`
 # removed between the guard's read and this merge is a verdict about another
 # PR, so the merge is refused; unset (the Actions sweep) checks nothing.
+# The switch is the environment variable itself, read when the script loads:
+# set (even empty) arms the lock, unset — the Actions sweep — does not.
+# shellcheck disable=SC2016 # the variables are the child shell's
+judged_switch() { # env set by the caller → "<RELEASE_JUDGED_SET>|<release_judged 8>"
+  env "$@" bash -c '. actions/labels-reconcile/labels-reconcile.sh; printf "%s|%s" "$RELEASE_JUDGED_SET" "$(release_judged 8)"'
+}
+expect "RELEASE_JUDGED in the environment arms the guard lock and parses" "yes|yes sha8" \
+  "$(judged_switch RELEASE_JUDGED="7:no:sha7 8:yes:sha8")"
+expect "...set but empty still arms it, judging nothing" "yes|" "$(judged_switch RELEASE_JUDGED=)"
+expect "...unset leaves it off" "no|" "$(judged_switch -u RELEASE_JUDGED)"
 am_judged() { RELEASE_JUDGED_SET=yes RELEASE_JUDGED="$1" am_probe "${@:2}"; }
 am_judged "990:no:amhead1 7:yes:x" 990 merge amhead1 open "$NO_LABELS" 0 >/dev/null 2>&1
 expect "guard lock: a PR judged as it still stands merges" 1 "$(am_merges 990)"

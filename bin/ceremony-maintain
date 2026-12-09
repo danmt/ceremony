@@ -504,40 +504,44 @@ step_issues() {
 # carries the guard (actions/release-label). The guard prints the check-run
 # body on a verdict (exit 0 or 1) and nothing to post on exit 2.
 #
-# Per PR, the head and `release` are read first; the guard then judges with
-# its own read moments later. A label moved after this read either reaches
-# the guard (a fresh verdict) or not (a mismatch labels-reconcile refuses), so
-# no move goes unjudged. Only a posted success at the head read is green:
-#   - success posted, same head    → RELEASE_JUDGED gets `N:yes|no:HEAD`
+# Per PR, the head is read first (for a pending run, should the guard give
+# no verdict). The guard's verdict carries its own read: head_sha and, in
+# external_id, the `release` state it judged. RELEASE_JUDGED is built from
+# those, never from this read, so a label moved at any point after the
+# guard's read is a mismatch labels-reconcile refuses. Only a posted success
+# is green:
+#   - success posted, same head    → RELEASE_JUDGED gets `N:yes|no:HEAD`,
+#                                    from the verdict's external_id and
+#                                    head_sha (a verdict without external_id,
+#                                    from an older guard, is held)
 #   - failure posted               → held: a lagging rollup read must not
 #                                    see the last pass's success instead
 #   - no verdict, or no post       → held, and an `in_progress` release-label
-#                                    run is posted at the head, so the rollup
+#                                    run is posted at the head when its newest
+#                                    run is a completed non-failure (a stale
+#                                    success) or there is none, so the rollup
 #                                    is PENDING and every merge path waits —
 #                                    the maintainer's merge-approved included,
 #                                    since branch protection requires the
 #                                    check. The next verdict is a newer run of
 #                                    the same name and supersedes it. Its
 #                                    start time also re-nominates the PR next
-#                                    tick; one already pending is not posted
-#                                    again, and then the hourly full pass
-#                                    retries it.
+#                                    tick. A failure stays the newest run, so
+#                                    it is never masked; one already pending
+#                                    is not posted again. Then the hourly full
+#                                    pass retries it.
 GUARD_HELD=()     # PRs with no green release-label verdict this pass
 RELEASE_JUDGED=() # N:yes|no:HEAD for each PR the guard passed at that head
 GUARD_RAN=""      # set once the guard ran: labels-reconcile checks RELEASE_JUDGED
 step_release_label() { # $@ = PR numbers
-  local guard="$MAINTAIN_RELEASE_GUARD" n rc=0 out vrc pre head release verdict_head
+  local guard="$MAINTAIN_RELEASE_GUARD" n rc=0 out vrc head verdict_head judged
   [ -f "$guard" ] || return 0
   if [ $# -eq 0 ]; then say "step release-label skipped — no pull request moved"; return 0; fi
   GUARD_RAN=yes
   local -a envs
   mapfile -t envs < <(common_env)
   for n in "$@"; do
-    head="" release=""
-    if pre="$(gh api "repos/$REPO/pulls/$n" \
-        --jq '[.head.sha, (if any(.labels[]?; .name == "release") then "yes" else "no" end)] | @tsv' 2>/dev/null)"; then
-      IFS=$'\t' read -r head release <<<"$pre"
-    fi
+    head="$(gh api "repos/$REPO/pulls/$n" --jq '.head.sha // ""' 2>/dev/null)" || head=""
     vrc=0
     out="$(run_step release-label "${envs[@]}" -- "$guard" --repo "$REPO" --pr "$n" --format json)" || vrc=$?
     case "$vrc" in
@@ -551,13 +555,17 @@ step_release_label() { # $@ = PR numbers
           continue
         fi
         verdict_head="$(jq -r '.head_sha // ""' <<<"$out" 2>/dev/null || true)"
+        judged="$(jq -r '.external_id // "" | select(test("^release=(yes|no)$")) | sub("^release="; "")' <<<"$out" 2>/dev/null || true)"
         if [ "$vrc" -ne 0 ]; then
           GUARD_HELD+=("$n") # a failure: never let a stale read merge it
         elif [ -z "$head" ] || [ "$verdict_head" != "$head" ]; then
           say "#$n: the head moved while the guard judged it — held for the next pass"
           GUARD_HELD+=("$n")
+        elif [ -z "$judged" ]; then
+          say "#$n: the verdict names no judged release state — held for the next pass"
+          GUARD_HELD+=("$n")
         else
-          RELEASE_JUDGED+=("$n:$release:$head")
+          RELEASE_JUDGED+=("$n:$judged:$verdict_head")
         fi
         ;;
       *)
@@ -579,12 +587,23 @@ guard_pending() {
     say "#$n: head unreadable — no pending release-label posted; auto-merge held"
     return 0
   fi
-  newest="$(gh api "repos/$REPO/commits/$head/check-runs?check_name=release-label&per_page=100" \
-    --jq '[.check_runs[]?] | max_by(.started_at // "") | .status // ""' 2>/dev/null || true)"
-  if [ "$newest" = in_progress ]; then
-    say "#$n: release-label already pending at $head"
+  # The newest release-label run at the head decides. Pending goes only over
+  # a stale green (or nothing): over a failure it would turn a red rollup
+  # PENDING, dropping blocker:ci-red and rerun-owed and asking a human.
+  if ! newest="$(gh api "repos/$REPO/commits/$head/check-runs?check_name=release-label&per_page=100" \
+      --jq '[.check_runs[]?] | max_by(.started_at // "") | if . == null then "none" else (.status // "") + ":" + (.conclusion // "") end' 2>/dev/null)"; then
+    say "#$n: release-label runs at $head unreadable — no pending run posted; auto-merge held"
     return 0
   fi
+  case "$newest" in
+    none | completed:success | completed:neutral | completed:skipped) ;;
+    in_progress:* | queued:*)
+      say "#$n: release-label already pending at $head"
+      return 0 ;;
+    *)
+      say "#$n: release-label at $head is ${newest/:/ } — left standing, no pending run"
+      return 0 ;;
+  esac
   if [ -n "$DRY_RUN_FLAG" ]; then
     say "DRY_RUN: post a pending release-label check run on #$n at $head"
     return 0

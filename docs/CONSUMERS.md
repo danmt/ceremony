@@ -1152,7 +1152,10 @@ bash actions/release-label/release-label.sh --repo <owner>/<repo> --pr <n> [--fo
 
 The JSON is the body `POST /repos/{owner}/{repo}/check-runs` takes, so the
 poster adds nothing: `name`, `head_sha`, `status: completed`,
-`conclusion`, and `output.title` and `output.summary`.
+`conclusion`, `output.title` and `output.summary`, and `external_id`,
+`release=yes` or `release=no`: the label state the verdict was judged on,
+read with `head_sha`. A driver that merges on the verdict compares the PR
+against both.
 
 The two kinds of fault are reported differently, because only one of them
 fixes itself:
@@ -1322,20 +1325,23 @@ It runs ceremony's own scripts, the ones the Actions sweep runs:
 carries it. The guard posts its check before `labels-reconcile` grades and
 merges, so a merge is decided on this pass's verdict:
 
-- Only a posted success at the head read just before the guard ran lets
-  auto-merge proceed, and `labels-reconcile` then refuses the merge if the
-  PR's head or its `release` label no longer match what the guard judged.
-  A label moved in between is merged on a later pass, once judged.
+- Only a posted success lets auto-merge proceed. `labels-reconcile` then
+  refuses the merge if the PR's head or its `release` label no longer match
+  what the guard's own read saw (the verdict's `head_sha` and
+  `external_id`). A label moved after that read is merged on a later pass,
+  once judged.
 - A failing verdict is posted and the PR is swept with auto-merge off, so a
   lagging read of the checks cannot merge it on the previous success.
 - With no verdict (the guard could not answer, or its check did not post),
-  the PR is swept with auto-merge off and an in-progress `release-label`
-  run is posted at its head. The required check is then pending, so no
-  merge path proceeds, the maintainer's `merge-approved` included. The next
-  verdict is a newer run of the same name and replaces it. The pending
-  run's start time re-nominates the PR on the next pass; if one is already
-  pending, or the head cannot be read, nothing new is posted and the PR is
-  retried when it next moves, or at the hourly full pass at the latest.
+  the PR is swept with auto-merge off. Where the newest `release-label` run
+  at its head is a success (stale, now) or there is none, an in-progress
+  run is posted there: the required check is then pending, so no merge path
+  proceeds, the maintainer's `merge-approved` included. A failure is left
+  standing, never masked. The next verdict is a newer run of the same name
+  and replaces the pending one, whose start time re-nominates the PR on the
+  next pass. If one is already pending, or the head or its runs cannot be
+  read, nothing new is posted and the PR is retried when it next moves, or
+  at the hourly full pass at the latest.
 
 It never checks out a PR head. Its inputs are a GitHub token
 (`GH_TOKEN`) and the checked-out default branch, for `.github/labels.conf`;
