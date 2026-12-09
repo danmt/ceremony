@@ -2014,7 +2014,7 @@ crew_refuses "a job with no if: at all is a refusal" \
 crew_consumer crew-dryrun
 sed -i 's/^    inputs:$/    inputs:\n      dry_run:\n        type: boolean/' "$TMP/crew-dryrun/.github/workflows/housekeeping.yml"
 crew_refuses "a dispatch input of the consumer's own is a refusal" \
-  "\`workflow_dispatch:\` is not the stub's, with its one bootstrap" crew-dryrun
+  "\`workflow_dispatch:\` block is not byte-for-byte the stub's" crew-dryrun
 
 crew_consumer crew-releaseconf
 sed -i 's/^      auto_merge: squash$/      auto_merge: squash\n      auto_merge_release: squash/' \
@@ -2077,6 +2077,14 @@ sed -i '/actions\/refs-not-closing@/d; s/^on: \[pull_request\]$/on:\n  pull_requ
 check "pull_request with the default types written out takes the guard" 0 \
   ".github/workflows/ci.yml — add the guide's refs-not-closing job" \
   in_consumer crew-prtypes --check --source "$SRC" 0.8.0
+
+# The default types are all three: a list of three that repeats one never
+# runs on a push, so the required check would not post after one.
+crew_consumer crew-prtypesdup
+sed -i '/actions\/refs-not-closing@/d; s/^on: \[pull_request\]$/on:\n  pull_request:\n    types: [opened, opened, opened]/' \
+  "$TMP/crew-prtypesdup/.github/workflows/ci.yml"
+crew_refuses "pull_request types repeating one default is a filter, and a refusal" \
+  ".github/workflows/ci.yml's pull_request trigger carries a filter" crew-prtypesdup
 
 crew_consumer crew-cijob
 sed -i '/actions\/refs-not-closing@/d; s/^  guards:$/  refs-not-closing:/' "$TMP/crew-cijob/.github/workflows/ci.yml"

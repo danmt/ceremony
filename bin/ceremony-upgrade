@@ -2402,9 +2402,11 @@ step_0_8_0_driver_crew() {
   dispatch_block='/^  workflow_dispatch:/ { on = 1; print; next } on && /^  [^ ]/ { exit } on'
   [ "$(hk_field "$recs" ON | awk "$dispatch_block")" = "$(hk_field "$stub_recs" ON | awk "$dispatch_block")" ] ||
     step_refuse "$head" \
-      "  $from's \`workflow_dispatch:\` is not the stub's, with its one bootstrap" \
-      "  input. The driver=crew caller dispatches with that input alone, so an" \
-      "  input of your own is yours to place."
+      "  $from's \`workflow_dispatch:\` block is not byte-for-byte the stub's." \
+      "  The step compares it exactly, because the driver=crew caller replaces it" \
+      "  with the stub's own. Make it the guide's block verbatim — the one" \
+      "  \`bootstrap\` choice input, \`default: \"yes\"\` quoted as the guide quotes" \
+      "  it — and move any input of your own by hand, then re-run."
   # Every job's `if:`, a missing one included: a job with none runs on every
   # event, which is a condition the stub does not state either.
   for j in $(hk_field "$recs" JOB); do
@@ -2748,8 +2750,13 @@ ci_shape() {
         t = $0; sub(/^ */, "", t)
         if (t ~ /^types:[ \t]*\[.*\]$/) {
           sub(/^types:[ \t]*\[/, "", t); sub(/\][ \t]*$/, "", t); gsub(/[ \t"\047]/, "", t)
-          n = split(t, ty, ","); okt = (n == 3)
-          for (x = 1; x <= n; x++) if (ty[x] != "opened" && ty[x] != "synchronize" && ty[x] != "reopened") okt = 0
+          # All three, each once: [opened, opened, opened] never runs on a push.
+          n = split(t, ty, ","); okt = (n == 3); split("", seen_t); distinct = 0
+          for (x = 1; x <= n; x++) {
+            if (ty[x] != "opened" && ty[x] != "synchronize" && ty[x] != "reopened") okt = 0
+            if (!(ty[x] in seen_t)) { seen_t[ty[x]] = 1; distinct++ }
+          }
+          if (distinct != 3) okt = 0
           if (!okt) pr_filtered = 1
         } else pr_filtered = 1
       }
