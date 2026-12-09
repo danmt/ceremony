@@ -1327,8 +1327,14 @@ branch protection requires. Either way, the workflow carrying that job must
 run on every pull request, with no filter on its `pull_request` trigger. It
 also adds the `release-trigger` job from
 [The trigger audit](#the-trigger-audit-one-release-merge-one-release-run)
-to `ci.yml`, on the old guard job's `runs-on:` where there was one, unless a
-workflow that stays already runs `actions/release-trigger`. A tree still carrying the four callers from before
+to `ci.yml`, on the guide's `ubuntu-latest` (the action needs mikefarah's
+`yq` v4), unless a workflow that stays already runs
+`actions/release-trigger` on `pull_request` or `push`. It does this for
+every tree it leaves on `driver=crew`, a caller moved by hand included.
+Where `ci.yml` cannot take the job — it is missing, filtered other than by a
+`branches:` list naming the default branch, indented differently, or already
+has a job of that name — the plan says to add it by hand rather than
+refusing, because `release-trigger` is not a required check. A tree still carrying the four callers from before
 `0.7.14` is read too: they are merged first, as the `0.7.14` crossing
 merges them. A repository on `0.7.13` or earlier moves straight to `0.8.0`
 in one PR: run the command twice, once per rung (the first run stops at
@@ -1337,7 +1343,7 @@ place — a job, key, trigger, `if:`, dispatch input or sweep input of your own,
 mode written as an expression, a `labels.conf` merge line that disagrees
 with the sweep, a `ci.yml` that is missing, is not triggered on
 `pull_request`, filters that trigger (`paths:`, `branches:`, `types:`) or
-already has a job called `refs-not-closing` or `release-trigger` that does not run that action —
+already has a job called `refs-not-closing` that does not run the guard —
 and a refusal leaves the tree byte-identical. Under `driver=actions`, or with no `driver=` line, the
 crossing asks your tree for nothing. A repository already pinned at `0.8.0`
 or later makes this move by hand.
