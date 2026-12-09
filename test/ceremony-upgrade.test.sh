@@ -60,7 +60,7 @@ printf 'AGENTS.md\nRULES.md\n' >"$SRC/docs/VENDORED.txt"
 printf '# router v1\n' >"$SRC/AGENTS.md"
 printf '# rules v1\n' >"$SRC/RULES.md"
 
-LADDER_TAGS="0.7.14 0.7.13 0.7.12 0.7.11 0.7.10 0.7.9 0.7.8 0.7.7 0.7.6 0.7.5 0.7.4 0.7.3 0.7.2 0.7.1 0.7.0 0.6.3 0.6.2 0.6.1 0.6.0 0.5.0 0.4.1 0.4.0 0.3.0 0.2.0 0.1.0"
+LADDER_TAGS="0.8.0 0.7.14 0.7.13 0.7.12 0.7.11 0.7.10 0.7.9 0.7.8 0.7.7 0.7.6 0.7.5 0.7.4 0.7.3 0.7.2 0.7.1 0.7.0 0.6.3 0.6.2 0.6.1 0.6.0 0.5.0 0.4.1 0.4.0 0.3.0 0.2.0 0.1.0"
 {
   printf '# Changelog\n\n## Unreleased\n\n- nothing yet\n\n'
   for t in $LADDER_TAGS; do
@@ -1107,6 +1107,34 @@ check "the 0.7.9 crossing completes" 0 \
 check "the 0.7.9 crossing advances every ref" 0 "$PIN_COUNT 0.7.9" \
   refs tracks
 
+# --- the 0.8.0 step: the engine tools ask the tree for nothing ---------------
+#
+# 0.7.9's class: driver=, planning= and the release guard's settings are all
+# optional and default to the behaviour below the tag, so the plan writes no
+# byte and the crossing is the refs and the mirror. Moving to driver=crew is a
+# new use of the tag, not a migration across it.
+consumer engine 0.7.14
+check "0.8.0 is announced as an applied step" 0 \
+  "0.8.0 is an APPLIED STEP, so this run performs 0.7.14 -> 0.8.0 and stops there" \
+  in_consumer engine --check --source "$SRC" 0.8.0
+check "the 0.8.0 plan says the crossing asks this tree for no edit" 0 \
+  "no edit to this tree: 0.8.0 asks it for nothing" \
+  in_consumer engine --check --source "$SRC" 0.8.0
+check "the 0.8.0 plan names the guide section" 0 \
+  'docs/CONSUMERS.md § "Engine tools: the driver and' \
+  in_consumer engine --check --source "$SRC" 0.8.0
+check_absent "the 0.8.0 plan is not hand-only" 0 "THE CROSSING IS HAND-ONLY" \
+  in_consumer engine --check --source "$SRC" 0.8.0
+unchanged "the 0.8.0 check writes nothing" "$TMP/engine" \
+  in_consumer engine --check --source "$SRC" 0.8.0
+ENGINE_RUN="$TMP/engine-run"
+capture_run "$ENGINE_RUN" in_consumer engine --fix --source "$SRC" 0.8.0
+check "the 0.8.0 crossing completes" 0 \
+  "0.7.14 -> 0.8.0 done, including the applied step for 0.8.0" \
+  replay_run "$ENGINE_RUN"
+check "the 0.8.0 crossing advances every ref" 0 "$PIN_COUNT 0.8.0" \
+  refs engine
+
 # --- the 0.7.14 step: four bookkeeping callers become one ---------------------
 #
 # hk_consumer <name> — a tree at 0.7.13 shaped like the fleet's private repos:
@@ -1255,6 +1283,10 @@ check "the 0.7.14 crossing completes" 0 \
 check "the run reports each deletion" 0 \
   "deleted .github/workflows/refs-guard.yml, as the plan announced" replay_run "$HK_RUN"
 check "every ref is at 0.7.14, the four in the new file included" 0 "$HK_PINS 0.7.14" refs hk
+# The guide under --source is newer than 0.7.14 and publishes release-label
+# (#652), whose action does not exist at 0.7.14: the step writes the tag's
+# four jobs and never that one.
+check_absent "a job the crossed tag does not publish is not written" 0 "release-label" hk_file hk
 check "the four callers are gone and the one is there" 0 \
   "ci.yml housekeeping.yml release.yml " hk_workflows hk
 check "the CI guard step stays in ci.yml" 0 \

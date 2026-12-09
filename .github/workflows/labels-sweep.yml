@@ -74,10 +74,11 @@ on:
           counting. A name that is not in that workflow changes nothing.
           Names are whole check names, so one with a blank — a reusable
           call's `caller / called` — cannot be listed; a skipped entry of a
-          listed name is never graded.
+          listed name is never graded. The release guard (#652) is the
+          second such job, so the default names both.
         type: string
         required: false
-        default: refs-not-closing
+        default: refs-not-closing release-label
       auto_merge:
         description: >-
           Auto-merge verdict mode: off, merge, squash, or rebase. Off means

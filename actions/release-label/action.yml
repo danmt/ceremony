@@ -1,0 +1,18 @@
+name: Release label
+description: >-
+  The release guard (#652): a pull request that turns a version into a
+  release must carry the `release` label. Reads the pull request, its merge
+  base and labels.conf's version_file= (VERSION when absent) through the
+  API and checks out nothing, so it is safe under pull_request_target.
+  The same command crew's engine runs to post the release-label check run
+  in a driver=crew repository.
+runs:
+  using: composite
+  steps:
+    - name: a release carries the release label
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        BASE_REF: ${{ github.event.pull_request.base.ref }}
+      run: bash "$GITHUB_ACTION_PATH/run.sh"

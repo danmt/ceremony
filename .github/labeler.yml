@@ -98,6 +98,9 @@ scope:guards:
           - actions/docs-sync/**
           - actions/drill-recorded/**
           - actions/refs-not-closing/**
+          - actions/release-label/**
+          - lib/release-guard.sh
+          - test/release-label.test.sh
           - actions/runner-isolated/**
           - actions/runner-lanes/**
           - actions/sha-pinned/**
@@ -146,6 +149,10 @@ scope:labels:
           - lib/ruling.sh
           - lib/attention.sh
           - lib/checks.sh
+          - lib/settings.sh
+          - lib/conf-setting.sh
+          - lib/merge-gate.sh
+          - test/merge-gate.test.sh
           - LABELS.md
           - test/issueflow-reconcile.test.sh
           - test/labels.test.sh
@@ -171,6 +178,7 @@ scope:docs:
           - FLEET.md
           - RELEASES.md
           - REVIEWER.md
+          - MAINTAINER.md
           - TRIAGE.md
           - CONTRIBUTING.md
           - test/doctrine-request.test.sh

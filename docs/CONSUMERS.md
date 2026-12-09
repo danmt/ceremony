@@ -926,14 +926,28 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: heavy-duty/ceremony/actions/refs-not-closing@<pinned-tag>
+  release-label:
+    # The release guard (#652): a pull request that turns a version into a
+    # release carries the `release` label. On every PR event and never
+    # skipped there, for the refs guard's reason: a skipped check reads as
+    # passing. It reads the pull request, its merge base and labels.conf's
+    # version_file= through the API and checks out nothing. A driver=crew
+    # repository leaves this job out: crew's engine posts the same check.
+    if: github.event_name == 'pull_request_target'
+    permissions:
+      contents: read        # labels.conf and the version files, through the API
+      pull-requests: read   # the labels, the head and the merge base
+    runs-on: ubuntu-latest
+    steps:
+      - uses: heavy-duty/ceremony/actions/release-label@<pinned-tag>
 ```
 
 What the routing does, event by event:
 
 | event | jobs that run |
 | --- | --- |
-| a PR event other than `edited` | `labels` (`scope`, `trigger`) and `refs-not-closing`; `ci-rerun` too when the label is `rerun-owed` |
-| a PR body `edited` | `refs-not-closing` alone |
+| a PR event other than `edited` | `labels` (`scope`, `trigger`), `refs-not-closing` and `release-label`; `ci-rerun` too when the label is `rerun-owed` |
+| a PR body `edited` | `refs-not-closing` and `release-label` |
 | an issue event | `labels` |
 | the hourly `schedule`, or a dispatch | `sweep` |
 
@@ -948,7 +962,8 @@ four files made it three runs.
 
 **The check names are the ones the four files produced**: `labels / scope`,
 `labels / trigger`, `ci-rerun / service`, `sweep / bootstrap`,
-`sweep / reconcile` and `refs-not-closing`. A job its event does not
+`sweep / reconcile` and `refs-not-closing`, plus `release-label` from
+`0.8.0` on (see [The release guard](#the-release-guard)). A job its event does not
 route to shows as skipped under its bare job id — `sweep` and `ci-rerun` on
 most PR runs, `labels` on a body edit, `refs-not-closing` on a scheduled
 run on the default branch. The sweep grades none of its own workflow's
@@ -967,8 +982,9 @@ every PR event keeps its newest verdict a real one. It reads the
 closing-issue graph through the API and checks out nothing, so the
 privileged token never meets PR code. The sweep grades it toward
 `blocker:ci-red` although it sits in the label machinery's own workflow —
-`pr_workflow_graded`, whose default is `refs-not-closing`, names it — and
-the rest of that workflow stays out of the grade. For the label machinery
+`pr_workflow_graded`, whose default is `refs-not-closing release-label`,
+names it and the release guard below — and the rest of that workflow stays
+out of the grade. For the label machinery
 that is as before; for `ci-rerun / service` it is new: in its own file a
 red servicing run counted toward `blocker:ci-red`, and in this one it
 reports on the Actions tab and in the servicing comment instead, because no
@@ -1059,6 +1075,110 @@ Comments in the deleted files go with them; the war stories that matter are
 in the stub's own. The command stamps the `# category:` line on the file it
 writes; your other workflows take theirs by hand, from the table in
 [Workflow categories](#workflow-categories).
+
+## The release guard
+
+A PR that turns a version into a release must carry the `release` label,
+so a version bump never becomes a release by accident. "Turns into a
+release" is the merge door's own reading: at the PR's head, a version file
+holds a version that is not a `-dev` tree and differs from the one at the
+merge base. Merged without the label, such a PR is the merge door's refusal
+on `main`, a red run with nothing shipped. The guard moves that refusal
+onto the PR, before the merge. A `release` label on a PR that releases
+nothing passes, because work on the release machinery carries the label
+too.
+
+The guard is one command, `actions/release-label/release-label.sh`, and
+it always reports as a check named **`release-label`**. Which driver runs
+it depends on the repository:
+
+| `driver=` in `.github/labels.conf` | who runs the guard | how it reports |
+| --- | --- | --- |
+| `actions`, or no line | the `release-label` job of the [housekeeping caller](#housekeeping-caller), on every PR event | the job's check run |
+| `crew` | crew's engine, whenever it sees the PR change (a push or a label); no runner | an App check run |
+
+**Branch protection must require `release-label`** on the default branch
+of every ceremony repository. Without the requirement the guard only
+reports. Add the requirement only once one of the two drivers posts the
+check, or every PR waits on it as "Expected" forever.
+
+**The version files** come from `version_file=` in `.github/labels.conf`,
+with paths relative to the repository root. The value is everything after
+the `=`; labels.conf has no comment syntax, so write nothing else on the
+line. One path:
+
+```text
+version_file=VERSION
+```
+
+A repository with release tracks lists one path per track, separated by
+spaces:
+
+```text
+version_file=VERSION apps/admin/VERSION
+```
+
+A path ending in `package.json` is read through its `version` field:
+
+```text
+version_file=package.json
+```
+
+When the line is absent the guard reads `VERSION`. Every listed file must
+exist on the base branch, the tree labels.conf is read from, unless the PR
+is the one adding it; one that exists in neither place is a configuration
+error, so a misspelt track path never leaves that track unguarded. A track
+on the base branch that is at neither end of the PR — added to `main`
+after the PR branched — is one the PR does not reach, and releases
+nothing.
+
+**What the command reads.** It reads the PR, its merge base and each
+version file through the API with `GH_TOKEN`, plus `.github/labels.conf`
+from the default branch (`LABELS_CONF` overrides the path). It never checks
+out the PR's head, so the privileged token never meets PR code. It
+compares against the merge base, not the tip of the base branch: a branch
+that never touched `VERSION` leaves it unchanged on merge, however far
+`main` has moved since.
+
+```sh
+bash actions/release-label/release-label.sh --repo <owner>/<repo> --pr <n> [--format json]
+```
+
+| exit | meaning | `--format json` prints |
+| --- | --- | --- |
+| `0` | the check passes | the check run, `conclusion: success` |
+| `1` | the check fails, or the repository's configuration is wrong | the check run, `conclusion: failure` |
+| `2` | no verdict for now: a usage error or a transient unreadable fact | nothing; post nothing |
+
+The JSON is the body `POST /repos/{owner}/{repo}/check-runs` takes, so the
+poster adds nothing: `name`, `head_sha`, `status: completed`,
+`conclusion`, and `output.title` and `output.summary`.
+
+The two kinds of fault are reported differently, because only one of them
+fixes itself:
+
+- **A transient fault** — the API failed to answer, or answered anything
+  but "Not Found" for a file (a 404 for a ref it cannot resolve yet
+  included) — exits `2`. A driver posts nothing and tries again on its next pass;
+  meanwhile the missing required check blocks the merge.
+- **A configuration fault** — a missing labels.conf, a malformed
+  `version_file=`, a listed file on neither the base branch nor the PR's
+  head, a path naming a directory or a symlink, a `package.json` with no
+  `version` field, a version holding a `|`, tab or
+  line break — exits `1` with a failing check titled
+  `no verdict: configuration error` and the fault in its summary. No retry
+  would fix it, so it shows on the PR instead of leaving the check
+  "Expected" with its reason in a log. It is never a pass.
+
+The sweep grades the `release-label` job toward `blocker:ci-red`, like the
+refs guard. `pr_workflow_graded`'s default names both.
+
+A repository that ran its own release-label workflow before this tag
+deletes it in the PR that adds the job. Any other check it ran there that
+is not the release guard moves into that repository's `ci.yml`, where a
+release PR is re-checked on every push.
+
+The release guard is available at `0.8.0` and later.
 
 ## Labels automation
 
@@ -1533,12 +1653,13 @@ merge already stands.
 `pull_request_review` trigger, so the round's final approval wakes nothing
 and the merge waits for the next scheduled sweep — up to an hour on the
 recommended cron. A consumer that wants the press to follow the approval
-makes three edits to its **own** housekeeping caller, and never the first
+makes these edits to its **own** housekeeping caller, and never the first
 alone: the trigger, the `labels` job's `if:` so the event reaches the
-dispatch, and the guard's `if:` so the run a review starts on the PR head
-runs the guard too. A review run with the guard skipped would be the newest
-`refs-not-closing` entry on that head, and a skipped entry grades as
-passing — it would hide a red guard from the sweep.
+dispatch, and each guard's `if:` (`refs-not-closing`, and `release-label`
+from `0.8.0`) so the run a review starts on the PR head runs the guards
+too. A review run with a guard skipped would be the newest entry of that
+guard on that head, and a skipped entry grades as passing — it would hide a
+red guard from the sweep, and satisfy branch protection.
 
 ```yaml
 on:
@@ -1552,6 +1673,8 @@ jobs:
   # ...
   refs-not-closing:
     if: github.event_name == 'pull_request_target' || github.event_name == 'pull_request_review'
+  release-label:
+    if: github.event_name == 'pull_request_target' || github.event_name == 'pull_request_review'
 ```
 
 **6. The stubs above stay minimum-permission and are not edited by this.**
@@ -1559,6 +1682,69 @@ The copyable `sweep` job keeps `contents: read`, keeps `actions: read` and
 passes neither input; the copyable caller keeps its trigger list as
 shown. Opting in is the diff in points 1, 2 and 5 applied on purpose, never
 the default anyone pastes.
+
+### Letting the maintainer merge
+
+The operator merges by default, and the maintainer's verdict is advice
+([MAINTAINER.md](../MAINTAINER.md)). Two settings in `.github/labels.conf`
+hand the press to the maintainer's `merge-approved`. They are independent
+of each other and of the sweep's `auto_merge` toggles above:
+
+```text
+maintainer=<login>
+maintainer_merge=squash
+maintainer_merge_release=off
+```
+
+Each value is everything after the `=`, and labels.conf has no comment
+syntax, so write nothing else on the line. This example names the
+maintainer, lets it merge ordinary PRs with squash, and keeps release PRs
+for the operator.
+
+| setting | default | when not `off` |
+| --- | --- | --- |
+| `maintainer` | *(nobody)* | names the identity whose `merge-approved` the gate accepts; several, space-separated, are allowed |
+| `maintainer_merge` | `off` | the maintainer's `merge-approved` merges any PR that does not carry `release`, with this method |
+| `maintainer_merge_release` | `off` | the same for PRs carrying `release` |
+
+So a repository can let the maintainer merge ordinary PRs and keep
+releases for the operator, or turn both on. A value outside the closed set
+is refused. So is a dial turned on with no `maintainer=` line, because a
+dial nobody can turn is a conf error, not an open gate.
+
+Ceremony states the gate and the driver presses the button. The gate is
+the command `bin/ceremony-merge-gate`:
+
+```sh
+bin/ceremony-merge-gate --repo <owner>/<repo> --pr <n> --sender <login> --head <sha> [--format json]
+```
+
+It answers `merge` (exit `0`) only when all of these hold, checked in this
+order:
+
+1. the sender is a `maintainer=` identity;
+2. the dial for the PR's kind is not `off`;
+3. the PR is open and not a draft;
+4. the PR carries `state:needs-human`, so the panel has converged;
+5. the PR's head is still `--head`, the sha the maintainer judged. The
+   flag is required: an approval never carries over to a push nobody
+   judged.
+
+Anything else answers `refuse` (exit `1`) with the reason. A missing
+flag, an unreadable fact or a malformed conf exits `2`, with no verdict.
+`--format json` prints `{"verdict", "setting", "method", "head_sha",
+"reason"}`, where `method` is the dial's value and the method to merge
+with, and `head_sha` is the head the gate checked. The command reads and
+never merges. In a crew-driven repository, crew's engine asks it when the
+maintainer's `merge-approved` message arrives, takes the sender from the
+box the message came from (never from a field of the message), and on
+`merge` merges with that method and with `head_sha` as the merge API's
+`sha`, so a push between the gate and the press fails the merge instead
+of landing unjudged code. Without an engine, a human maintainer reads the
+same gate and presses merge themselves wherever the dial allows. Branch protection still applies to that merge, `release-label`
+included.
+
+Maintainer merging is available at `0.8.0` and later.
 
 ## Rerun servicing
 

@@ -174,6 +174,10 @@ RELEASE_WORKFLOW="${RELEASE_WORKFLOW-}"
 # SELF_WORKFLOW contract is the assignment above; the lib defaults nothing.
 # shellcheck source=lib/checks.sh
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../../lib/checks.sh"
+# The key=value settings every conf parser skips (#652) — one list, so a
+# setting written for another tool never reads as a malformed label row.
+# shellcheck source=lib/settings.sh
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../../lib/settings.sh"
 
 log() { printf 'labels: %s\n' "$*"; }
 
@@ -265,7 +269,10 @@ load_config() { # $1 = consumer labels.conf; panel is mandatory, scopes optional
           esac
         done
         ;;
-      *) parse_label_row "$line" >/dev/null || return ;;
+      *)
+        conf_setting_line "$line" && continue
+        parse_label_row "$line" >/dev/null || return
+        ;;
     esac
   done <"$conf"
   [ "$panel_seen" = true ] || {
@@ -342,6 +349,7 @@ configured_label_rows() { # validated scope rows, excluding the panel setting
     # the bracketed rows (D5) keeps a dispatch bootstrap from trying to
     # create a label named panel[<login>].
     case "$line" in panel=* | "panel["* | triage-actors=*) continue ;; esac
+    conf_setting_line "$line" && continue
     parse_label_row "$line" || return
   done <"$conf"
 }

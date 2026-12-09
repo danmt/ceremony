@@ -96,3 +96,20 @@ jobs:
       # checks out the base, never the head.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: ./actions/refs-not-closing
+  release-label:
+    # The release guard (#652): a pull request that turns a version into a
+    # release carries the `release` label. On every PR event and never
+    # skipped there, for the refs guard's reason: a skipped check reads as
+    # passing. It reads the pull request, its merge base and labels.conf's
+    # version_file= through the API and checks out nothing. A driver=crew
+    # repository leaves this job out: crew's engine posts the same check.
+    if: github.event_name == 'pull_request_target'
+    permissions:
+      contents: read        # labels.conf and the version files, through the API
+      pull-requests: read   # the labels, the head and the merge base
+    runs-on: ubuntu-latest
+    steps:
+      # The implementation under test is the base branch's: pull_request_target
+      # checks out the base, never the head.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: ./actions/release-label
