@@ -326,8 +326,8 @@ check "a ready head whose CI passed is green" 0 "green" grade "[$(suite CI COMPL
 check "the draft run's skips beside a green housekeeping run are not green: not run yet" 0 "notrun" \
   grade "[$(suite CI COMPLETED 2026-12-10T09:00:00Z SKIPPED SKIPPED),$HK_GREEN]"
 check "...nor are skips and neutrals" 0 "notrun" grade "[$(suite CI COMPLETED 2026-12-10T09:00:00Z SKIPPED NEUTRAL)]"
-check "housekeeping alone is no CI" 0 "notrun" grade "[$HK_GREEN]"
-check "nothing reported at all is not run" 0 "notrun" grade "[]"
+check "housekeeping alone is no CI" 0 "none" grade "[$HK_GREEN]"
+check "nothing reported at all is no CI" 0 "none" grade "[]"
 check "a suite still in progress holds" 0 "pending" grade "[$(suite CI IN_PROGRESS 2026-12-10T10:01:00Z SUCCESS)]"
 check "...as does a running check in a completed-looking suite" 0 "pending" grade "[$(suite CI COMPLETED 2026-12-10T10:01:00Z SUCCESS -)]"
 check "an expected status holds" 0 "pending" grade "[$(suite CI COMPLETED 2026-12-10T10:01:00Z SUCCESS)]" '[{"state":"EXPECTED"}]'
@@ -347,14 +347,16 @@ check "a third-party app's red suite counts" 0 "red" \
 check "a moved head is moved" 0 "moved" bash -c '. "$1"; ready_ci_grade h9 <<<"$2"' _ "$ROOT/lib/ready-ci.sh" \
   "$(head_payload h1 "[$(suite CI COMPLETED 2026-12-10T10:01:00Z SUCCESS)]")"
 READY_EPOCH="$(date -u -d 2026-12-10T10:00:00Z +%s)"
-word() { ready_ci_word h1 "$1" <<<"$2"; }
+word() { SELF_WORKFLOW=housekeeping ready_ci_word h1 "$1" <<<"$2"; }
 NOTRUN="$(head_payload h1 "[$(suite CI COMPLETED 2026-12-10T09:00:00Z SKIPPED)]")"
-check "not run inside the grace holds as pending" 0 "pending" word "$((READY_EPOCH + 899))" "$NOTRUN"
-check "...and after 15 minutes from the ready moment reads as no CI" 0 "noci" word "$((READY_EPOCH + 900))" "$NOTRUN"
+NONE="$(head_payload h1 "[$HK_GREEN]")"
+check "no CI inside the grace holds as pending" 0 "pending" word "$((READY_EPOCH + 899))" "$NONE"
+check "...and after 15 minutes from the ready moment reads as no CI" 0 "noci" word "$((READY_EPOCH + 900))" "$NONE"
+check "all skipped never expires: CI exists and has not run" 0 "notrun" word "$((READY_EPOCH + 99999))" "$NOTRUN"
 check "an unreadable ready moment never starts the clock" 0 "pending" word "$((READY_EPOCH + 9999))" \
-  "$(jq -c '.data.repository.pullRequest.timelineItems.nodes = [] | .data.repository.pullRequest.createdAt = null' <<<"$NOTRUN")"
+  "$(jq -c '.data.repository.pullRequest.timelineItems.nodes = [] | .data.repository.pullRequest.createdAt = null' <<<"$NONE")"
 check "...with no ready event, the pull request's opening starts it" 0 "noci" word "$((READY_EPOCH + 1))" \
-  "$(jq -c '.data.repository.pullRequest.timelineItems.nodes = [] | .data.repository.pullRequest.createdAt = "2026-12-10T09:00:00Z"' <<<"$NOTRUN")"
+  "$(jq -c '.data.repository.pullRequest.timelineItems.nodes = [] | .data.repository.pullRequest.createdAt = "2026-12-10T09:00:00Z"' <<<"$NONE")"
 check "a green head is green at once" 0 "green" word "$READY_EPOCH" \
   "$(head_payload h1 "[$(suite CI COMPLETED 2026-12-10T10:01:00Z SUCCESS)]")"
 check "an unparseable payload holds" 0 "pending" word "$READY_EPOCH" "not json"
@@ -372,7 +374,9 @@ gate_probe() { # $1 = READY_CI, $2 = CI_MODE → decide_state and the auto-merge
 check "ci=ready: green CI at the head is mergeable" 0 "state:needs-human MERGE" reconcile gate_probe green ready
 check "...not run yet is held, and never pressed" 0 "state:addressing SKIP:state" reconcile gate_probe notrun ready
 check "...pending is held" 0 "state:addressing SKIP:state" reconcile gate_probe pending ready
-check "...no CI after the grace is never green" 0 "state:addressing SKIP:state" reconcile gate_probe noci ready
+check "...no CI after the grace proceeds, as crew's engine does" 0 "state:needs-human MERGE" reconcile gate_probe noci ready
+check "...red is held" 0 "state:addressing SKIP:state" reconcile gate_probe red ready
+check "...a moved head is held" 0 "state:addressing SKIP:state" reconcile gate_probe moved ready
 check "...an unread grade is held" 0 "state:addressing SKIP:state" reconcile gate_probe "" ready
 press_probe() { # the auto-merge verdict handed state:needs-human directly
   # shellcheck disable=SC2317
@@ -380,10 +384,14 @@ press_probe() { # the auto-merge verdict handed state:needs-human directly
   READY_CI="$1" CI_MODE=ready AUTO_MERGE=squash MERGEABLE=MERGEABLE AUTHOR=author LABELS=""
   auto_merge_verdict state:needs-human
 }
-check "...and the press asks again, whatever the state said: no CI" 0 "SKIP:ci-not-run" reconcile press_probe noci
+check "...and the press asks again, whatever the state said: pending" 0 "SKIP:ci-not-run" reconcile press_probe pending
+check "...red" 0 "SKIP:ci-not-run" reconcile press_probe red
+check "...no CI after the grace presses" 0 "MERGE" reconcile press_probe noci
 check "...not run" 0 "SKIP:ci-not-run" reconcile press_probe notrun
 check "...green presses" 0 "MERGE" reconcile press_probe green
 check "ci=push reads as before" 0 "state:needs-human MERGE" reconcile gate_probe "" push
+check "the no-CI warning is once per sweep, for the repository" 0 'if [ -z "$NOCI_WARNED" ]; then' \
+  cat "$ROOT/actions/labels-reconcile/labels-reconcile.sh"
 check "the sweep grades suites only under ci=ready, and only ever holds or reddens the rollup" 0 \
   'red) CHECKS=FAILURE ;;' cat "$ROOT/actions/labels-reconcile/labels-reconcile.sh"
 check "the reconciler's sourced default is push" 0 "push" \

@@ -25,14 +25,18 @@
 #     green on SUCCESS, red on anything else.
 #
 # The head's word, in that order: moved (the payload's head is not the head
-# graded) | pending | red | notrun (some CI has not run yet, or none reported
-# at all) | green (at least one completed CI run passed, and all else did).
-# notrun is not a pass. ready_ci_word holds it as pending for a grace,
-# READY_CI_GRACE_SECONDS (900) from the head's newest ready moment, and only
-# then reads it as noci: a repository with no PR CI, or a head every
-# workflow's paths filter skipped. noci is never green: no state:needs-human
-# and no auto-merge, and the caller warns that the repository runs no CI on
-# ready. No branch protection stands behind this grade; it is the gate.
+# graded) | pending | red | notrun (some CI suite ran nothing: all skipped or
+# neutral) | none (no CI reported at all) | green (at least one completed CI
+# run passed, and all else did).
+#
+# notrun is never a pass and never expires: CI exists here and has not run
+# on this head. none is the repository with no PR CI (or a head every
+# workflow's paths filter skipped): ready_ci_word holds it as pending for a
+# grace, READY_CI_GRACE_SECONDS (900) from the head's newest ready moment,
+# then reads it as noci, which proceeds to the ordinary state derivation
+# with a visible warning that the repository runs no PR CI. That is crew's
+# rule (crew#1018, the operator's ruling). No branch protection stands
+# behind this grade; it is the gate.
 READY_CI_GRACE_SECONDS="${READY_CI_GRACE_SECONDS:-900}"
 
 # The query the caller sends, with owner, name and number as variables.
@@ -52,7 +56,7 @@ READY_CI_QUERY='query($owner: String!, $name: String!, $number: Int!) {
     } } }
   } } }'
 
-ready_ci_grade() { # $1 = the head graded; payload on stdin → moved|pending|red|notrun|green
+ready_ci_grade() { # $1 = the head graded; payload on stdin → moved|pending|red|notrun|none|green
   jq -r --arg head "$1" --arg self "${SELF_WORKFLOW:-}" '
     def suite_grade:
       if any(.[]; .status != "COMPLETED") then "pending"
@@ -80,18 +84,19 @@ ready_ci_grade() { # $1 = the head graded; payload on stdin → moved|pending|re
           elif ($g | index("red")) != null then "red"
           elif ($g | index("notrun")) != null then "notrun"
           elif ($g | index("green")) != null then "green"
-          else "notrun" end
+          else "none" end
       end'
 }
 
-# ready_ci_word HEAD NOW — payload on stdin → green|red|pending|noci|moved.
-# notrun becomes pending inside the grace and noci after it; a ready moment
-# that cannot be read never starts the grace's clock, so it holds.
+# ready_ci_word HEAD NOW — payload on stdin → green|red|pending|notrun|noci|moved.
+# none becomes pending inside the grace and noci after it; a ready moment
+# that cannot be read never starts the grace's clock, so it holds. notrun
+# passes through: it holds for as long as it stands.
 ready_ci_word() {
   local payload grade since
   payload="$(cat)"
   grade="$(ready_ci_grade "$1" <<<"$payload" 2>/dev/null)" || grade=pending
-  [ "$grade" = notrun ] || { printf '%s\n' "${grade:-pending}"; return 0; }
+  [ "$grade" = none ] || { printf '%s\n' "${grade:-pending}"; return 0; }
   since="$(jq -r '.data.repository.pullRequest
       | ([.timelineItems.nodes[]?.createdAt // empty] | max) // .createdAt // empty
       | if . == null or . == "" then empty else fromdateiso8601 end' <<<"$payload" 2>/dev/null)" || since=""

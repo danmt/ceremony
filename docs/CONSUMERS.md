@@ -1052,9 +1052,7 @@ which has no `housekeeping.yml` until the PR merges, and a `pull_request`
 run reads the PR's own tree, where `refs-guard.yml` is gone. So read that
 one PR's body for a closing keyword by hand; every PR after it is guarded
 by the new job. The labels jobs are unaffected: the base branch's
-`labels.yml` still runs for it. A repo whose branch protection requires
-`refs-not-closing` sees that PR wait on it as "Expected" forever: an
-admin merges it past the rule, after the hand check. On a PR open across
+`labels.yml` still runs for it. On a PR open across
 the move, a red verdict of the old guard workflow stays in that
 workflow's own context, which the new guard never replaces: it clears on
 a push, or on a rerun of the old run from the Actions tab. And the old
@@ -1101,10 +1099,12 @@ it depends on the repository:
 | `actions`, or no line | the `release-label` job of the [housekeeping caller](#housekeeping-caller), on every PR event | the job's check run |
 | `crew` | crew's engine, whenever it sees the PR change (a push or a label); no runner | an App check run |
 
-**Branch protection must require `release-label`** on the default branch
-of every ceremony repository. Without the requirement the guard only
-reports. Add the requirement only once one of the two drivers posts the
-check, or every PR waits on it as "Expected" forever.
+**Ceremony's own gate enforces `release-label`.** The fleet uses no branch
+protection: the sweep grades the `release-label` check as a verdict about
+the pull request (as it grades `refs-not-closing`), so a red one keeps the
+pull request out of `state:needs-human` and off auto-merge, and crew's
+engine reads it the same way before it presses merge. A guard nothing
+posts gates nothing, so make sure one of the two drivers posts it.
 
 **The version files** come from `version_file=` in `.github/labels.conf`,
 with paths relative to the repository root. The value is everything after
@@ -1306,8 +1306,9 @@ move the sweep caller's `auto_merge` and `auto_merge_release` inputs into
 `.github/labels.conf` as `auto_merge=` and `auto_merge_release=` lines (the
 stub above passes neither, and a repository that skips this stops
 auto-merging), replace `housekeeping.yml` with the stub above (keeping your
-`runner:` routing), and add the guard job to CI. Branch protection keeps
-requiring `refs-not-closing`; the check name is unchanged.
+`runner:` routing), and add the guard job to CI. The check name,
+`refs-not-closing`, is unchanged, so the sweep and crew's engine keep
+grading it.
 
 **[`ceremony-upgrade`](#ceremony-upgrade--the-bump-run-for-you) makes this
 move at the `0.8.0` crossing** when `.github/labels.conf` already names
@@ -1322,8 +1323,8 @@ in force: with no `release_workflow` the Actions sweep never merged a
 release PR, so no line is written and the plan says so. It adds the guard
 job above to `ci.yml` with the old guard job's `runs-on:` and grant, unless
 a workflow that stays already has a `refs-not-closing` job running the
-guard: a guard step inside another job posts that job's check, not the one
-branch protection requires. Either way, the workflow carrying that job must
+guard: a guard step inside another job posts that job's check, not the
+`refs-not-closing` check the sweep and crew's engine grade. Either way, the workflow carrying that job must
 run on every pull request, with no filter on its `pull_request` trigger. It
 also adds the `release-trigger` job from
 [The trigger audit](#the-trigger-audit-one-release-merge-one-release-run)
@@ -1787,15 +1788,16 @@ not the check rollup, before it reads `state:needs-human` or auto-merges:
   or any check pending or expected, holds the pull request in
   `state:addressing`;
 - a suite whose runs were all skipped or neutral (the run a pull request
-  opened as a draft starts) has not run yet, and is never a pass;
+  opened as a draft starts) has not run yet, and is never a pass, however
+  long it stands;
 - green needs at least one completed CI run that passed at this head, and
   nothing red. The housekeeping caller's runs are never CI.
 - A head on which no CI reported at all is held for a grace of 15 minutes
-  from its newest ready moment, then read as **no CI**. No CI is never
-  green: the pull request stays out of `state:needs-human` and is never
-  auto-merged, and every sweep warns that the repository runs no CI on
-  ready. A `ci=ready` repository is expected to have CI that runs on a
-  pull request.
+  from its newest ready moment, then read as **no CI**, and the state
+  derives as it would without CI: `state:needs-human` and auto-merge are
+  allowed, as crew's engine allows them. Every sweep warns, once for the
+  repository, that it runs `ci=ready` with no PR CI. A `ci=ready`
+  repository is expected to have CI that runs on a pull request.
 
 Under `ci=push` the rollup reading is unchanged.
 
@@ -1813,7 +1815,7 @@ How the checks themselves read, and why the rollup is not enough:
 
 A workflow that filters `paths:` starts no run on a ready moment that
 matches no path, exactly as a push did; if no workflow runs at all, the
-head reads as no CI after the grace.
+head reads as no CI after the grace and proceeds with the warning.
 
 **Rerun servicing.** A red run on a ready head returns the pull request to
 draft before any `rerun-owed` servicing. A rerun that then passes leaves a
@@ -2315,7 +2317,7 @@ dispatch, and each guard's `if:` (`refs-not-closing`, and `release-label`
 from `0.8.0`) so the run a review starts on the PR head runs the guards
 too. A review run with a guard skipped would be the newest entry of that
 guard on that head, and a skipped entry grades as passing — it would hide a
-red guard from the sweep, and satisfy branch protection.
+red guard from the sweep, the only gate in front of the merge.
 
 ```yaml
 on:
@@ -2403,8 +2405,9 @@ box the message came from (never from a field of the message), and on
 `merge` merges with that method and with `head_sha` as the merge API's
 `sha`, so a push between the gate and the press fails the merge instead
 of landing unjudged code. Without an engine, a human maintainer reads the
-same gate and presses merge themselves wherever the dial allows. Branch protection still applies to that merge, `release-label`
-included.
+same gate and presses merge themselves wherever the dial allows. No branch
+protection stands behind that merge: the gate's own reading of the guards,
+`release-label` included, is the check.
 
 Maintainer merging is available at `0.8.0` and later.
 

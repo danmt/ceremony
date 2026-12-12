@@ -278,10 +278,11 @@ such as the panel roster live in that repo's own CONTRIBUTING.)
    machine partitions alike, admitting the ask on `SUCCESS` and `NONE`
    (#236). Under `ci=ready` it is not green at once: a ready head where no
    CI has run (nothing reported, or only skipped jobs) is pending for 15
-   minutes from the ready moment, then reads as no CI, which is never
-   green: the machine flags the repository as missing PR CI and never
-   reads the PR mergeable — a repository on `ci=ready` is expected to run
-   it (#645). The costs behind the
+   minutes from the ready moment, then reads as no CI and proceeds as it
+   would without CI, while the machine warns that the repository is
+   missing PR CI — a repository on `ci=ready` is expected to run it. Only
+   skipped jobs is different: CI exists and has not run, and that head is
+   never green (#645). The costs behind the
    line are asymmetric: a false green spends a three-reviewer round, a false
    red one author session. What the machine drops from the rollup before
    grading is crew's to describe.

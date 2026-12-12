@@ -216,11 +216,12 @@ release_judged() { # $1 = PR → "yes|no HEAD" from RELEASE_JUDGED, empty when a
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../../lib/ready-gate.sh"
 CI_MODE="${CI_MODE:-push}"
 # Under ci=ready, the head's CI as its check suites grade it (lib/ready-ci.sh):
-# moved | pending | red | notrun | green. Empty under ci=push and on a draft,
+# moved | pending | red | notrun | noci | green. Empty under ci=push and on a draft,
 # where nothing reads it.
 # shellcheck source=lib/ready-ci.sh
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../../lib/ready-ci.sh"
 READY_CI=""
+NOCI_WARNED=""  # the repository-level no-CI warning, once per sweep
 # The PR's GraphQL node id, set per PR by the sweep: the draft conversion's
 # one argument. Initialized for LABELS' reason — set -u in the fixtures.
 PR_NODE_ID=""
@@ -451,7 +452,7 @@ auto_merge_verdict() { # $1 = this pass's decide_state conclusion (#459, #468)
   is_fleet_login "$AUTHOR" || { echo SKIP:author; return; }
   [ "$MERGEABLE" = MERGEABLE ] || { echo SKIP:mergeable; return; }
   # Asked again here, not only through the state (#645): this is the press.
-  if [ "$CI_MODE" = ready ] && [ "${READY_CI:-}" != green ]; then
+  if [ "$CI_MODE" = ready ] && [ "${READY_CI:-}" != green ] && [ "${READY_CI:-}" != noci ]; then
     echo SKIP:ci-not-run
     return
   fi
@@ -878,10 +879,12 @@ decide_state() { # → the one state:* label this PR should carry
 
   # Under ci=ready the sweep is the merge gate, so needs-human also needs CI
   # that ran at this head and passed (#645): a head whose suites are pending,
-  # red, or ran nothing (the draft run's skips, or no CI at all after the
-  # grace) is not mergeable now. No branch protection stands behind this:
+  # red, or ran nothing (the draft run's skips) is not mergeable now. A
+  # repository with no PR CI at all proceeds after the grace (noci), with a
+  # warning, as crew's engine does. No branch protection stands behind this:
   # the sweep is the gate.
-  if [ "$s" = state:needs-human ] && [ "$CI_MODE" = ready ] && [ "${READY_CI:-}" != green ]; then
+  if [ "$s" = state:needs-human ] && [ "$CI_MODE" = ready ] &&
+    [ "${READY_CI:-}" != green ] && [ "${READY_CI:-}" != noci ]; then
     echo state:addressing; return
   fi
 
@@ -2300,9 +2303,14 @@ main() {
           red) CHECKS=FAILURE ;;
           green) ;;
           noci)
-            # A skipped CI must be visible, not silent.
-            echo "::warning::labels: #$n: no CI ran at head ${HEAD_SHA:0:12} within ${READY_CI_GRACE_SECONDS}s of ready — this ci=ready repository runs no PR CI; read as no CI, never mergeable" >&2
-            log "#$n: ci=ready: no CI ran at this head after the grace — read as no CI, never mergeable (the repository is missing PR CI)" ;;
+            # No CI at all after the grace proceeds, as crew's engine does, but
+            # never silently: one warning per sweep for the repository, and a
+            # log line per pull request.
+            if [ -z "$NOCI_WARNED" ]; then
+              echo "::warning::labels: $REPO runs ci=ready but no PR CI reported within ${READY_CI_GRACE_SECONDS}s of ready (first seen on #$n) — pull requests proceed without CI" >&2
+              NOCI_WARNED=yes
+            fi
+            log "#$n: ci=ready: no CI reported at this head after the grace — proceeding as no CI (the repository is missing PR CI)" ;;
           *) case "$CHECKS" in SUCCESS | NONE) CHECKS=PENDING ;; esac ;;
         esac
       fi
