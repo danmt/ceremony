@@ -481,8 +481,14 @@ check "...and a same-second push and PR suite: the worse" 0 "red" \
   grade "[$(suite $CI COMPLETED $T0 SUCCESS SUCCESS | ev pull_request),$(suite $CI COMPLETED $T0 FAILURE FAILURE | ev push)]"
 check "a cancelled suite beside a same-instant green suite of its file is superseded" 0 "green" \
   grade "[$(suite $CI COMPLETED $T0 CANCELLED CANCELLED | ev pull_request),$(suite $CI COMPLETED $T0 SUCCESS SUCCESS | ev pull_request)]"
-check "...and one with a newer green, of any event, is superseded" 0 "green" \
+check "...and one with a newer green of its event family is superseded (pull_request_target is pull_request's)" 0 "green" \
+  grade "[$(suite $CI COMPLETED $T0 CANCELLED CANCELLED | ev pull_request),$(suite $CI COMPLETED 2026-12-10T10:05:00Z SUCCESS SUCCESS | ev pull_request_target)]"
+check "...a push's green never supersedes a PR cancel" 0 "red" \
   grade "[$(suite $CI COMPLETED $T0 CANCELLED CANCELLED | ev pull_request),$(suite $CI COMPLETED 2026-12-10T10:05:00Z SUCCESS SUCCESS | ev push)]"
+check "...nor a same-instant PR green a push cancel" 0 "red" \
+  grade "[$(suite $CI COMPLETED $T0 CANCELLED CANCELLED | ev push),$(suite $CI COMPLETED $T0 SUCCESS SUCCESS | ev pull_request)]"
+check "...a push cancel is superseded by a newer push green" 0 "green" \
+  grade "[$(suite $CI COMPLETED $T0 CANCELLED CANCELLED | ev push),$(suite $CI COMPLETED $T0 SUCCESS SUCCESS | ev push)]"
 check "...a cancel that is the only suite of its file stays red" 0 "red" grade "[$(suite $CI COMPLETED $T0 CANCELLED CANCELLED)]"
 check "...or the newest" 0 "red" \
   grade "[$(suite $CI COMPLETED $T0 SUCCESS SUCCESS | ev pull_request),$(suite $CI COMPLETED 2026-12-10T10:05:00Z CANCELLED CANCELLED | ev pull_request)]"
@@ -552,6 +558,34 @@ check "...and # category: housekeeping takes it out, red and all" 0 "green" \
 check "a deploy workflow's pending blocks (rerun it, or recategorise it housekeeping)" 0 "pending" \
   grade "[$(suite $CI COMPLETED $T0 SUCCESS SUCCESS),$(suite .github/workflows/deploy.yml IN_PROGRESS $T0 - -)]" "" 2026-12-10T10:00:00Z \
   "[$(wf_entry "$CI" "$CI_YML"),$(wf_entry .github/workflows/deploy.yml $'# category: deploy\non:\n  pull_request:\n')]"
+
+# Round 5: the reader's types, BOM, comments and child values.
+facts() { printf '%b' "$1" | bash -c '. "$1"; ready_ci_workflow_facts' _ "$ROOT/lib/ready-ci.sh" | tr '\037' '|'; }
+check "types as same-indent items are read (bounded)" 0 "|yes||yes" facts 'on:\n  pull_request:\n    types:\n    - opened\n    - ready_for_review\n'
+check "...and a pull_request_target on synchronize, same-indent, covers" 0 "|yes||no" \
+  facts 'on:\n  pull_request_target:\n    types:\n    - opened\n    - synchronize\n'
+check "...with a comment among them" 0 "|yes|" facts 'on:\n  pull_request_target:\n    types:\n    # sync too\n    - synchronize\n'
+check "...on labeled only, does not" 0 "|no|" facts 'on:\n  pull_request_target:\n    types:\n    - labeled\n'
+for form in 'types: [opened,\n      synchronize]' 'types: *t' 'types: >\n      labeled'; do
+  check "pull_request_target types written ${form//\\n/ } are unread, and cover" 0 "|yes||unknown" \
+    facts "on:\n  pull_request_target:\n    $form\n"
+  check "...pull_request's are bounded unknown (the grade reads it as bounded)" 0 "|yes||unknown" \
+    facts "on:\n  pull_request:\n    $form\n"
+done
+check "a quoted types key is read" 0 "|no|" facts 'on:\n  pull_request_target:\n    "types": [labeled]\n'
+check "a one-line map as the trigger's value is read" 0 "|no|" facts 'on:\n  pull_request_target: {types: [labeled]}\n'
+check "...and its ready_for_review bounds pull_request" 0 "|yes||yes" facts 'on:\n  pull_request: {types: [ready_for_review]}\n'
+check "a child value that is not a map or null is unread (M4)" 0 "|yes||unknown" facts 'on:\n  pull_request: *pr\n'
+check "...as is one on pull_request_target, which then covers" 0 "|yes||unknown" facts 'on:\n  pull_request_target: *prt\n'
+check "...null and {} are no value" 0 "|yes||no" facts 'on:\n  pull_request: null\n  push: ~\n'
+check "empty types are the default" 0 "|yes|" facts 'on:\n  pull_request_target:\n    types: []\n'
+check "a trailing comment on a trigger is not a trigger (M8)" 0 "|no|" facts 'on: push # pull_request later\n'
+check "...nor in a block" 0 "|no|" facts 'on:\n  push: # pull_request\n'
+check "...and a trigger before a comment is" 0 "|yes|" facts 'on: pull_request # ci\n'
+check "a UTF-8 byte-order mark is dropped before on:" 0 "|yes|" facts '\xef\xbb\xbfon: pull_request\n'
+check "...and before the category" 0 "housekeeping|yes|" facts '\xef\xbb\xbf# category: housekeeping\non: pull_request\n'
+check "a merge key under on: is unknown" 0 "|unknown|" facts 'on:\n  <<: *trig\n'
+check "an explicit ? key is unknown" 0 "|unknown|" facts '? on\n: pull_request\n'
 
 READY_EPOCH="$(date -u -d 2026-12-10T10:00:00Z +%s)"
 word() { ready_ci_word h1 "$1" <<<"$2"; }

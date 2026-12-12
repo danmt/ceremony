@@ -121,12 +121,14 @@ PUSH_FACTS="$(jq -cn '{data: {repository: {
   workflows: {entries: [
     {path: ".github/workflows/housekeeping.yml", object: {text: "# category: housekeeping\nname: housekeeping\non:\n  pull_request_target:\n"}},
     {path: ".github/workflows/labeler.yml", object: {text: "# category: housekeeping\nname: Labeler\non:\n  pull_request_target:\n"}},
+    {path: ".github/workflows/sync.yml", object: {text: "# category: housekeeping\non:\n  pull_request_target:\n"}},
     {path: ".github/workflows/ci.yml", object: {text: "# category: test\nname: CI\non:\n  pull_request:\n"}}]},
-  pullRequest: {createdAt: "2026-12-10T09:00:00Z", headRefOid: "H1", labels: {nodes: []}, waivers: {nodes: []},
+  pullRequest: {createdAt: "2026-12-10T09:00:00Z", updatedAt: "2026-12-10T10:00:00Z", headRefOid: "H1", labels: {nodes: []}, waivers: {nodes: []},
     pushes: {nodes: []}, timelineItems: {nodes: []},
     commits: {nodes: [{commit: {oid: "H1", committedDate: "2026-12-10T10:00:00Z",
       checkSuites: {totalCount: 0, nodes: []}, status: {contexts: []}}}]}}}}}')"
 push_facts() { jq -c "${1:-.}" "${@:2}" <<<"$PUSH_FACTS" >"$TMP/fix/suites.json"; rm -f "$TMP/fix/suites.err"; }
+NO_CI='.data.repository.workflows.entries |= map(select(.path != ".github/workflows/ci.yml"))' 
 push_facts
 # shellcheck disable=SC2016 # a jq filter, not shell
 PUSH_WAIVED='.data.repository.pullRequest |= (.labels = {nodes: [{name: "ci:waived"}]}
@@ -180,15 +182,24 @@ at() { env NOW_EPOCH="$(date -u -d "$1" +%s)" PATH="$TMP/bin:$PATH" GH_FIX="$TMP
   bash "$CMD" --repo o/r --pr 3 --sender maint-bot --head H1; }
 at_merged() { at "$1" 2>&1; }
 rollup '[]'
-check "ci=push: no checks at all waits 15 minutes from the head's arrival" 1 "no checks have reported yet" \
+check "ci=push: no checks at all, with a covered PR workflow on the default branch, holds" 1 \
+  "no checks have reported yet, and the default branch runs CI on pull requests" at 2026-12-10T10:14:59Z
+check "...for as long as it lasts: no grace" 1 "the default branch runs CI on pull requests" at 2026-12-12T10:00:00Z
+push_facts "$NO_CI"
+check "with no covered workflow, no checks at all waits 15 minutes from the head's arrival" 1 "no checks have reported yet" \
   at 2026-12-10T10:14:59Z
 check "...then merges, with a warning (a behaviour change: it used to merge at once)" 0 "warning: #3 has no checks at all" \
   at_merged 2026-12-10T10:15:00Z
-push_facts '.data.repository.pullRequest.pushes.nodes = [{createdAt: "2026-12-10T11:00:00Z", afterCommit: {oid: "H1"}}]'
+push_facts "$NO_CI"' | .data.repository.pullRequest.updatedAt = "2026-12-10T12:00:00Z"'
+check "...an ordinary push of an old commit (opened 09:00, committed 10:00, pushed 12:00): the update dates it, and it holds" 1 \
+  "no checks have reported yet" at 2026-12-10T12:00:30Z
+push_facts '.data.repository.pullRequest.updatedAt = "2026-12-10T12:00:00Z"'
+check "...with a covered workflow too" 1 "the default branch runs CI on pull requests" at 2026-12-10T12:00:30Z
+push_facts "$NO_CI"' | .data.repository.pullRequest.pushes.nodes = [{createdAt: "2026-12-10T11:00:00Z", afterCommit: {oid: "H1"}}]'
 check "...a force-push of the head restarts the wait" 1 "no checks have reported yet" at 2026-12-10T11:14:00Z
-push_facts '.data.repository.pullRequest.pushes.nodes = [{createdAt: "2026-12-10T11:00:00Z", afterCommit: {oid: "H0"}}]'
+push_facts "$NO_CI"' | .data.repository.pullRequest.pushes.nodes = [{createdAt: "2026-12-10T11:00:00Z", afterCommit: {oid: "H0"}}]'
 check "...one of another head does not" 0 "merge" at 2026-12-10T10:15:00Z
-push_facts '.data.repository.pullRequest.commits.nodes[0].commit.committedDate = null | .data.repository.pullRequest.createdAt = null'
+push_facts "$NO_CI"' | .data.repository.pullRequest |= (.commits.nodes[0].commit.committedDate = null | .createdAt = null | .updatedAt = null)'
 check "...and an unread arrival holds" 1 "no checks have reported yet" at 2026-12-11T10:00:00Z
 push_facts
 rollup '[{"workflowName":"housekeeping","name":"labels","conclusion":"SUCCESS","startedAt":"2026-12-10T10:00:00Z"},{"workflowName":"housekeeping","name":"refs-not-closing","conclusion":"SUCCESS","startedAt":"2026-12-10T10:00:00Z"}]'
@@ -203,7 +214,9 @@ check "...a green housekeeping run beside the skips does not count as a run" 1 "
 rollup '[{"workflowName":"CI","name":"test","conclusion":"SKIPPED","startedAt":"2026-12-10T10:00:00Z"},{"workflowName":"housekeeping","name":"release-label","conclusion":"SUCCESS","startedAt":"2026-12-10T10:00:00Z"},{"workflowName":"housekeeping","name":"refs-not-closing","conclusion":"SUCCESS","startedAt":"2026-12-10T10:00:00Z"}]'
 check "...nor do the housekeeping guards' green verdicts" 1 "nothing ran" run_gate --repo o/r --pr 3 --sender maint-bot --head H1
 rollup '[{"workflowName":"CI","name":"test","conclusion":"SKIPPED","startedAt":"2026-12-10T10:00:00Z"},{"workflowName":"guards","name":"release-label","conclusion":"SUCCESS","startedAt":"2026-12-10T10:00:00Z"}]'
-check "...wherever the guards run" 1 "nothing ran" run_gate --repo o/r --pr 3 --sender maint-bot --head H1
+check "...but a check that shares a guard's name in another workflow is a run" 0 "merge" run_gate --repo o/r --pr 3 --sender maint-bot --head H1
+rollup '[{"workflowName":"CI","name":"test","conclusion":"SKIPPED","startedAt":"2026-12-10T10:00:00Z"},{"workflowName":".github/workflows/sync.yml","name":"sync","conclusion":"SUCCESS","startedAt":"2026-12-10T10:00:00Z"}]'
+check "...an unnamed housekeeping workflow, as the rollup names it by path, is not a run" 1 "nothing ran" run_gate --repo o/r --pr 3 --sender maint-bot --head H1
 rollup '[{"workflowName":"CI","name":"test","conclusion":"SKIPPED","startedAt":"2026-12-10T10:00:00Z"},{"workflowName":"Labeler","name":"label","conclusion":"SUCCESS","startedAt":"2026-12-10T10:00:00Z"}]'
 check "...nor a workflow the default branch marks housekeeping" 1 "nothing ran" run_gate --repo o/r --pr 3 --sender maint-bot --head H1
 rollup '[{"workflowName":"CI","name":"test","conclusion":"SUCCESS","startedAt":"2026-12-10T09:00:00Z"},{"workflowName":"CI","name":"test","conclusion":"SKIPPED","startedAt":"2026-12-10T10:00:00Z"}]'
@@ -217,6 +230,12 @@ check "ci=push: the maintainer's ci:waived after the head arrived lets the skips
   "a maintainer's ci:waived lets it through" at_merged 2026-12-10T11:00:00Z
 push_facts "$PUSH_WAIVED" --arg at 2026-12-10T09:30:00Z --arg t User --arg who maint-bot
 check "...not one from before the head arrived" 1 "nothing ran" run_gate --repo o/r --pr 3 --sender maint-bot --head H1
+push_facts "$PUSH_WAIVED"' | .data.repository.pullRequest.commits.nodes[0].commit.committedDate = "2026-12-10T08:00:00Z"' \
+  --arg at 2026-12-10T11:00:00Z --arg t User --arg who maint-bot
+rollup '[{"workflowName":"CI","name":"test","conclusion":"SKIPPED","startedAt":"2026-12-10T12:00:10Z"}]'
+check "...nor one from before the earliest check at the head (waived 11:00, the head's checks at 12:00)" 1 "nothing ran" \
+  run_gate --repo o/r --pr 3 --sender maint-bot --head H1
+rollup "$SKIPS"
 push_facts "$PUSH_WAIVED" --arg at 2026-12-10T10:30:00Z --arg t Bot --arg who maint-bot
 check "...nor an App's" 1 "nothing ran" run_gate --repo o/r --pr 3 --sender maint-bot --head H1
 push_facts "$PUSH_WAIVED" --arg at 2026-12-10T10:30:00Z --arg t User --arg who builder-bot

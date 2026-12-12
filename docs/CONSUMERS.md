@@ -1828,10 +1828,15 @@ types that run on a pull request's head (none given, or one of `reopened`,
 `synchronize`, `ready_for_review`). The `on:` key is read line by line, not
 by a YAML parser: the trigger names are the inline scalar, the items of an
 inline list, the keys of an inline map, and the keys or `- items` one
-level under a block `on:` (a column-0 list included). A branch, path or
-tag that happens to be named `pull_request` is not a trigger. An alias
-(`on: *x`) or a flow it cannot balance is unknown, and holds until the
-file is written plainly. A `pull_request_target` workflow that is not CI
+level under a block `on:` (a column-0 list included). A UTF-8 byte-order
+mark is dropped first. A branch, path or tag that happens to be named
+`pull_request` is not a trigger. An alias (`on: *x`, `- *x`, `<<: *x`), an
+explicit `? key` or a flow it cannot balance is unknown, and holds until
+the file is written plainly. `types:` are read as a one-line list, a
+scalar, `- items` at the key's indent or deeper, or a one-line `{types:
+...}` map as the trigger's value; types written as an alias, a block
+scalar or a multi-line flow are unread, which covers (and counts as naming
+`ready_for_review`). Empty types are the default. A `pull_request_target` workflow that is not CI
 (a labeler, an auto-assigner) belongs in `# category: housekeeping`: that
 takes it out of the grade entirely, red and all. A labeler on `types:
 [opened]` alone is not covered anyway, since a ready moment never runs it.
@@ -1839,21 +1844,32 @@ takes it out of the grade entirely, red and all. A labeler on `types:
 Under `ci=push` the sweep's rollup reading is unchanged. The merge gate
 grades the same rollup at the head with the rulings above. Red or pending
 refuses, and a check waiting on approval holds. What ran is read from the
-newest entry per check, leaving out the housekeeping caller, its guards
-(`refs-not-closing`, `release-label`) and every workflow the default
-branch marks `# category: housekeeping`. A guard's green is a verdict
-about the pull request, not CI. If everything else that reported skipped,
-nothing ran, and the gate refuses. If nothing else reported at all, the
-gate waits 15 minutes from the head's arrival, then passes with a warning.
-The head's arrival is the newest of the opening, the head commit's date
-and a force-push to that head. GitHub dates no ordinary push, so the
-commit's date stands in for it; an author who dates a commit later only
-waits longer. **This is a change for `ci=push` consumers**: the gate used
-to pass an all-skipped rollup, and no checks at all, at once. Under
-`ci=push`, `ci:waived` (below) lifts only the all-skipped refusal: a
-workflow whose every job is conditioned off for this change. It never
-lifts red, pending, a check waiting on approval, or the wait for no checks
-at all.
+newest entry per check. It leaves out the housekeeping caller, guards
+included, and every workflow the default branch marks `# category:
+housekeeping`, matched by its `name:` or, when it has none, by its path. A
+guard's green is a verdict about the pull request, not CI; a check that
+merely shares a guard's name in another workflow is a run.
+
+- If everything else that reported skipped, nothing ran, and the gate
+  refuses.
+- If nothing else reported at all and the default branch has a covered
+  pull-request workflow, CI has not run yet: the gate holds for as long as
+  that lasts, with no grace.
+- Only a repository with no covered workflow gets the grace: the gate
+  waits 15 minutes from the newest of the head's arrival and the pull
+  request's last update, then passes with a warning. The head's arrival is
+  the newest of the opening, the head commit's date and a force-push to
+  that head. GitHub dates no ordinary push and a commit's date can be old,
+  so the last update stands in for the push; it can only lengthen the
+  wait.
+
+**This is a change for `ci=push` consumers**: the gate used to pass an
+all-skipped rollup, and no checks at all, at once. Under `ci=push`,
+`ci:waived` (below) lifts only the all-skipped refusal: a workflow whose
+every job is conditioned off for this change. It counts only when applied
+after both the head's arrival and the earliest check at the head, so it
+never carries over to a later head. It never lifts red, pending, a check
+waiting on approval, or no checks at all.
 
 How the checks themselves read, and why the rollup is not enough:
 
@@ -1908,9 +1924,11 @@ workflow's word. A push suite also speaks when it is at least as new,
 and then the worse of the two wins. So a green pull request rerun clears
 an older red push run, but a newer push run never clears a pull
 request's red. A cancelled suite is dropped when a suite of the same workflow
-file that was not cancelled is as new or newer: the cancel a concurrency
+file and the same event family, not cancelled, is as new or newer:
+`pull_request` and `pull_request_target` are one family, and any other
+event (a push, a dispatch) is its own. That is the cancel a concurrency
 group makes as the ready run starts, or a run cancelled under a newer run
-of the file. A cancel that is the newest of its file stays red.
+of the file. Otherwise a cancel stays red.
 
 **Rerun servicing.** A red run on a ready head returns the pull request to
 draft before any `rerun-owed` servicing. A rerun that then passes leaves a
@@ -2494,8 +2512,10 @@ order:
    workflow a maintainer's `ci:waived` lets through), under `ci=push` the
    check rollup the sweep grades. Under `ci=push` it passes when at least
    one check that is not housekeeping ran and passed, when everything
-   skipped and a maintainer's `ci:waived` came after the head, or when
-   there were no checks at all 15 minutes after the head arrived. The
+   skipped and a maintainer's `ci:waived` came after the head and its
+   first check, or when a repository with no covered workflow had no
+   checks at all 15 minutes after the head arrived or the pull request
+   last changed. The
    command reads the default branch's workflows and the pull request's
    label events for this. A
    rerun or a status that went red after the sweep labelled the PR refuses

@@ -105,14 +105,18 @@ if [ "$PR_STATE" = open ] && [ "$DRAFT" = false ] && [ "$HEAD_SHA" = "$approved"
     # ci=push: the check rollup, read as lib/checks.sh reads it for the
     # sweep (red or pending refuses), with the rulings the suite grade
     # applies (#645). What ran is read from the newest entry per check,
-    # leaving out the housekeeping caller, its guards and any workflow the
-    # default branch marks `# category: housekeeping`: a guard's green is a
-    # verdict about the pull request, not CI. Something ran and passed:
-    # mergeable. Everything that reported skipped: nothing ran, which
-    # refuses unless a maintainer's ci:waived, applied after the head
-    # arrived, says so. Nothing reported: wait READY_CI_GRACE_SECONDS from
-    # the head's arrival, then pass with a warning. A check waiting on
-    # approval holds.
+    # leaving out the housekeeping caller (its guards included) and every
+    # workflow the default branch marks `# category: housekeeping`, matched
+    # by `name:` or, unnamed, by path: their green is a verdict about the
+    # pull request, not CI. Something ran and passed: mergeable. Everything
+    # that reported skipped: nothing ran, which refuses unless a
+    # maintainer's ci:waived came after both the head's arrival and the
+    # earliest check at the head. Nothing reported: with a covered
+    # pull-request workflow on the default branch, that is CI not yet run,
+    # and it holds for as long as it lasts; with none, wait
+    # READY_CI_GRACE_SECONDS from the head's arrival or the pull request's
+    # last update, whichever is newer, then pass with a warning. A check
+    # waiting on approval holds.
     rollup=""
     guarded_read rollup gh pr view "$pr" -R "$repo" --json statusCheckRollup ||
       nope "cannot read the checks of #$pr: $(read_failure_reason "$READ_FAILURE_STDERR")"
@@ -125,18 +129,23 @@ if [ "$PR_STATE" = open ] && [ "$DRAFT" = false ] && [ "$HEAD_SHA" = "$approved"
     self="${SELF_WORKFLOW:-housekeeping}" graded="${SELF_GRADED-refs-not-closing release-label}"
     state="$(SELF_WORKFLOW="$self" SELF_GRADED="$graded" checks_state <<<"$rollup" 2>/dev/null)" ||
       nope "the checks of #$pr read back unparseable"
-    outcomes="$(jq -r --arg self "$self" --arg graded "$graded" --argjson facts "$push_facts" '
-      ($graded | split(" ") | map(select(. != ""))) as $guards
-      | [ (.statusCheckRollup // [])[]
+    outcomes="$(jq -r --arg self "$self" --argjson facts "$push_facts" '
+      [ (.statusCheckRollup // [])[]
           | {wf: (.workflowName // ""), name: (.name // .context // ""),
              at: (.completedAt // .startedAt // .createdAt // ""),
              word: ((.conclusion // .state // "") | ascii_upcase)}
-          | select(.wf != $self and (.name as $n | $guards | index($n)) == null
-                   and (.wf as $w | $facts.housekeeping | index($w)) == null) ]
+          | select(.wf != $self and (.wf as $w | $facts.housekeeping | index($w)) == null) ]
       | group_by([.wf, .name]) | map(max_by(.at) | .word) | unique | join(" ")' <<<"$rollup" 2>/dev/null)" ||
       nope "the checks of #$pr read back unparseable"
-    waived="$(jq -r '.waived' <<<"$push_facts")"
-    arrival="$(jq -r '.arrival // empty' <<<"$push_facts")"
+    # The earliest check at the head: a waiver must be newer than it.
+    first_check="$(jq -r '[(.statusCheckRollup // [])[] | (.startedAt // .createdAt // empty)
+        | try (sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601) catch empty] | min // empty' <<<"$rollup" 2>/dev/null || true)"
+    waived="$(jq -r --arg first "$first_check" '
+      .waiver_at as $at
+      | if $at == null or .arrival == null or $first == "" then false
+        else $at > .arrival and $at > ($first | tonumber) end' <<<"$push_facts")"
+    wait_from="$(jq -r '.wait_from // empty' <<<"$push_facts")"
+    covered="$(jq -r '.covered // 0' <<<"$push_facts")"
     case "$state" in
       UNREADABLE) nope "the checks of #$pr read back without a rollup" ;;
       SUCCESS | NONE)
@@ -147,11 +156,13 @@ if [ "$PR_STATE" = open ] && [ "$DRAFT" = false ] && [ "$HEAD_SHA" = "$approved"
           CI_AT_HEAD=pass
         elif [ -n "$outcomes" ]; then
           CI_AT_HEAD="every check at the head skipped: nothing ran"
-        elif [ -n "$arrival" ] && [ $(( ${NOW_EPOCH:-$(date +%s)} - arrival )) -ge "$READY_CI_GRACE_SECONDS" ]; then
+        elif [ "$covered" -gt 0 ]; then
+          CI_AT_HEAD="no checks have reported yet, and the default branch runs CI on pull requests"
+        elif [ -n "$wait_from" ] && [ $(( ${NOW_EPOCH:-$(date +%s)} - wait_from )) -ge "$READY_CI_GRACE_SECONDS" ]; then
           echo "ceremony-merge-gate: warning: #$pr has no checks at all at $HEAD_SHA; passing as no CI after ${READY_CI_GRACE_SECONDS}s" >&2
           CI_AT_HEAD=pass
         else
-          CI_AT_HEAD="no checks have reported yet (held ${READY_CI_GRACE_SECONDS}s from the head's arrival)"
+          CI_AT_HEAD="no checks have reported yet (held ${READY_CI_GRACE_SECONDS}s from the head's arrival or the last update)"
         fi ;;
       *)
         if jq -e '[(.statusCheckRollup // [])[] | (.conclusion // "") | ascii_upcase] | index("ACTION_REQUIRED") != null' <<<"$rollup" >/dev/null 2>&1; then

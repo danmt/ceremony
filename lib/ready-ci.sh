@@ -68,7 +68,7 @@ READY_CI_QUERY='query($owner: String!, $name: String!, $number: Int!) {
       ... on Tree { entries { path object { ... on Blob { text } } } }
     }
     pullRequest(number: $number) {
-      createdAt headRefOid
+      createdAt updatedAt headRefOid
       labels(first: 100) { nodes { name } }
       waivers: timelineItems(last: 100, itemTypes: [LABELED_EVENT]) {
         nodes { ... on LabeledEvent { createdAt actor { __typename login } label { name } } } }
@@ -94,20 +94,25 @@ READY_CI_WAIVER_LABEL="ci:waived"
 
 # ready_ci_workflow_facts — one workflow file's text on stdin →
 # "<category>\037<cover>\037<name>\037<bounded>" (a unit separator, so an
-# empty field survives the read): its `# category:` (first
-# non-blank line), whether it runs on pull requests (yes | no | unknown), its
-# `name:`, and whether a pull-request trigger names ready_for_review in its
-# `types:` (yes | no), so a ready moment starts a run of it. Types it cannot
-# read (an inline map) count as naming it.
+# empty field survives the read): its `# category:` (first non-blank line),
+# whether it runs on pull requests (yes | no | unknown), its `name:`, and
+# whether a ready moment starts a run of it: a pull-request trigger whose
+# `types:` name ready_for_review (yes), none does (no), or types it cannot
+# read (unknown, which the grade treats as yes: bounded by the ready moment).
+# A UTF-8 byte-order mark on the first line is dropped before both readings.
 # A line-oriented reading of the `on:` key, not a YAML parser: it takes the
 # trigger names only where YAML puts them — the inline scalar, the items of
 # an inline [list] or the keys of an inline {map}, or the keys and `- items`
 # one level under a block `on:` (a column-0 sequence included) — so a branch,
-# path or tag named pull_request is not a trigger. An alias (`on: *x`), a
-# block scalar or an unbalanced flow is unknown, which holds. A
-# pull_request_target trigger covers unless its `types:` name none of
-# reopened, synchronize or ready_for_review (a labeler on `opened` only never
-# runs on a ready moment); types it cannot read cover.
+# path or tag named pull_request is not a trigger. An alias (`on: *x`, an
+# item `- *x`, a merge key `<<:`), an explicit `? key`, a block scalar or an
+# unbalanced flow is unknown, which holds. A pull_request_target trigger
+# covers unless its `types:` name none of reopened, synchronize or
+# ready_for_review (a labeler on `opened` only never runs on a ready
+# moment). Types are read as a one-line [list], a scalar, `- items` under
+# the key (at its indent or deeper), or a one-line {types: ...} map as the
+# trigger's value; an alias, a block scalar or a multi-line or unbalanced
+# flow is unread, and unread types cover. Empty types are the default.
 ready_ci_workflow_facts() {
   awk '
     function trim(s) { sub(/^[ \t]+/, "", s); sub(/[ \t\r]+$/, "", s); return s }
@@ -130,45 +135,86 @@ ready_ci_workflow_facts() {
     }
     function ind(l) { match(l, /^ */); return RLENGTH }
     function add(t) { t = unq(t); if (t != "") trig[t] = 1 }
-    function flowitem(x, kind,    k, v) {
-      x = trim(x); if (x == "") return
-      if (kind == "{") {
-        k = x; sub(/[ \t]*:.*$/, "", k); add(k)
-        v = x; sub(/^[^:]*:[ \t]*/, "", v)
-        if (x ~ /:/ && trim(v) != "") unread[unq(k)] = 1
-      } else add(x)
+    # The depth-1 items of a one-line flow v ([...] or {...}) into arr;
+    # their count, or -1 when it does not balance on this line.
+    function items(v, arr,    kind, cl, i, c, d, cur, n) {
+      v = trim(v); kind = substr(v, 1, 1); cl = (kind == "[") ? "]" : "}"
+      if (substr(v, length(v), 1) != cl) return -1
+      v = substr(v, 2, length(v) - 2); d = 0; cur = ""; n = 0
+      for (i = 1; i <= length(v); i++) {
+        c = substr(v, i, 1)
+        if (c == "[" || c == "{") d++
+        else if (c == "]" || c == "}") d--
+        if (d < 0) return -1
+        if (c == "," && d == 0) { if (trim(cur) != "") arr[++n] = trim(cur); cur = "" } else cur = cur c
+      }
+      if (d != 0) return -1
+      if (trim(cur) != "") arr[++n] = trim(cur)
+      return n
+    }
+    function keyof(x,    k) { k = x; sub(/[ \t]*:.*$/, "", k); return unq(k) }
+    function valof(x,    v) { if (x !~ /:/) return ""; v = x; sub(/^[^:]*:[ \t]*/, "", v); return trim(v) }
+    function flow(v,    arr, n, j, k, kind) {
+      kind = substr(trim(v), 1, 1)
+      n = items(v, arr)
+      if (n < 0) { unknown = 1; return }
+      for (j = 1; j <= n; j++) {
+        if (kind == "{") { k = keyof(arr[j]); add(k); if (valof(arr[j]) != "") unread[k] = 1 }
+        else if (arr[j] ~ /^[*&[{]/) unknown = 1
+        else add(arr[j])
+      }
+    }
+    # A types value v for trigger k: a one-line list or a scalar; anything
+    # else (alias, block scalar, map, multi-line flow) is unread.
+    function typesval(k, v,    arr, n, j) {
+      if (v ~ /^&[^ \t]+/) { sub(/^&[^ \t]+[ \t]*/, "", v); v = trim(v) }
+      typesset[k] = 1
+      if (v == "") { intypes = 1; return }
+      if (v ~ /^[*|>{]/) { unread[k] = 1; return }
+      if (v ~ /^\[/) {
+        n = items(v, arr)
+        if (n < 0) { unread[k] = 1; return }
+        for (j = 1; j <= n; j++) types[k] = types[k] " " unq(arr[j])
+        return
+      }
+      types[k] = types[k] " " unq(v)
+    }
+    # The value written on the trigger key line itself.
+    function childval(k, v,    arr, n, j) {
+      if (v == "" || v ~ /^(\{\}|null|~)$/) return
+      if (k != "pull_request" && k != "pull_request_target") return
+      if (v ~ /^\{/) {
+        n = items(v, arr)
+        if (n < 0) { unread[k] = 1; return }
+        for (j = 1; j <= n; j++) if (keyof(arr[j]) == "types") typesval(k, valof(arr[j]))
+        intypes = 0
+        return
+      }
+      unread[k] = 1
     }
     function istype(k, t,    n, j, ts, list) {
       list = types[k]; gsub(/[,"\047]/, " ", list); n = split(list, ts, /[ \t]+/)
       for (j = 1; j <= n; j++) if (ts[j] == t) return 1
       return 0
     }
-    # Does trigger k run on a ready moment (bounded) / at all on a PR head?
-    function readies(k) { return unread[k] || (typesset[k] && istype(k, "ready_for_review")) }
+    function hastypes(k,    list) { list = types[k]; gsub(/[ \t,"\047]/, "", list); return typesset[k] && list != "" }
+    # Does trigger k run on a ready moment (yes | no | unknown) / on a PR head at all?
+    function readies(k) {
+      if (unread[k]) return "unknown"
+      return (hastypes(k) && istype(k, "ready_for_review")) ? "yes" : "no"
+    }
     function prtruns(k) {
-      if (unread[k] || !typesset[k]) return 1
+      if (unread[k] || !hastypes(k)) return 1
       return istype(k, "ready_for_review") || istype(k, "synchronize") || istype(k, "reopened")
     }
-    function flow(v,    kind, cl, i, c, d, cur) {
-      v = trim(v); kind = substr(v, 1, 1); cl = (kind == "[") ? "]" : "}"
-      if (substr(v, length(v), 1) != cl) { unknown = 1; return }
-      v = substr(v, 2, length(v) - 2); d = 0; cur = ""
-      for (i = 1; i <= length(v); i++) {
-        c = substr(v, i, 1)
-        if (c == "[" || c == "{") d++
-        else if (c == "]" || c == "}") d--
-        if (c == "," && d == 0) { flowitem(cur, kind); cur = "" } else cur = cur c
-      }
-      if (d != 0) { unknown = 1; return }
-      flowitem(cur, kind)
-    }
-    { raw = $0; sub(/\r$/, "", raw) }
+    { raw = $0; if (NR == 1 && substr(raw, 1, 3) == "\357\273\277") raw = substr(raw, 4); sub(/\r$/, "", raw) }
     !catdone && raw !~ /^[ \t]*$/ {
       catdone = 1
       if (raw ~ /^#[ \t]*category:[ \t]*[a-z]+[ \t]*$/) { c = raw; sub(/^#[ \t]*category:[ \t]*/, "", c); category = trim(c) }
     }
     { line = nocomment(raw); sub(/[ \t]+$/, "", line) }
     line ~ /^[ \t]*$/ { next }
+    ind(line) == 0 && line ~ /^\?/ { unknown = 1; inon = 0; next }
     ind(line) == 0 && line !~ /^-/ {
       inon = 0
       if (line ~ /^name[ \t]*:/ && name == "") { name = line; sub(/^name[ \t]*:[ \t]*/, "", name); name = unq(name) }
@@ -187,30 +233,35 @@ ready_ci_workflow_facts() {
       if (child < 0) child = i
       if (i < child) { unknown = 1; next }
       if (i == child) {
-        intypes = 0
-        if (body ~ /^-/) { x = body; sub(/^-[ \t]*/, "", x); if (x ~ /^[[{*]/) unknown = 1; else add(x); cur = ""; next }
-        k = body; sub(/[ \t]*:.*$/, "", k); k = unq(k); add(k); cur = k; typesind = ""
-        v = body; sub(/^[^:]*:[ \t]*/, "", v)
-        if (body ~ /:/ && v != "" && v !~ /^(\{\}|null|~)$/) unread[k] = 1
+        intypes = 0; typesind = ""
+        if (body ~ /^-/) { x = body; sub(/^-[ \t]*/, "", x); if (x ~ /^[[{*&]/) unknown = 1; else add(x); cur = ""; next }
+        k = keyof(body)
+        if (k == "<<") { unknown = 1; cur = ""; next }
+        add(k); cur = k
+        childval(k, valof(body))
         next
       }
       if ((cur != "pull_request" && cur != "pull_request_target") || unread[cur]) next
-      if (typesind == "" && body ~ /^types[ \t]*:/) {
-        typesind = i; typesset[cur] = 1; v = body; sub(/^types[ \t]*:[ \t]*/, "", v)
-        if (v ~ /^\[/) { gsub(/[][]/, " ", v); types[cur] = types[cur] " " v }
-        else if (v != "") types[cur] = types[cur] " " v
-        else intypes = 1
-        next
+      if (intypes) {
+        if (body ~ /^-/ && i >= typesind) {
+          x = body; sub(/^-[ \t]*/, "", x)
+          if (x ~ /^[*&[{|>]/) unread[cur] = 1; else types[cur] = types[cur] " " unq(x)
+          next
+        }
+        if (i <= typesind) intypes = 0
+        else next
       }
-      if (intypes && i > typesind && body ~ /^-/) { x = body; sub(/^-[ \t]*/, "", x); types[cur] = types[cur] " " x; next }
-      if (intypes && i <= typesind) intypes = 0
+      if (typesind == "" && keyof(body) == "types") { typesind = i; typesval(cur, valof(body)); next }
     }
     END {
       cover = "no"; bounded = "no"
       if ("pull_request" in trig) cover = "yes"
       if (("pull_request_target" in trig) && prtruns("pull_request_target")) cover = "yes"
-      if ((("pull_request" in trig) && readies("pull_request")) ||
-          (("pull_request_target" in trig) && readies("pull_request_target"))) bounded = "yes"
+      for (k in trig) if (k == "pull_request" || k == "pull_request_target") {
+        r = readies(k)
+        if (r == "yes") bounded = "yes"
+        else if (r == "unknown" && bounded != "yes") bounded = "unknown"
+      }
       if (unknown) cover = "unknown"
       gsub(/\037/, " ", name)
       printf "%s\037%s\037%s\037%s\n", category, cover, name, bounded
@@ -235,13 +286,13 @@ _ready_ci_files() {
   while IFS=$'\t' read -r path text; do
     [ -n "$path" ] || continue
     if [ "$text" = - ]; then
-      category="" cover=unknown name="" bounded=yes
+      category="" cover=unknown name="" bounded=unknown
     else
       facts="$(printf '%s' "$text" | base64 -d | ready_ci_workflow_facts)" || return 1
       IFS=$'\037' read -r category cover name bounded <<<"$facts"
     fi
     out+="$(jq -cn --arg p "$path" --arg c "$category" --arg v "${cover:-unknown}" --arg n "$name" \
-      --arg b "${bounded:-yes}" '{path: $p, category: $c, cover: $v, name: $n, bounded: ($b == "yes")}'),"
+      --arg b "${bounded:-unknown}" '{path: $p, category: $c, cover: $v, name: $n, bounded: ($b != "no")}'),"
   done <<<"$listing"
   printf '[%s]\n' "${out%,}"
 }
@@ -262,18 +313,22 @@ READY_CI_JQ_DEFS='
     [ $pr.createdAt, ($pr.commits.nodes[0].commit.committedDate // empty),
       ($pr.pushes.nodes[]? | select((.afterCommit.oid // "") == $head) | .createdAt) ]
     | map(epoch) | map(select(. != null)) | max;
-  # The waiver: the label is on the pull request now, and its newest
-  # application was by a maintainer (a user, never an App), strictly after
-  # $after.
-  def waiver_applied($pr; $maintainers; $label; $after):
+  # The waiver: when the label is on the pull request now and its newest
+  # application was by a maintainer (a user, never an App), that
+  # application'"'"'s time; otherwise null.
+  def waiver_at($pr; $maintainers; $label):
     ($maintainers | ascii_downcase | split(" ") | map(select(. != ""))) as $m
     | ([$pr.labels.nodes[]?.name] | any(. == $label)) as $carried
     | ([$pr.waivers.nodes[]? | select((.label.name // "") == $label)] | sort_by(.createdAt) | last) as $last
     | ($last.actor.login // "" | ascii_downcase) as $who
-    | if ($carried | not) or $last == null or $after == null then false
-      elif ($last.actor.__typename // "") != "User" then false
-      elif ([$m[] | select(. == $who)] | length) == 0 then false
-      else ((($last.createdAt // "") | epoch) // 0) > $after end;
+    | if ($carried | not) or $last == null then null
+      elif ($last.actor.__typename // "") != "User" then null
+      elif ([$m[] | select(. == $who)] | length) == 0 then null
+      else (($last.createdAt // "") | epoch) end;
+  # ...applied strictly after $after.
+  def waiver_applied($pr; $maintainers; $label; $after):
+    waiver_at($pr; $maintainers; $label) as $at
+    | $at != null and $after != null and $at > $after;
 '
 
 ready_ci_grade() { # $1 = the head graded; payload on stdin → moved|red|pending|notrun|missing|waived|green|none
@@ -351,16 +406,19 @@ ready_ci_grade() { # $1 = the head graded; payload on stdin → moved|red|pendin
             | select(($actions | not) or ($file != null and ($unbounded | index($file)) != null)
                      or ($since != null and $ep >= $since - $skew))
             | {file: $file, app: (.app.slug // "?"), event: (.workflowRun.event // ""), ep: $ep, grade: suite_grade,
-               cancelled: ((.conclusion // "") == "CANCELLED")} ] as $suites
-        # A cancelled suite is superseded by a suite of the same file that
-        # was not cancelled and is as new or newer, as crew rules: the cancel
-        # a concurrency group makes when the ready run starts, or a PR run
-        # cancelled under a newer run of the file. Otherwise it stays red.
+               cancelled: ((.conclusion // "") == "CANCELLED")}
+            | .family = (if .event | pr_event then "pull_request" else .event end) ] as $suites
+        # A cancelled suite is superseded by a suite of the same file and the
+        # same event family (pull_request and pull_request_target are one
+        # family; any other event is its own) that was not cancelled and is
+        # as new or newer: the cancel a concurrency group makes when the
+        # ready run starts, or a run cancelled under a newer run of the file.
+        # Otherwise it stays red.
         | ($suites | map(select(.file != null)) | group_by(.file)
            | map(. as $all
                  | [$all[] | . as $s
                     | select(($s.cancelled | not)
-                             or ([$all[] | select((.cancelled | not) and .ep >= $s.ep)] | length) == 0)]
+                             or ([$all[] | select((.cancelled | not) and .family == $s.family and .ep >= $s.ep)] | length) == 0)]
                  | {file: .[0].file, grade: file_grade})) as $byfile
         | ($byfile | map(select(.file as $f | ($covered // []) | index($f) != null))) as $coveredfiles
         | ($byfile | map(select(.file as $f | ($covered // []) | index($f) == null))) as $otherfiles
@@ -409,9 +467,16 @@ ready_ci_since() {
 }
 
 # ready_ci_push_facts HEAD — payload on stdin → one JSON line for the merge
-# gate under ci=push: {arrival: the head's arrival (epoch or null), waived:
-# the waiver applied after it, housekeeping: the `name:`s of the default
-# branch's housekeeping workflows}.
+# gate under ci=push:
+#   covered       how many covered pull-request workflows the default branch
+#                 has (then no checks at all is never no CI)
+#   wait_from     the newest of the head's arrival and the pull request's
+#                 updatedAt: the no-checks grace runs from it (updatedAt only
+#                 ever lengthens the wait)
+#   arrival       the head's arrival
+#   waiver_at     when a maintainer's ci:waived now on it was applied, or null
+#   housekeeping  the default branch's housekeeping workflows as the rollup
+#                 names them: their `name:`, or their path when unnamed
 ready_ci_push_facts() {
   local payload files
   payload="$(cat)"
@@ -420,9 +485,13 @@ ready_ci_push_facts() {
     --arg wlabel "$READY_CI_WAIVER_LABEL" "$READY_CI_JQ_DEFS"'
     (.data.repository.pullRequest // {}) as $pr
     | arrival($pr; $head) as $arrival
-    | {arrival: $arrival,
-       waived: waiver_applied($pr; $maintainers; $wlabel; $arrival),
-       housekeeping: ($files // [] | map(select(.category == "housekeeping" and .name != "") | .name))}' <<<"$payload"
+    | {covered: ($files // [] | map(select(.cover != "no"
+         and ((.category as $k | ["housekeeping", "release", "build", "deploy"] | index($k)) == null))) | length),
+       arrival: $arrival,
+       wait_from: ([$arrival, (($pr.updatedAt // "") | epoch)] | map(select(. != null)) | max),
+       waiver_at: waiver_at($pr; $maintainers; $wlabel),
+       housekeeping: ($files // [] | map(select(.category == "housekeeping")
+         | if .name != "" then .name else .path end))}' <<<"$payload"
 }
 
 # ready_ci_waivers CONF → the maintainer= logins, one line; empty when there
