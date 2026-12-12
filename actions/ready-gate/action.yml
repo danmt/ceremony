@@ -1,0 +1,17 @@
+name: Ready gate
+description: >-
+  CI on ready (#645): under `ci=ready` in .github/labels.conf, return a ready
+  pull request to draft when a push lands on it (pull_request_target,
+  synchronize) or when a test or guard run on its ready head goes red
+  (workflow_run, completed). Converting a draft is a no-op. Reads the event,
+  the pull request and labels.conf through the API and checks out nothing,
+  so the privileged token never meets PR code. Under `ci=push`, or with no
+  `ci=` line, it reads labels.conf and stops.
+runs:
+  using: composite
+  steps:
+    - name: a ready head is a tested head
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: bash "$GITHUB_ACTION_PATH/run.sh"

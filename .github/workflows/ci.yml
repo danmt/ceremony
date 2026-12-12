@@ -3,14 +3,26 @@ name: CI
 
 on:
   pull_request:
+    # CI on ready (#645): opened ready, reopened, or marked ready — never on a
+    # push. This repository runs ci=ready, so a push to a ready pull request
+    # returns it to draft (self-housekeeping's ready-gate) instead.
+    types: [opened, reopened, ready_for_review]
   push:
     branches: [main]
 
 permissions:
   contents: read
 
+# A ready, draft, ready flip does not stack runs: the newer ready moment
+# cancels the older run. Pushes to main never cancel.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   test:
+    # A pull request opened as a draft starts nothing (#645).
+    if: github.event.pull_request.draft != true
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -80,7 +92,7 @@ jobs:
   # live door from CI. A pull_request event can never satisfy either
   # door's `if:`.
   release-exercise:
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' && github.event.pull_request.draft != true
     uses: ./.github/workflows/release-exercise.yml
 
   # The self-guards (issue #11): this repo eats exactly what it serves. The
@@ -95,6 +107,7 @@ jobs:
   # eviction note — the file backend hardcodes the VERSION name, so a
   # scratch write would SHADOW the real file, not sit beside it.
   self-guards:
+    if: github.event.pull_request.draft != true
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -135,6 +148,7 @@ jobs:
   # version source, so it is immune to the VERSION-shadowing problem that
   # evicted the other two.)
   action-exercise:
+    if: github.event.pull_request.draft != true
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -172,6 +186,7 @@ jobs:
   # override; no ref carrying docs/VENDORED.txt exists to fetch until this
   # lands, and the exercised bytes should be THIS PR's anyway).
   docs-sync-exercise:
+    if: github.event.pull_request.draft != true
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0

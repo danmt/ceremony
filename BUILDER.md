@@ -352,6 +352,15 @@ Waiting there is compliance — again the request's wait, not the
 declaration's — and `blocker:unrequested` does not fire while a head's
 checks are pending or red (#236).
 
+**Where the repository runs CI on ready (`ci=ready` in its
+`.github/labels.conf`), push only to a draft.** CI runs when the PR is
+opened ready, reopened or marked ready, and never on a push, so CI runs
+on exactly the head the panel reviews. A push to a ready PR, a red run on
+its ready head, and a round that closes without full approval each return
+it to draft; you mark it ready again when the work is done, and that is
+what runs CI on the new head. To retry a failure that is not your code's,
+mark the head ready again rather than rerunning the old run (#645).
+
 ## The round cap
 
 **A PR carries at most five rounds.** The cap fires at the event that would

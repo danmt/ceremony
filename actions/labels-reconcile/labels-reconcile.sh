@@ -209,6 +209,15 @@ release_judged() { # $1 = PR → "yes|no HEAD" from RELEASE_JUDGED, empty when a
 # setting written for another tool never reads as a malformed label row.
 # shellcheck source=lib/settings.sh
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../../lib/settings.sh"
+# CI on ready (#645): the ci= setting, read once per sweep in main. Push is
+# the default and converts nothing, so a fixture or a caller that never reads
+# the conf keeps every PR exactly as ready as it found it.
+# shellcheck source=lib/ready-gate.sh
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../../lib/ready-gate.sh"
+CI_MODE="${CI_MODE:-push}"
+# The PR's GraphQL node id, set per PR by the sweep: the draft conversion's
+# one argument. Initialized for LABELS' reason — set -u in the fixtures.
+PR_NODE_ID=""
 
 log() { printf 'labels: %s\n' "$*"; }
 
@@ -1014,6 +1023,103 @@ round_state() { # → the state the REVIEW ROUND alone implies; knows no branch 
 }
 
 # ---------------------------------------------------------------------------
+# Round close returns a ready PR to draft (#645), under ci=ready only.
+#
+# AT ROUND CLOSE, NEVER AT THE FIRST CHANGES-REQUESTED VERDICT. A round closes
+# when every required reviewer has an opinionated verdict (approve or
+# changes-requested) at the current head and none is still requested. Drafting
+# a PR at the first changes-requested verdict would freeze the panelists still
+# reviewing it — reviewers hold drafts — and the round would no longer be
+# answered whole. This is the same predicate crew's builder converts on, so the
+# two are idempotent in either order: converting a draft is a no-op.
+#
+# Verdicts must be AT the head. A changes-requested verdict on an older head
+# blocks the round (bot_verdict) but does not close one: the builder answered it
+# with a push, re-readied, and CI may be running before the panel is asked
+# again — drafting then would undo the builder's own ready.
+#
+# THE LICENCE IS SPENT BY A LATER READY. A builder who answers a round without a
+# push (a declined request, an explanation) marks the unchanged head ready
+# again; a ReadyForReviewEvent newer than the round's newest verdict means that,
+# and the PR stays ready so the panel can be asked again.
+# ---------------------------------------------------------------------------
+
+round_close_verdicts() { # → the required reviewers' latest opinionated verdicts, one JSON object per line
+  local b
+  for b in "${REQUIRED_BOTS[@]}"; do
+    jq -c --arg u "$b" \
+      '[.[] | select(.user.login == $u and (.state == "APPROVED" or .state == "CHANGES_REQUESTED"))]
+       | sort_by(.submitted_at) | last // {user: {login: $u}, state: "MISSING"}' \
+      <<<"$REVIEWS_JSON"
+  done
+}
+
+round_closed_unapproved() { # 0 when the round closed at this head without full approval
+  local b verdicts
+  [ "${#REQUIRED_BOTS[@]}" -gt 0 ] || return 1 # an empty panel never closes a round
+  for b in "${REQUIRED_BOTS[@]}"; do
+    requested "$b" && return 1
+  done
+  verdicts="$(round_close_verdicts)"
+  # every one opinionated and at the head...
+  jq -se --arg h "$HEAD_SHA" \
+    'all(.[]; (.state == "APPROVED" or .state == "CHANGES_REQUESTED") and .commit_id == $h)
+     and any(.[]; .state == "CHANGES_REQUESTED")' <<<"$verdicts" >/dev/null
+}
+
+round_close_verdict_at() { # → epoch seconds of the round's newest verdict; nothing when unreadable
+  local at
+  at="$(round_close_verdicts | jq -sr '[.[].submitted_at // empty] | max // empty')"
+  iso_epoch "$at"
+}
+
+round_close_licence_spent() { # $1 = epoch of the newest ReadyForReviewEvent (may be empty)
+  local verdict_at
+  [ -n "${1:-}" ] || return 1
+  verdict_at="$(round_close_verdict_at)" || return 1
+  [ "$1" -gt "$verdict_at" ]
+}
+
+reconcile_round_close_draft() { # $1 = PR number; sets DRAFT=true when it converts
+  local n="$1" facts ready_iso ready_at=""
+  [ "$CI_MODE" = ready ] || return 0
+  [ "$DRAFT" != true ] || return 0
+  round_closed_unapproved || return 0
+  # Read only now: an ordinary PR pays nothing for it.
+  # shellcheck disable=SC2016 # GraphQL variables, not shell
+  if ! facts="$(gh api graphql \
+    -f query='query($owner: String!, $name: String!, $number: Int!) {
+      repository(owner: $owner, name: $name) { pullRequest(number: $number) {
+        timelineItems(last: 1, itemTypes: [READY_FOR_REVIEW_EVENT]) {
+          nodes { ... on ReadyForReviewEvent { createdAt } } } } } }' \
+    -F owner="${REPO%%/*}" -F name="${REPO#*/}" -F number="$n" 2>/dev/null)"; then
+    log "#$n: round closed without full approval, but its ready moments are unreadable — left ready this pass"
+    return 0
+  fi
+  ready_iso="$(jq -r '.data.repository.pullRequest.timelineItems.nodes[0].createdAt // empty' <<<"$facts" 2>/dev/null || true)"
+  if [ -n "$ready_iso" ]; then
+    ready_at="$(iso_epoch "$ready_iso")" || ready_at=""
+  fi
+  if round_close_licence_spent "$ready_at"; then
+    log "#$n: round closed without full approval, and the builder marked this head ready since — left ready"
+    return 0
+  fi
+  if [ -z "$PR_NODE_ID" ]; then
+    log "#$n: round closed without full approval, but the PR's node id is unread — left ready this pass"
+    return 0
+  fi
+  # shellcheck disable=SC2016 # GraphQL variables, not shell
+  if run gh api graphql \
+    -f query='mutation($id: ID!) { convertPullRequestToDraft(input: {pullRequestId: $id}) { pullRequest { isDraft } } }' \
+    -f id="$PR_NODE_ID" --silent; then
+    log "#$n: round closed without full approval — converted to draft (ci=ready)"
+    DRAFT=true
+  else
+    log "#$n: round closed without full approval, but the draft conversion failed — retried next pass"
+  fi
+}
+
+# ---------------------------------------------------------------------------
 # The sweep: fetch facts, decide, converge. One PR's failure never aborts the
 # others — each PR reconciles in a subshell and a failure just logs.
 # ---------------------------------------------------------------------------
@@ -1729,6 +1835,9 @@ turned that default off deliberately (heavy-duty/ceremony#458)."; then
 reconcile_pr() { # $1 = PR number; relies on the globals set from its fetch
   local n="$1" desired remove s args last_activity last_activity_epoch age
 
+  # First, so the state below is derived from the draft this pass leaves.
+  reconcile_round_close_draft "$n"
+
   desired="$(decide_state)"
 
   # encode the runbook's last step for the no-judgment case: every required
@@ -2026,6 +2135,7 @@ main() {
   REPO="${REPO:?set REPO to owner/name}"
   LABELS_CONF="${LABELS_CONF:-.github/labels.conf}"
   load_config "$LABELS_CONF"
+  CI_MODE="$(conf_ci "$LABELS_CONF")"
   NOW="$(date +%s)"
 
   # The caller asks for the bootstrap, and the event that woke the sweep is
@@ -2071,6 +2181,7 @@ main() {
         exit 0
       fi
       DRAFT="$(jq -r '.draft' <<<"$PR_JSON")"
+      PR_NODE_ID="$(jq -r '.node_id // empty' <<<"$PR_JSON")"
       AUTHOR="$(jq -r '.user.login' <<<"$PR_JSON")"
       set_required_bots "$AUTHOR"
       HEAD_SHA="$(jq -r '.head.sha' <<<"$PR_JSON")"

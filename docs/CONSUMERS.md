@@ -1539,6 +1539,255 @@ action's `default-branch` input, which defaults to the repository's. Together wi
 `test/labels-reconcile.test.sh`), that is one release merge, one release
 run.
 
+## CI on ready
+
+CI runs when a pull request reaches the state a reviewer will read, not on
+every commit. A builder works in draft and pushes freely there;
+marking the pull request ready is the submit, and that is when the test
+and guard workflows run, once, on that head. The invariant is that CI ran
+on exactly the head being reviewed, and three events would break it, so
+each returns the pull request to draft:
+
+| event on a ready pull request | what returns it to draft |
+| --- | --- |
+| a push | the housekeeping caller's `ready-gate` job, on the push's `synchronize` |
+| a test or guard run on its head goes red (`failure`, `timed_out`, `startup_failure`) | the same job, on that run's `workflow_run` completion |
+| a review round closes without full approval | the sweep, at round close (crew's engine runs it under `driver=crew`) |
+
+The builder marks it ready again when the work is done, which starts CI on
+the new head; only the builder undrafts. The review request follows the
+ready head's green CI, as [BUILDER.md](../BUILDER.md) already orders it.
+A cancelled run converts nothing: a newer ready moment cancels the older
+run, and the newer run is the verdict.
+
+**Round close, never the first changes-requested verdict.** The round
+closes when every required reviewer has an approve or changes-requested
+verdict at the current head and none is still requested, and at least one
+verdict is changes-requested. Drafting at the first verdict would freeze
+the reviewers still reading it. A verdict on an older head closes no round
+at this one, and a ready moment newer than the round's last verdict (the
+builder answering without a push) keeps the pull request ready. Any other
+engine that converts at round close is safe beside this one, in either
+order: converting a draft is a no-op.
+
+The feature is opt-in, available at `0.8.1` and later. A repository turns
+it on with one line in `.github/labels.conf`:
+
+```text
+ci=ready
+```
+
+No line means `ci=push`: CI on every push, nothing converted, the
+behaviour of every earlier tag. Any other value, or a second line, fails
+the run that reads it. The line is a parse failure on a pin below `0.8.1`,
+where the whole label board goes down, so write it only at `0.8.1` or
+later and never move the pin back below `0.8.1` with it written.
+
+### The test and guard workflows
+
+The rule covers every workflow whose first line is `# category: test` or
+`# category: guard` ([Workflow categories](#workflow-categories)) and that
+runs on pull requests. Release, build and deploy workflows keep their
+triggers. Each covered workflow takes three edits, shown on a minimal CI:
+
+```yaml
+# category: test
+name: CI
+on:
+  pull_request:
+    # CI on ready (#645): opened ready, reopened, or marked ready — never on
+    # a push. A push to a ready pull request returns it to draft instead.
+    types: [opened, reopened, ready_for_review]
+  push:
+    branches: [main]
+# A ready, draft, ready flip does not stack runs: the newer ready moment
+# cancels the older run. Pushes to the default branch never cancel.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+permissions:
+  contents: read
+jobs:
+  test:
+    # A pull request opened as a draft starts nothing.
+    if: github.event.pull_request.draft != true
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - run: make test
+```
+
+- **The trigger types are exactly `[opened, reopened, ready_for_review]`.**
+  No `synchronize`: the push is the housekeeping caller's to answer, and a
+  CI run started by it would only skip every job.
+- **Every job carries the draft gate.** A job that has an `if:` of its own
+  joins it: `if: (<yours>) && github.event.pull_request.draft != true`.
+  On a push to the default branch the event has no pull request, so the
+  gate reads true and the job runs.
+- **The concurrency group is per pull request** and cancels there only.
+
+### The housekeeping caller
+
+The housekeeping caller gains one trigger and one job. Add the trigger to
+its `on:`, naming every covered workflow by its `name:`:
+
+```yaml
+  workflow_run:
+    # CI on ready (#645): a red test or guard run on a ready head returns the
+    # pull request to draft. Name every workflow whose first line is
+    # `# category: test` or `# category: guard` and that runs on pull requests.
+    workflows: [CI]
+    types: [completed]
+```
+
+and the job to its `jobs:`:
+
+```yaml
+  ready-gate:
+    # CI on ready (#645): a push to a ready pull request, or a red run on its
+    # ready head, returns it to draft. Under ci=push it reads labels.conf and
+    # stops. It reads the event, the pull request and labels.conf through the
+    # API and checks out nothing, so the write token never meets PR code.
+    if: >-
+      (github.event_name == 'pull_request_target' && github.event.action == 'synchronize' && !github.event.pull_request.draft) ||
+      (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request' &&
+      contains(fromJSON('["failure","timed_out","startup_failure"]'), github.event.workflow_run.conclusion))
+    permissions:
+      contents: read        # labels.conf through the API — never the head
+      pull-requests: write  # convertPullRequestToDraft
+    runs-on: ubuntu-latest
+    steps:
+      - uses: heavy-duty/ceremony/actions/ready-gate@<pinned-tag>
+```
+
+The stub's other jobs route by event and none of them names
+`workflow_run`, so a completed run starts this job alone. Its run belongs
+to the default branch, as every `workflow_run` run does, so its skipped
+jobs land on no pull request's head. The concurrency expression already
+gives it a group of its own that never cancels. A `runs-on:` routes it as
+the guard jobs are routed in [Housekeeping caller](#housekeeping-caller).
+
+A `driver=crew` caller has no pull request trigger, so it gains that too,
+limited to `synchronize`, and its sweep job keeps to a hand dispatch. The
+complete housekeeping caller for a `driver=crew` repository under
+`ci=ready`:
+
+```yaml
+# category: housekeeping
+name: housekeeping
+# driver=crew (#652): crew's engine runs this repository's bookkeeping with
+# bin/ceremony-maintain, and this caller's sweep is the hand-operated
+# fallback. Under ci=ready (#645) it also returns a ready pull request to
+# draft on a push or a red test or guard run; nothing else triggers it.
+on:
+  pull_request_target:
+    types: [synchronize]
+  workflow_run:
+    # Name every workflow whose first line is `# category: test` or
+    # `# category: guard` and that runs on pull requests.
+    workflows: [CI]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      bootstrap:
+        description: Bootstrap the label taxonomy before sweeping
+        type: choice
+        options: ["yes", "no"]
+        default: "yes"
+permissions: {}
+# Pushes to one pull request collapse to the newest; nothing else cancels.
+concurrency:
+  group: housekeeping-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request_target' }}
+jobs:
+  sweep:
+    if: github.event_name == 'workflow_dispatch'
+    permissions:
+      contents: read
+      checks: read          # mergeability/check-rollup read for PR state
+      statuses: read        # commit-status rollup read for PR state
+      actions: read         # workflow-run nodes inside the check rollup — private repos do not imply it
+      issues: write
+      pull-requests: write
+    uses: heavy-duty/ceremony/.github/workflows/labels-sweep.yml@<pinned-tag>
+    with:
+      pr_workflow_name: housekeeping
+  ready-gate:
+    if: >-
+      (github.event_name == 'pull_request_target' && !github.event.pull_request.draft) ||
+      (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request' &&
+      contains(fromJSON('["failure","timed_out","startup_failure"]'), github.event.workflow_run.conclusion))
+    permissions:
+      contents: read        # labels.conf through the API — never the head
+      pull-requests: write  # convertPullRequestToDraft
+    runs-on: ubuntu-latest
+    steps:
+      - uses: heavy-duty/ceremony/actions/ready-gate@<pinned-tag>
+```
+
+### Feedback, forks and required checks
+
+**No conversion feeds another.** The `ready-gate` job and the Actions sweep
+convert with the job's `GITHUB_TOKEN`, and GitHub starts no workflow run
+from an event that token raises, so the `converted_to_draft` event wakes
+nothing. Crew's engine converts with its own token, and its
+`converted_to_draft` reaches only the housekeeping caller's label
+derivation under `driver=actions`: no covered workflow triggers on it, and
+`ready-gate` routes `synchronize` alone. A draft push starts no CI run,
+and the push's `ready-gate` job skips on the draft flag.
+
+**The write token never meets PR code.** `ready-gate` runs under
+`pull_request_target` and `workflow_run`, both of which hold a write token
+on a fork's pull request, which is why the conversion lives there: CI
+under `pull_request` holds a read-only token on a fork and cannot convert
+anything. The job checks out nothing. It reads the event payload, the pull
+request and `labels.conf` through the API, and the strings a fork controls
+(its branch name, its run's title) are read as data and never spliced into
+a command or an expression. The covered workflows keep `pull_request` and
+its read-only token.
+
+**Required checks still gate the merge.** The checks attach to the head
+CI ran on, so branch protection needs no change:
+
+- A push to a ready pull request starts no CI run, so the new head carries
+  no result for a required check. Protection shows it as expected and
+  waiting, and the pull request is a draft besides, which GitHub never
+  merges. Marking it ready runs the checks on that head.
+- A pull request opened as a draft starts one run whose jobs all skip on
+  the draft gate. A skipped job's check reads as **passing** to branch
+  protection, so that run's entries do pass on the draft's head; but a
+  draft cannot be merged, and marking it ready starts a new run whose
+  results are that head's newest. That is why the gate is a job `if:` on
+  the event payload and never on another job's output: a failed
+  prerequisite skips its dependants, and a skipped required check is a
+  green one.
+- A red run or a round close leaves the head's results as they are and the
+  pull request a draft. Marking it ready runs them again.
+
+A required check whose workflow filters `paths:` is unchanged by this: a
+ready moment that matches no path starts no run, exactly as a push did.
+
+**Rerun servicing.** A red run on a ready head returns the pull request to
+draft before any `rerun-owed` servicing. A rerun that then passes leaves a
+green draft, and marking it ready runs CI again on that head.
+
+### Moving a repository to `ci=ready`
+
+One PR, made by hand at a pin of `0.8.1` or later: add `ci=ready` to
+`.github/labels.conf`, make the three edits to every covered workflow, and
+add the trigger and the job to the housekeeping caller (a `driver=crew`
+caller becomes the stub above, keeping its `runner:` routing). Keep them
+together: the job without the workflow edits drafts a pull request whose
+CI then never runs on ready, and the workflow edits without the job leave
+a pushed ready head untested.
+
+The PR's own CI follows its own workflow files, so it runs the new way
+from that PR on; the housekeeping caller and the sweep read the base
+branch, so the conversions start once it merges.
+`ceremony-upgrade`'s `0.8.1` crossing asks a tree for nothing, because no
+tree below `0.8.1` can carry `ci=ready`: it moves the refs and the mirror,
+and this move stays a deliberate one.
+
 ## Labels automation
 
 The labels automation is two reusable workflows since #209, adopted

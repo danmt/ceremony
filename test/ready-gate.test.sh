@@ -1,0 +1,298 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC2016 # the bash -c programs expand in the child, not here
+# CI on ready (#645): which pull request goes back to draft, and when.
+# lib/ready-gate.sh decides; actions/ready-gate/run.sh gathers the facts and
+# makes the one write; labels-reconcile drafts at round close. set -u, not
+# -e: failures are behaviour for the harness to read.
+set -u
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=test/harness.sh
+. "$ROOT/test/harness.sh"
+# shellcheck source=lib/ready-gate.sh
+. "$ROOT/lib/ready-gate.sh"
+
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+
+conf() { # $1 = name, rest = lines
+  local f="$TMP/$1.conf"
+  shift
+  printf '%s\n' 'panel=a b' 'triage-actors=t' "$@" >"$f"
+  printf '%s\n' "$f"
+}
+
+# ---- the setting ---------------------------------------------------------------
+check "no ci line means push" 0 "push" conf_ci "$(conf none)"
+check "ci=ready is read" 0 "ready" conf_ci "$(conf ready ci=ready)"
+check "ci=push is read" 0 "push" conf_ci "$(conf push ci=push)"
+check "an unknown ci value is refused, naming the line" 2 "ci=draft" conf_ci "$(conf bad ci=draft)"
+check "an empty ci value is refused" 2 "is not one of: ready push" conf_ci "$(conf empty ci=)"
+check "a second ci line is refused" 2 "duplicate ci= line" conf_ci "$(conf twice ci=ready ci=push)"
+check "a missing conf is refused" 2 "missing config" conf_ci "$TMP/absent.conf"
+check "a key that only starts the same is not the setting" 0 "push" conf_ci "$(conf prefix cis=ready)"
+# shellcheck source=lib/settings.sh
+. "$ROOT/lib/settings.sh"
+check "ci= is a setting line, never a label row" 0 "" conf_setting_line "ci=ready"
+
+# ---- a push to a pull request --------------------------------------------------
+push() { # KEY=VALUE... → the decision, from a ready PR whose head is the event's
+  env CI_MODE=ready PR_STATE=OPEN PR_DRAFT=false PR_HEAD=h1 EVENT_HEAD=h1 \
+    PUSHED_AT=1000 READY_AT=900 "$@" bash "$ROOT/lib/ready-gate.sh" decide push
+}
+check "a push to a ready head converts" 0 "convert" push
+check "...with no ready moment at all (opened ready) too" 0 "convert" push READY_AT=
+check "...and with the push's time unread, too: unknown order converts" 0 "convert" push PUSHED_AT=
+check "a ready moment in the push's own second converts" 0 "convert" push READY_AT=1000
+check "a ready moment after the push keeps it: CI ran on that head" 0 "keep: marked ready after this push" push READY_AT=1001
+check "a draft is a no-op" 0 "keep: already a draft" push PR_DRAFT=true
+check "a moved head is the later push's to decide" 0 "keep: the head moved on to h2" push PR_HEAD=h2
+check "a closed pull request is left" 0 "keep: the pull request is CLOSED" push PR_STATE=CLOSED
+check "ci=push converts nothing" 0 "keep: ci=push" push CI_MODE=push
+check "a missing fact refuses" 2 "EVENT_HEAD is empty" push EVENT_HEAD=
+check "a draft flag the read lost refuses rather than converts" 2 "PR_DRAFT is empty" push PR_DRAFT=
+check "a malformed time refuses" 2 "not epoch seconds" push PUSHED_AT=yesterday
+
+# ---- a red run ----------------------------------------------------------------
+red() {
+  env CI_MODE=ready RUN_EVENT=pull_request RUN_CONCLUSION=failure RUN_HEAD=h1 RUN_STARTED_AT=1000 \
+    PR_NUMBER=7 PR_DRAFT=false PR_HEAD=h1 READY_AT=900 "$@" bash "$ROOT/lib/ready-gate.sh" decide red
+}
+check "a failed run on the ready head converts" 0 "convert" red
+check "...a timed-out one too" 0 "convert" red RUN_CONCLUSION=timed_out
+check "...and one that never started" 0 "convert" red RUN_CONCLUSION=startup_failure
+check "a cancelled run keeps it: the newer ready moment's run is the verdict" 0 "keep: the run concluded cancelled" red RUN_CONCLUSION=cancelled
+check "a green run keeps it" 0 "keep: the run concluded success" red RUN_CONCLUSION=success
+check "a run waiting on approval keeps it" 0 "keep: the run concluded action_required" red RUN_CONCLUSION=action_required
+check "a push run belongs to no pull request" 0 "keep: a push run" red RUN_EVENT=push
+check "no open pull request at the head keeps" 0 "keep: no open pull request" red PR_NUMBER=
+check "a draft is a no-op" 0 "keep: already a draft" red PR_DRAFT=true
+check "a run on a superseded head keeps" 0 "keep: the head moved on to h2" red PR_HEAD=h2
+check "a run that started before the newest ready moment keeps" 0 "keep: this run started before" red READY_AT=1001
+check "a run started in the ready moment's own second converts" 0 "convert" red READY_AT=1000
+check "ci=push converts nothing" 0 "keep: ci=push" red CI_MODE=push
+check "a missing conclusion refuses" 2 "RUN_CONCLUSION is empty" red RUN_CONCLUSION=
+check "an unknown mode is refused" 2 "usage:" bash "$ROOT/lib/ready-gate.sh" decide merge
+
+# ---- the action: facts in, one write out ---------------------------------------
+# A gh stub that serves fixtures and records every call; the mutation is the
+# only write.
+mkdir -p "$TMP/stub"
+cat >"$TMP/stub/gh" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$GH_RECORD"
+case "$*" in
+  *contents/.github/labels.conf*) cat "$GH_CONF" ;;
+  *convertPullRequestToDraft*) [ "${GH_CONVERT_FAIL:-}" = 1 ] && exit 1; echo '{}' ;;
+  *ReadyForReviewEvent*) cat "$GH_PR" ;;
+  *"/commits/"*"/pulls"*) printf '%s\n' "${GH_COMMIT_PULLS:-}" ;;
+  *"repos/o/r/pulls"*) printf '%s\n' "${GH_HEAD_PULLS:-}" ;;
+  *) echo "unexpected gh call: $*" >&2; exit 1 ;;
+esac
+EOF
+chmod +x "$TMP/stub/gh"
+
+pr_json() { # $1 = isDraft, $2 = head, $3 = ready time or empty
+  local nodes='[]'
+  [ -z "$3" ] || nodes="[{\"createdAt\": \"$3\"}]"
+  printf '{"data":{"repository":{"pullRequest":{"id":"PR_node","state":"OPEN","isDraft":%s,"headRefOid":"%s","timelineItems":{"nodes":%s}}}}}\n' "$1" "$2" "$nodes"
+}
+
+gate() { # $1 = event name, $2 = payload file, $3 = conf, $4 = PR fixture; rest = env
+  local event="$1" payload="$2" c="$3" pr="$4"
+  shift 4
+  : >"$TMP/record"
+  env PATH="$TMP/stub:$PATH" GH_RECORD="$TMP/record" GH_CONF="$c" GH_PR="$pr" \
+    GITHUB_REPOSITORY=o/r GITHUB_EVENT_NAME="$event" GITHUB_EVENT_PATH="$payload" "$@" \
+    bash "$ROOT/actions/ready-gate/run.sh"
+}
+converted() { grep -c convertPullRequestToDraft "$TMP/record"; }
+
+READY_CONF="$(conf gready ci=ready)"
+PUSH_CONF="$(conf gpush)"
+cat >"$TMP/sync.json" <<'EOF'
+{"action":"synchronize","repository":{"default_branch":"main"},
+ "pull_request":{"number":7,"head":{"sha":"h1"},"updated_at":"2026-12-10T10:00:00Z","draft":false}}
+EOF
+pr_json false h1 "2026-12-10T09:00:00Z" >"$TMP/pr-ready.json"
+pr_json true h1 "2026-12-10T09:00:00Z" >"$TMP/pr-draft.json"
+pr_json false h1 "2026-12-10T10:00:05Z" >"$TMP/pr-reready.json"
+
+check "a push to a ready pull request converts it" 0 "#7: converted to draft — a push landed on the ready head h1" \
+  gate pull_request_target "$TMP/sync.json" "$READY_CONF" "$TMP/pr-ready.json"
+check "...with exactly one write" 0 "1" converted
+check "...against the pull request's node id" 0 "id=PR_node" grep -F "id=PR_node" "$TMP/record"
+check "...and labels.conf read from the default branch" 0 "contents/.github/labels.conf?ref=main" cat "$TMP/record"
+check "a push to a draft writes nothing" 0 "#7: keep: already a draft" \
+  gate pull_request_target "$TMP/sync.json" "$READY_CONF" "$TMP/pr-draft.json"
+check "...not one conversion" 1 "0" converted
+check "a push the builder marked ready after writes nothing" 0 "keep: marked ready after this push" \
+  gate pull_request_target "$TMP/sync.json" "$READY_CONF" "$TMP/pr-reready.json"
+check "under ci=push the conf is the only read" 0 "keep: ci=push" \
+  gate pull_request_target "$TMP/sync.json" "$PUSH_CONF" "$TMP/pr-ready.json"
+check "...one call in all" 0 "1" bash -c 'wc -l <"$1" | tr -d " "' _ "$TMP/record"
+check "DRY_RUN narrates the conversion" 0 "DRY_RUN: would convert to draft" \
+  gate pull_request_target "$TMP/sync.json" "$READY_CONF" "$TMP/pr-ready.json" DRY_RUN=1
+check "...and makes none" 1 "0" converted
+check "a refused conversion is a red job" 1 "could not convert to draft" \
+  gate pull_request_target "$TMP/sync.json" "$READY_CONF" "$TMP/pr-ready.json" GH_CONVERT_FAIL=1
+sed 's/"synchronize"/"labeled"/' "$TMP/sync.json" >"$TMP/labeled.json"
+check "a non-push PR event is no push" 0 "keep: a labeled event is not a push" \
+  gate pull_request_target "$TMP/labeled.json" "$READY_CONF" "$TMP/pr-ready.json"
+check "an unreadable conf is a red job" 1 "ci=draft" \
+  gate pull_request_target "$TMP/sync.json" "$(conf gbad ci=draft)" "$TMP/pr-ready.json"
+
+# A fork's run names no pull request; the commit's pull requests are asked,
+# then the head branch.
+run_payload() { # $1 = conclusion, $2 = event, $3 = pull_requests JSON
+  printf '{"repository":{"default_branch":"main"},"workflow_run":{"event":"%s","conclusion":"%s","head_sha":"h1","run_started_at":"2026-12-10T10:00:00Z","head_branch":"feat/x","head_repository":{"owner":{"login":"forker"}},"pull_requests":%s}}\n' "$2" "$1" "$3"
+}
+run_payload failure pull_request '[]' >"$TMP/red-fork.json"
+check "a red run on a fork's ready head converts it" 0 "#7: converted to draft — the run on the ready head h1 concluded failure" \
+  gate workflow_run "$TMP/red-fork.json" "$READY_CONF" "$TMP/pr-ready.json" GH_COMMIT_PULLS=7
+check "...found through the commit's pull requests" 0 "repos/o/r/commits/h1/pulls" cat "$TMP/record"
+gate workflow_run "$TMP/red-fork.json" "$READY_CONF" "$TMP/pr-ready.json" GH_HEAD_PULLS=7 >/dev/null
+check "...falling back to the head branch when that finds none" 0 "head=forker:feat/x" cat "$TMP/record"
+check "...and converting what it finds" 0 "1" converted
+run_payload failure pull_request '[{"number":7,"head":{"sha":"h1"}}]' >"$TMP/red-same.json"
+check "a same-repository run names its pull request" 0 "converted to draft" \
+  gate workflow_run "$TMP/red-same.json" "$READY_CONF" "$TMP/pr-ready.json"
+check "...with no lookup" 1 "" grep -F "/pulls" "$TMP/record"
+check "a red run nobody's pull request heads is left" 0 "keep: no open pull request" \
+  gate workflow_run "$TMP/red-fork.json" "$READY_CONF" "$TMP/pr-ready.json"
+run_payload success pull_request '[]' >"$TMP/green.json"
+check "a green run reads no pull request" 0 "keep: the run concluded success" \
+  gate workflow_run "$TMP/green.json" "$READY_CONF" "$TMP/pr-ready.json" GH_COMMIT_PULLS=7
+check "...and writes nothing" 1 "0" converted
+pr_json false h1 "2026-12-10T10:00:05Z" >"$TMP/pr-later-ready.json"
+check "a red run older than the newest ready moment keeps it" 0 "keep: this run started before" \
+  gate workflow_run "$TMP/red-fork.json" "$READY_CONF" "$TMP/pr-later-ready.json" GH_COMMIT_PULLS=7
+check "a schedule is neither" 0 "keep: a schedule event" \
+  gate schedule "$TMP/green.json" "$READY_CONF" "$TMP/pr-ready.json"
+
+# The run never reads the head tree and never interpolates the payload into a
+# command: no checkout, no `${{` in the action.
+check "the action checks out nothing" 1 "" grep -n "checkout" "$ROOT/actions/ready-gate/action.yml" "$ROOT/actions/ready-gate/run.sh"
+check "the action splices no expression into its script" 1 "" \
+  grep -n 'github.event' "$ROOT/actions/ready-gate/action.yml"
+
+# ---- the round close (labels-reconcile) ----------------------------------------
+reconcile() { # runs a probe in a subshell with the reconciler sourced
+  (
+    # shellcheck source=actions/labels-reconcile/labels-reconcile.sh
+    . "$ROOT/actions/labels-reconcile/labels-reconcile.sh"
+    printf '%s\n' 'panel=bot1 bot2 author' >"$TMP/rc.conf"
+    load_config "$TMP/rc.conf"
+    set_required_bots author
+    REPO=o/r HEAD_SHA=h2 DRAFT=false REQUESTED="" PR_NODE_ID=PR_node CI_MODE=ready
+    : >"$TMP/rc-record"
+    # shellcheck disable=SC2317 # called by the sourced reconciler
+    gh() {
+      printf '%s\n' "$*" >>"$TMP/rc-record"
+      case "$*" in
+        *ReadyForReviewEvent*) printf '%s\n' "${RC_READY:-{\"data\":{\"repository\":{\"pullRequest\":{\"timelineItems\":{\"nodes\":[]}}}}}}" ;;
+        *convertPullRequestToDraft*) return 0 ;;
+      esac
+    }
+    "$@"
+  )
+}
+rv() { # login state commit submitted_at → one review
+  printf '{"user":{"login":"%s"},"state":"%s","commit_id":"%s","submitted_at":"%s"}' "$1" "$2" "$3" "$4"
+}
+CLOSED_BLOCK="[$(rv bot1 APPROVED h2 2026-12-10T10:00:00Z),$(rv bot2 CHANGES_REQUESTED h2 2026-12-10T10:05:00Z)]"
+probe() { # $1 = reviews JSON; rest = KEY=VALUE overrides → whether it converted, and DRAFT after
+  local reviews="$1"
+  shift
+  reconcile bash_probe "$reviews" "$@"
+}
+bash_probe() {
+  local kv
+  REVIEWS_JSON="$1"
+  shift
+  for kv in "$@"; do
+    printf -v "${kv%%=*}" '%s' "${kv#*=}"
+  done
+  reconcile_round_close_draft 7 >/dev/null
+  # shellcheck disable=SC2031 # read in the same subshell that set it
+  printf 'converted=%s draft=%s\n' "$(grep -c convertPullRequestToDraft "$TMP/rc-record")" "$DRAFT"
+}
+check "a round closed with a changes-requested verdict at the head converts" 0 "converted=1 draft=true" \
+  probe "$CLOSED_BLOCK"
+check "...but not before every panelist answered: one still requested" 0 "converted=0 draft=false" \
+  probe "$CLOSED_BLOCK" REQUESTED=bot1
+check "...nor with one panelist yet to give a verdict" 0 "converted=0 draft=false" \
+  probe "[$(rv bot2 CHANGES_REQUESTED h2 2026-12-10T10:05:00Z)]"
+check "...nor when a comment is a panelist's only word" 0 "converted=0 draft=false" \
+  probe "[$(rv bot1 COMMENTED h2 2026-12-10T10:00:00Z),$(rv bot2 CHANGES_REQUESTED h2 2026-12-10T10:05:00Z)]"
+check "a full approval is no round to answer" 0 "converted=0 draft=false" \
+  probe "[$(rv bot1 APPROVED h2 2026-12-10T10:00:00Z),$(rv bot2 APPROVED h2 2026-12-10T10:05:00Z)]"
+check "a changes-requested verdict on an older head closes no round at this one" 0 "converted=0 draft=false" \
+  probe "[$(rv bot1 APPROVED h2 2026-12-10T10:00:00Z),$(rv bot2 CHANGES_REQUESTED h1 2026-12-10T09:05:00Z)]"
+check "a ready moment after the round spends the licence" 0 "converted=0 draft=false" \
+  probe "$CLOSED_BLOCK" 'RC_READY={"data":{"repository":{"pullRequest":{"timelineItems":{"nodes":[{"createdAt":"2026-12-10T10:06:00Z"}]}}}}}'
+check "a ready moment before the round does not" 0 "converted=1 draft=true" \
+  probe "$CLOSED_BLOCK" 'RC_READY={"data":{"repository":{"pullRequest":{"timelineItems":{"nodes":[{"createdAt":"2026-12-10T09:00:00Z"}]}}}}}'
+check "a draft is a no-op" 0 "converted=0 draft=true" probe "$CLOSED_BLOCK" DRAFT=true
+check "ci=push converts nothing" 0 "converted=0 draft=false" probe "$CLOSED_BLOCK" CI_MODE=push
+check "the reconciler's sourced default is push" 0 "push" \
+  bash -c '. "$1"; echo "$CI_MODE"' _ "$ROOT/actions/labels-reconcile/labels-reconcile.sh"
+addressing_probe() {
+  REVIEWS_JSON="$CLOSED_BLOCK"
+  reconcile_round_close_draft 7 >/dev/null
+  decide_state
+}
+check "the draft it leaves reads state:addressing" 0 "state:addressing" reconcile addressing_probe
+
+# ---- the guide's stubs ------------------------------------------------------
+GUIDE="$ROOT/docs/CONSUMERS.md"
+block_after() { # $1 = lead-in regex → the yaml block after it
+  awk -v lead="$1" '$0 ~ lead { armed = 1; next }
+       armed && /^```yaml$/ { inblock = 1; next }
+       inblock && /^```$/ { exit }
+       inblock' "$GUIDE"
+}
+block_after '^triggers\. Each covered workflow takes three edits, shown on a minimal CI:$' >"$TMP/ci-stub.yml"
+block_after '^`ci=ready`:$' >"$TMP/crew-stub.yml"
+block_after '^and the job to its `jobs:`:$' >"$TMP/job-overlay.yml"
+check "the guide publishes a minimal CI under ci=ready" 0 "types: [opened, reopened, ready_for_review]" cat "$TMP/ci-stub.yml"
+check "...with no synchronize" 1 "" grep -n synchronize "$TMP/ci-stub.yml"
+check "...a draft gate on the job, read from the event and never from a job's output" 0 \
+  "if: github.event.pull_request.draft != true" cat "$TMP/ci-stub.yml"
+check "...and a per-PR group that cancels on pull requests only" 0 \
+  "cancel-in-progress: \${{ github.event_name == 'pull_request' }}" cat "$TMP/ci-stub.yml"
+check "ceremony's own CI takes the same three edits" 0 "types: [opened, reopened, ready_for_review]" \
+  cat "$ROOT/.github/workflows/ci.yml"
+jobs_without_gate() { # $1 = workflow → the jobs with no draft gate in their if:
+  awk '/^jobs:/ { on = 1; next }
+       on && /^  [a-z][a-z-]*:$/ { if (job != "" && !gated) print job; job = $1; gated = 0; next }
+       on && /^    if: .*github\.event\.pull_request\.draft != true/ { gated = 1 }
+       END { if (job != "" && !gated) print job }' "$1"
+}
+check "every job of ceremony's CI carries the draft gate" 0 "" jobs_without_gate "$ROOT/.github/workflows/ci.yml"
+check "...and the guide's minimal CI's" 0 "" jobs_without_gate "$TMP/ci-stub.yml"
+check "ceremony runs ci=ready" 0 "ready" conf_ci "$ROOT/.github/labels.conf"
+check "the driver=crew stub under ci=ready triggers on synchronize alone" 0 "    types: [synchronize]" \
+  cat "$TMP/crew-stub.yml"
+check "...keeps its sweep to a hand dispatch" 0 "    if: github.event_name == 'workflow_dispatch'" \
+  cat "$TMP/crew-stub.yml"
+red_set() { grep -o "fromJSON('\[[^]]*\]'), github.event.workflow_run.conclusion" "$1" | head -n 1 |
+  sed "s/fromJSON('\[//; s/\]').*//; s/\"//g; s/,/ /g"; }
+check "the job overlay's red set is the script's" 0 "$RED_CONCLUSIONS" red_set "$TMP/job-overlay.yml"
+check "...and the driver=crew stub's" 0 "$RED_CONCLUSIONS" red_set "$TMP/crew-stub.yml"
+check "...and the dogfood's" 0 "$RED_CONCLUSIONS" red_set "$ROOT/.github/workflows/self-housekeeping.yml"
+check "the job overlay grants pull-requests: write and a read, nothing more" 0 \
+  "      contents: read        # labels.conf through the API — never the head
+      pull-requests: write  # convertPullRequestToDraft" cat "$TMP/job-overlay.yml"
+if command -v actionlint >/dev/null 2>&1; then
+  mkdir -p "$TMP/lint/.github/workflows"
+  sed 's/@<pinned-tag>/@0.8.1/' "$TMP/crew-stub.yml" >"$TMP/lint/.github/workflows/housekeeping.yml"
+  cp "$TMP/ci-stub.yml" "$TMP/lint/.github/workflows/ci.yml"
+  check "the driver=crew stub under ci=ready and the minimal CI pass actionlint" 0 "" \
+    bash -c 'cd "$1" && actionlint .github/workflows/housekeeping.yml .github/workflows/ci.yml' _ "$TMP/lint"
+elif [ -n "${CEREMONY_REQUIRE_ACTIONLINT:-}" ]; then
+  echo "FAIL: CEREMONY_REQUIRE_ACTIONLINT is set but actionlint is missing"
+  FAIL=$((FAIL + 1))
+fi
+
+summary
