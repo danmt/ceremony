@@ -359,7 +359,8 @@ READY_CI_JQ_DEFS='
 
 # ready_ci_grade HEAD [MODE] — MODE ready (the default) bounds Actions suites
 # by the ready moment; push (the ci=push merge gate) counts every suite at the
-# head, and there ci:waived lifts notrun as well as missing.
+# head, there ci:waived lifts notrun as well as missing, and notrun comes as
+# notrun:NAMES, the workflow files and apps that did not run.
 ready_ci_grade() { # $1 = the head graded; payload on stdin → moved|red|pending|notrun|missing|waived|green|none
   local payload files
   payload="$(cat)"
@@ -392,7 +393,10 @@ ready_ci_grade() { # $1 = the head graded; payload on stdin → moved|red|pendin
     | if ($pr.headRefOid // "") != $head then "moved"
       elif ($c.oid // "") != $head then "pending"
       else
-        ($files | if . == null then false else any(.cover == "unknown") end) as $unknown
+        # Unknown coverage holds only for a file that could be covered: an
+        # unparseable housekeeping, release, build or deploy file never is.
+        ($files | if . == null then false else any(.cover == "unknown"
+           and ((.category as $k | ["housekeeping", "release", "build", "deploy"] | index($k)) == null)) end) as $unknown
         | ($files // [] | map(select(.category == "housekeeping") | .path)) as $housekeeping
         # Covered: must report. Release, build, deploy and housekeeping never are.
         | (if $files == null then null else
@@ -434,11 +438,11 @@ ready_ci_grade() { # $1 = the head graded; payload on stdin → moved|red|pendin
         | ($byfile | map(select(.file as $f | ($covered // []) | index($f) != null))) as $coveredfiles
         | ($byfile | map(select(.file as $f | ($covered // []) | index($f) == null))) as $otherfiles
         # Another app: its newest suite at the head is its word.
-        | ($suites | map(select(.file == null)) | group_by(.app) | map(newest | .grade)) as $apps
+        | ($suites | map(select(.file == null)) | group_by(.app) | map(newest | {app, grade})) as $apps
         | ([($c.status // {}).contexts[]? | status_grade]) as $statuses
         # Every word but a missing workflow: covered files, apps, statuses,
         # and red or pending from a workflow that is not covered.
-        | (($coveredfiles | map(.grade)) + $apps + $statuses
+        | (($coveredfiles | map(.grade)) + ($apps | map(.grade)) + $statuses
            + ($otherfiles | map(.grade) | map(select(. == "red" or . == "pending")))) as $g
         | [($covered // [])[] | . as $p | select(($coveredfiles | map(.file) | index($p)) == null)] as $missing
         | (($cs.totalCount // 0) > ($cs.nodes // [] | length)) as $truncated
@@ -452,7 +456,11 @@ ready_ci_grade() { # $1 = the head graded; payload on stdin → moved|red|pendin
           elif ($g | index("pending")) != null then "pending"
           elif ($g | index("notrun")) != null then
             if $push and ($missing | length) == 0 and waiver_applied($pr; $maintainers; $wlabel; $after)
-            then "waived" else "notrun" end
+            then "waived"
+            # Under ci=push the word names what did not run: notrun:A, B.
+            elif $push then "notrun:" + ([($coveredfiles[] | select(.grade == "notrun") | .file),
+                                          ($apps[] | select(.grade == "notrun") | .app)] | join(", "))
+            else "notrun" end
           elif ($missing | length) > 0 then
             if $truncated then "pending"
             elif ($coveredfiles | any(.grade == "green"))

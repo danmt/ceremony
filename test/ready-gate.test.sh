@@ -542,6 +542,11 @@ check_absent "...and the ones that do are not" 0 "ci.yml" \
 check "a column-0 sequence under on: is a trigger list" 0 "missing" grade "[]" "" 2026-12-10T10:00:00Z "$(base_of $'on:\n- push\n- pull_request\n')"
 check "an alias for on: is unknown, and holds" 0 "pending" \
   grade "[$(suite $CI COMPLETED $T0 SUCCESS SUCCESS)]" "" 2026-12-10T10:00:00Z "$(base_of $'x: &t\n  pull_request:\non: *t\n')"
+for k in housekeeping release build deploy; do
+  check "...but not in a $k file, which is never covered (ci=ready)" 0 "green" \
+    grade "[$(suite $CI COMPLETED $T0 SUCCESS SUCCESS)]" "" 2026-12-10T10:00:00Z \
+    "[$(wf_entry "$CI" "$CI_YML"),$(wf_entry .github/workflows/x.yml "# category: $k"$'\nx: &t\n  pull_request:\non: *t\n')]"
+done
 for form in $'on:\n  push:\n    branches: [pull_request]\n' $'on:\n  push:\n    paths:\n      - "pull_request/**"\n' \
   $'on:\n  push:\n    tags: [pull_request_target]\n' $'name: "on: pull_request"\non: push\n' $'  on:\n    pull_request:\n'; do
   check "a pull_request that is not a trigger key or item (${form//$'\n'/ }) does not cover" 0 "none" \

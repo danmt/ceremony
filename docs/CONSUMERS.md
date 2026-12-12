@@ -1837,7 +1837,10 @@ scalar, `- items` at the key's indent or deeper, or a one-line `{types:
 ...}` map as the trigger's value, in a block `on:` or an inline `on: {...}`
 alike; types written as an alias, a block
 scalar or a multi-line flow are unread, which covers (and counts as naming
-`ready_for_review`). Empty types are the default. A `pull_request_target` workflow that is not CI
+`ready_for_review`). A file whose triggers cannot be read at all holds
+the head as pending, unless its category is housekeeping, release, build
+or deploy: those are never covered, so they never hold. Empty types are
+the default. A `pull_request_target` workflow that is not CI
 (a labeler, an auto-assigner) belongs in `# category: housekeeping`: that
 takes it out of the grade entirely, red and all. A labeler on `types:
 [opened]` alone is not covered anyway, since a ready moment never runs it.
@@ -1865,7 +1868,11 @@ left out; its guards are graded.
     long as it lasts, with no grace. One green check from elsewhere (a DCO
     app, a push-only lint) is not CI. A docs-only change every covered
     workflow filtered out by `paths:` therefore holds under `ci=push` too;
-  - **notrun** (every covered job skipped) refuses: nothing ran;
+  - **notrun** refuses, naming what did not run: one covered workflow or
+    app whose newest suite skipped every job or reported neutral is
+    enough. A neutral-reporting third-party app counts too. Before this
+    gate graded suites, the rollup read those as passing and merged; now
+    they refuse until a maintainer's `ci:waived`;
   - **green** merges.
 - With no covered workflow, the rollup alone decides. What ran is read
   from the newest entry per check, leaving out every workflow the default

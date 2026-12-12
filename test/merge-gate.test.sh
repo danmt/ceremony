@@ -229,10 +229,10 @@ rollup '[{"workflowName":".github/workflows/ci.yml","name":"test","conclusion":"
 check "...or, unnamed, by its path" 0 "merge" at 2026-12-12T10:00:00Z
 push_facts
 rollup '[{"context":"DCO","state":"SUCCESS","startedAt":"2026-12-10T10:00:00Z"},{"workflowName":"CI","name":"test","conclusion":"SKIPPED","startedAt":"2026-12-10T10:00:00Z"}]'
-check "the covered CI skipped beside a green DCO check refuses: the green must be a covered workflow's" 1 "nothing ran" \
+check "the covered CI skipped beside a green DCO check refuses: the green must be a covered workflow's" 1 "did not run" \
   at 2026-12-12T10:00:00Z
 rollup '[{"workflowName":"Lint","name":"lint","conclusion":"SUCCESS","startedAt":"2026-12-10T10:00:00Z"},{"workflowName":"CI","name":"test","conclusion":"SKIPPED","startedAt":"2026-12-10T10:00:00Z"}]'
-check "...as does a green workflow the default branch does not cover" 1 "nothing ran" at 2026-12-12T10:00:00Z
+check "...as does a green workflow the default branch does not cover" 1 "did not run" at 2026-12-12T10:00:00Z
 push_facts "$PUSH_WAIVED" --arg at 2026-12-10T10:30:00Z --arg t User --arg who maint-bot
 check "...which ci:waived lifts, as all-skipped" 0 "merge" at 2026-12-12T10:00:00Z
 # A suite at the head, from the file $p, with one run concluding $k.
@@ -255,7 +255,7 @@ rollup '[{"workflowName":"CI","name":"test","conclusion":"SUCCESS","startedAt":"
 check "...and a suite with no file path matches by its workflow's resourcePath" 0 "merge" at 2026-12-12T10:00:00Z
 push_facts "$AT_HEAD" --arg p .github/workflows/ci.yml --arg k SKIPPED
 rollup '[{"context":"DCO","state":"SUCCESS","startedAt":"2026-12-10T10:00:00Z"},{"workflowName":"CI","name":"test","conclusion":"SKIPPED","startedAt":"2026-12-10T10:00:00Z"}]'
-check "...and a skipped covered suite there, beside a green DCO, refuses" 1 "nothing ran" at 2026-12-12T10:00:00Z
+check "...and a skipped covered suite there, beside a green DCO, refuses" 1 "did not run" at 2026-12-12T10:00:00Z
 
 # The covered suites at the head, given apart from the rollup (#645 round 8):
 # ci=push grades them as ci=ready does, without the ready-moment bound.
@@ -313,25 +313,48 @@ suites "$WAIVED" "$GCI"
 check "...which ci:waived lifts, as under ci=ready: one covered green, the rest green" 0 "merge" at 2026-12-12T10:00:00Z
 check "...with a warning" 0 "ci:waived lets it through" at 2026-12-12T10:00:00Z
 suites "$WAIVED" "$(suite $CI $T0 COMPLETED SKIPPED SKIPPED)"
-check "...but not with no covered green: skipped beside missing stays refused" 1 "nothing ran" at 2026-12-12T10:00:00Z
+check "...but not with no covered green: skipped beside missing stays refused" 1 "did not run" at 2026-12-12T10:00:00Z
 suites "$WAIVED"' | .data.repository.pullRequest.waivers.nodes[0].createdAt = "2026-12-10T09:59:00Z"' "$GCI"
 check "...nor a waiver from before the head's first suite" 1 "missing: no covered" at 2026-12-12T10:00:00Z
 suites "$(suite $CI $T0 COMPLETED SKIPPED SKIPPED)" "$(suite $E2E $T0 COMPLETED NEUTRAL NEUTRAL)"
-check "every covered workflow skipped refuses: nothing ran" 1 "nothing ran" at 2026-12-12T10:00:00Z
+check "every covered workflow skipped refuses, naming both" 1 "did not run (skipped or neutral): .github/workflows/ci.yml, .github/workflows/e2e.yml" at 2026-12-12T10:00:00Z
 suites "$WAIVED" "$(suite $CI $T0 COMPLETED SKIPPED SKIPPED)" "$(suite $E2E $T0 COMPLETED NEUTRAL NEUTRAL)"
 check "...which ci:waived lifts" 0 "merge" at 2026-12-12T10:00:00Z
 # M2: the newest suite per file is its word, the worse on a same-second tie.
 suites "$(suite $CI 2026-12-10T09:00:00Z COMPLETED FAILURE FAILURE)" "$GCI" "$GE2E"
 check "the newest suite per file: a green rerun clears an older red" 0 "merge" at 2026-12-12T10:00:00Z
 suites "$GCI" "$(suite $CI 2026-12-10T10:05:00Z COMPLETED SKIPPED SKIPPED)" "$GE2E"
-check "...an older green under a newer skip is skipped" 1 "nothing ran" at 2026-12-12T10:00:00Z
+check "...an older green under a newer skip is skipped" 1 "did not run" at 2026-12-12T10:00:00Z
 suites "$GCI" "$(suite $CI $T0 COMPLETED FAILURE FAILURE)" "$GE2E"
 check "...on a same-second tie the worse wins" 1 "is red" at 2026-12-12T10:00:00Z
+suites "$(suite $CI $T0 COMPLETED FAILURE FAILURE)" "$GCI" "$GE2E"
+check "...whichever comes first in the read (red before green)" 1 "is red" at 2026-12-12T10:00:00Z
 suites '| .data.repository.pullRequest.timelineItems.nodes = [{createdAt: "2026-12-10T11:00:00Z"}]
   | .data.repository.workflows.entries |= map(if .path == ".github/workflows/ci.yml" or .path == ".github/workflows/e2e.yml"
       then .object.text += "    types: [opened, synchronize, reopened, ready_for_review]\n" else . end)' "$GCI" "$GE2E"
 check "...and suites from before the ready moment count, on workflows ready bounds: no ready bound under ci=push" 0 "merge" \
   at 2026-12-12T10:00:00Z
+# Under ci=push the ready moment plays no part, in the grade or the waiver.
+suites '| .data.repository.pullRequest |= (.createdAt = null | .timelineItems.nodes = [])' "$GCI" "$GE2E"
+check "no ready moment at all still grades under ci=push" 0 "merge" at 2026-12-12T10:00:00Z
+suites "$WAIVED"' | .data.repository.pullRequest.timelineItems.nodes = [{createdAt: "2026-12-10T10:15:00Z"}]' "$GCI"
+check "a waiver after a ready moment that came after the head lifts missing" 0 "merge" at 2026-12-12T10:00:00Z
+suites "$WAIVED"' | .data.repository.pullRequest.timelineItems.nodes = [{createdAt: "2026-12-10T10:45:00Z"}]' "$GCI"
+check "...and one before a later ready moment too: ci=push never asks the waiver to postdate ready" 0 "merge" at 2026-12-12T10:00:00Z
+# A third-party app reporting neutral is a check that did not run.
+NAPP="$(jq -cn '{createdAt: "2026-12-10T10:00:00Z", status: "COMPLETED", conclusion: "NEUTRAL", app: {slug: "codecov"},
+  workflowRun: null, checkRuns: {totalCount: 1, nodes: [{status: "COMPLETED", conclusion: "NEUTRAL"}]}}')"
+suites "$GCI" "$GE2E" "$NAPP"
+check "a neutral third-party app beside covered green refuses, naming it" 1 "did not run (skipped or neutral): codecov" at 2026-12-12T10:00:00Z
+suites "$WAIVED" "$GCI" "$GE2E" "$NAPP"
+check "...until ci:waived" 0 "merge" at 2026-12-12T10:00:00Z
+# Unknown coverage holds only for a file that could be covered.
+for k in housekeeping release build deploy; do
+  suites '| .data.repository.workflows.entries += [{path: ".github/workflows/x.yml", object: {text: "# category: '"$k"'\nname: X\non:\n  <<: *a\n"}}]' "$GCI" "$GE2E"
+  check "an unparseable $k file does not hold the head" 0 "merge" at 2026-12-12T10:00:00Z
+done
+suites '| .data.repository.workflows.entries += [{path: ".github/workflows/x.yml", object: {text: "# category: test\nname: X\non:\n  <<: *a\n"}}]' "$GCI" "$GE2E"
+check "...an unparseable test file does" 1 "is pending" at 2026-12-12T10:00:00Z
 # M6: the suites must be the head's.
 suites '| .data.repository.pullRequest.commits.nodes[0].commit.oid = "H0"' "$GCI" "$GE2E"
 check "suites of another commit than the head hold" 1 "is pending" at 2026-12-12T10:00:00Z
@@ -361,24 +384,28 @@ rollup '[{"workflowName":"housekeeping","name":"labels","conclusion":"SUCCESS","
 check "ci=push: the housekeeping caller and its green guards alone are no CI: missing while CI is covered" 1 "missing: no covered pull-request workflow" \
   at 2026-12-10T10:14:59Z
 rollup "$SKIPS"
-check "ci=push: every check skipped refuses: nothing ran" 1 "every check at the head skipped: nothing ran" \
+check "ci=push: every check skipped refuses, naming what did not run" 1 "a check at the head did not run (skipped or neutral): .github/workflows/ci.yml" \
   run_gate --repo o/r --pr 3 --sender maint-bot --head H1
 rollup '[{"workflowName":"CI","name":"test","conclusion":"SKIPPED","startedAt":"2026-12-10T10:00:00Z"},{"workflowName":"housekeeping","name":"labels","conclusion":"SUCCESS","startedAt":"2026-12-10T10:00:00Z"}]'
-check "...a green housekeeping run beside the skips does not count as a run" 1 "nothing ran" \
+check "...a green housekeeping run beside the skips does not count as a run" 1 "did not run" \
   run_gate --repo o/r --pr 3 --sender maint-bot --head H1
 rollup '[{"workflowName":"CI","name":"test","conclusion":"SKIPPED","startedAt":"2026-12-10T10:00:00Z"},{"workflowName":"housekeeping","name":"release-label","conclusion":"SUCCESS","startedAt":"2026-12-10T10:00:00Z"},{"workflowName":"housekeeping","name":"refs-not-closing","conclusion":"SUCCESS","startedAt":"2026-12-10T10:00:00Z"}]'
-check "...nor do the housekeeping guards' green verdicts" 1 "nothing ran" run_gate --repo o/r --pr 3 --sender maint-bot --head H1
+check "...nor do the housekeeping guards' green verdicts" 1 "did not run" run_gate --repo o/r --pr 3 --sender maint-bot --head H1
 rollup '[{"workflowName":"CI","name":"test","conclusion":"SKIPPED","startedAt":"2026-12-10T10:00:00Z"},{"workflowName":"guards","name":"release-label","conclusion":"SUCCESS","startedAt":"2026-12-10T10:00:00Z"}]'
 push_facts "$NO_CI"
+rollup "$SKIPS"
+check "with nothing covered, the rollup alone: every check skipped refuses" 1 "every check at the head skipped: nothing ran" \
+  run_gate --repo o/r --pr 3 --sender maint-bot --head H1
+rollup '[{"workflowName":"CI","name":"test","conclusion":"SKIPPED","startedAt":"2026-12-10T10:00:00Z"},{"workflowName":"guards","name":"release-label","conclusion":"SUCCESS","startedAt":"2026-12-10T10:00:00Z"}]'
 check "...but a check that shares a guard's name in another workflow is a run (nothing covered)" 0 "merge" run_gate --repo o/r --pr 3 --sender maint-bot --head H1
 push_facts
-check "...though, with CI covered, its green is not the covered workflow's" 1 "nothing ran" run_gate --repo o/r --pr 3 --sender maint-bot --head H1
+check "...though, with CI covered, its green is not the covered workflow's" 1 "did not run" run_gate --repo o/r --pr 3 --sender maint-bot --head H1
 rollup '[{"workflowName":"CI","name":"test","conclusion":"SKIPPED","startedAt":"2026-12-10T10:00:00Z"},{"workflowName":".github/workflows/sync.yml","name":"sync","conclusion":"SUCCESS","startedAt":"2026-12-10T10:00:00Z"}]'
-check "...an unnamed housekeeping workflow, as the rollup names it by path, is not a run" 1 "nothing ran" run_gate --repo o/r --pr 3 --sender maint-bot --head H1
+check "...an unnamed housekeeping workflow, as the rollup names it by path, is not a run" 1 "did not run" run_gate --repo o/r --pr 3 --sender maint-bot --head H1
 rollup '[{"workflowName":"CI","name":"test","conclusion":"SKIPPED","startedAt":"2026-12-10T10:00:00Z"},{"workflowName":"Labeler","name":"label","conclusion":"SUCCESS","startedAt":"2026-12-10T10:00:00Z"}]'
-check "...nor a workflow the default branch marks housekeeping" 1 "nothing ran" run_gate --repo o/r --pr 3 --sender maint-bot --head H1
+check "...nor a workflow the default branch marks housekeeping" 1 "did not run" run_gate --repo o/r --pr 3 --sender maint-bot --head H1
 rollup '[{"workflowName":"CI","name":"test","conclusion":"SUCCESS","startedAt":"2026-12-10T09:00:00Z"},{"workflowName":"CI","name":"test","conclusion":"SKIPPED","startedAt":"2026-12-10T10:00:00Z"}]'
-check "...the newest entry per check is its word: an older green under a newer skip" 1 "nothing ran" \
+check "...the newest entry per check is its word: an older green under a newer skip" 1 "did not run" \
   run_gate --repo o/r --pr 3 --sender maint-bot --head H1
 rollup '[{"workflowName":"CI","name":"test","conclusion":"SKIPPED","startedAt":"2026-12-10T10:00:00Z"},{"workflowName":"CI","name":"lint","conclusion":"SUCCESS","startedAt":"2026-12-10T10:00:00Z"}]'
 check "...one that ran beside skips merges" 0 "merge" run_gate --repo o/r --pr 3 --sender maint-bot --head H1
@@ -387,17 +414,17 @@ push_facts "$PUSH_WAIVED" --arg at 2026-12-10T10:30:00Z --arg t User --arg who M
 check "ci=push: the maintainer's ci:waived after the head arrived lets the skips through, with a warning" 0 \
   "a maintainer's ci:waived lets it through" at_merged 2026-12-10T11:00:00Z
 push_facts "$PUSH_WAIVED" --arg at 2026-12-10T09:30:00Z --arg t User --arg who maint-bot
-check "...not one from before the head arrived" 1 "nothing ran" run_gate --repo o/r --pr 3 --sender maint-bot --head H1
+check "...not one from before the head arrived" 1 "did not run" run_gate --repo o/r --pr 3 --sender maint-bot --head H1
 push_facts "$PUSH_WAIVED"' | .data.repository.pullRequest.commits.nodes[0].commit.committedDate = "2026-12-10T08:00:00Z"' \
   --arg at 2026-12-10T11:00:00Z --arg t User --arg who maint-bot
 rollup '[{"workflowName":"CI","name":"test","conclusion":"SKIPPED","startedAt":"2026-12-10T12:00:10Z"}]'
-check "...nor one from before the earliest check at the head (waived 11:00, the head's checks at 12:00)" 1 "nothing ran" \
+check "...nor one from before the earliest check at the head (waived 11:00, the head's checks at 12:00)" 1 "did not run" \
   run_gate --repo o/r --pr 3 --sender maint-bot --head H1
 rollup "$SKIPS"
 push_facts "$PUSH_WAIVED" --arg at 2026-12-10T10:30:00Z --arg t Bot --arg who maint-bot
-check "...nor an App's" 1 "nothing ran" run_gate --repo o/r --pr 3 --sender maint-bot --head H1
+check "...nor an App's" 1 "did not run" run_gate --repo o/r --pr 3 --sender maint-bot --head H1
 push_facts "$PUSH_WAIVED" --arg at 2026-12-10T10:30:00Z --arg t User --arg who builder-bot
-check "...nor anyone not the maintainer's" 1 "nothing ran" run_gate --repo o/r --pr 3 --sender maint-bot --head H1
+check "...nor anyone not the maintainer's" 1 "did not run" run_gate --repo o/r --pr 3 --sender maint-bot --head H1
 push_facts "$PUSH_WAIVED" --arg at 2026-12-10T10:30:00Z --arg t User --arg who maint-bot
 rollup '[]'
 check "...and never over no checks at all" 1 "missing: no covered pull-request workflow" at 2026-12-10T10:14:59Z

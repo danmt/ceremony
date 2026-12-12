@@ -157,12 +157,12 @@ if [ "$PR_STATE" = open ] && [ "$DRAFT" = false ] && [ "$HEAD_SHA" = "$approved"
           word="$(READY_CI_MAINTAINERS="${MAINTAINERS[*]-}" ready_ci_grade "$HEAD_SHA" push <<<"$ci_payload" 2>/dev/null)" ||
             nope "the check suites of #$pr read back unparseable"
           case "$word" in
+            notrun:*) CI_AT_HEAD="a check at the head did not run (skipped or neutral): ${word#notrun:}" ;;
             green) CI_AT_HEAD=pass ;;
             waived)
               echo "ceremony-merge-gate: warning: #$pr: CI at $HEAD_SHA skipped or a covered workflow never reported; a maintainer's ci:waived lets it through" >&2
               CI_AT_HEAD=pass ;;
             missing) CI_AT_HEAD="missing: no covered pull-request workflow of the default branch has reported at the head" ;;
-            notrun) CI_AT_HEAD="every check at the head skipped: nothing ran" ;;
             red) CI_AT_HEAD="a check suite at the head is red" ;;
             pending) CI_AT_HEAD="a check suite at the head is pending (queued, running, awaiting approval, with no runs, or unread)" ;;
             moved) CI_AT_HEAD="the head moved while it was graded" ;;
