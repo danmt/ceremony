@@ -114,8 +114,9 @@ if [ "$PR_STATE" = open ] && [ "$DRAFT" = false ] && [ "$HEAD_SHA" = "$approved"
     # earliest check at the head. With a covered pull-request workflow on
     # the default branch, at least one of them must have reported at the
     # head (any state), or the head holds as missing for as long as that
-    # lasts: one green check from elsewhere (a DCO app, a push-only lint)
-    # is not CI. Workflows the default branch did not let us read hold too.
+    # lasts, and the green that passes it must be a covered workflow's: one
+    # green check from elsewhere (a DCO app, a push-only lint) is not CI, so
+    # covered skips beside it are all-skipped. Workflows the default branch did not let us read hold too.
     # Nothing reported and nothing covered: wait
     # READY_CI_GRACE_SECONDS from the head's arrival or the pull request's
     # last update, whichever is newer, then pass with a warning. A check
@@ -149,11 +150,11 @@ if [ "$PR_STATE" = open ] && [ "$DRAFT" = false ] && [ "$HEAD_SHA" = "$approved"
         else $at > .arrival and $at > ($first | tonumber) end' <<<"$push_facts")"
     wait_from="$(jq -r '.wait_from // empty' <<<"$push_facts")"
     covered="$(jq -r '.covered // "unread"' <<<"$push_facts")"
-    # Did any covered workflow report at the head, in any state? Matched by
-    # the rollup's workflow name: the file's `name:`, or its path unnamed.
-    covered_reported="$(jq -r --argjson facts "$push_facts" '
-      [ (.statusCheckRollup // [])[] | .workflowName // "" | select(. != "")
-        | . as $w | select(($facts.covered_names // []) | index($w) != null) ] | length > 0' <<<"$rollup" 2>/dev/null || echo false)"
+    # Did a covered workflow report at the head (any state), and pass? Read
+    # from its check suites by workflow file path, as the ci=ready grade
+    # reads them: never by `name:`, which another file may share.
+    covered_reported="$(jq -r '.covered_reported // false' <<<"$push_facts")"
+    covered_green="$(jq -r '.covered_green // false' <<<"$push_facts")"
     case "$state" in
       UNREADABLE) nope "the checks of #$pr read back without a rollup" ;;
       SUCCESS | NONE)
@@ -161,7 +162,9 @@ if [ "$PR_STATE" = open ] && [ "$DRAFT" = false ] && [ "$HEAD_SHA" = "$approved"
           CI_AT_HEAD="the default branch's workflows were not read, so what CI must report is unknown"
         elif [ "$covered" -gt 0 ] && [ "$covered_reported" != true ]; then
           CI_AT_HEAD="missing: no covered pull-request workflow of the default branch has reported at the head"
-        elif [[ " $outcomes " == *" SUCCESS "* ]]; then
+        elif [ "$covered" -gt 0 ] && [ "$covered_green" = true ]; then
+          CI_AT_HEAD=pass
+        elif [ "$covered" -eq 0 ] && [[ " $outcomes " == *" SUCCESS "* ]]; then
           CI_AT_HEAD=pass
         elif [ -n "$outcomes" ] && [ "$waived" = true ]; then
           echo "ceremony-merge-gate: warning: #$pr: every check at $HEAD_SHA skipped; a maintainer's ci:waived lets it through" >&2

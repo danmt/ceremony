@@ -99,7 +99,25 @@ printf '%s\n' "$*" >>"$GH_FIX/calls"
 case "$1 $2" in
   "api graphql")
     if [ -f "$GH_FIX/suites.err" ]; then cat "$GH_FIX/suites.err" >&2; exit 1; fi
-    cat "$GH_FIX/suites.json" ;;
+    # A ci=push fixture with no check suites at the head gets them from the
+    # rollup, as GitHub reports them: one suite per workflow, run from the
+    # file whose `name:` the rollup's workflowName is (a path when unnamed).
+    [ -f "$GH_FIX/suites.auto" ] || { cat "$GH_FIX/suites.json"; exit; }
+    jq -c --slurpfile r "$GH_FIX/rollup.json" '
+      (.data.repository.workflows.entries // []) as $wf
+      | def file_of($w): if ($w | startswith(".github/")) then $w
+          else ([$wf[] | select((.object.text // "") | test("(^|\n)name: " + $w + "\n")) | .path] | first)
+               // (".github/workflows/" + ($w | ascii_downcase) + ".yml") end;
+      if (.data.repository.pullRequest.commits.nodes[0].commit.checkSuites.nodes // []) != [] then .
+      else .data.repository.pullRequest.commits.nodes[0].commit.checkSuites.nodes =
+        [ ($r[0].statusCheckRollup // []) | map(select((.workflowName // "") != "")) | group_by(.workflowName)[]
+          | (map(.) | group_by(.name) | map(max_by(.startedAt))) as $runs
+          | {status: (if any($runs[]; (.status // "COMPLETED") != "COMPLETED") then "IN_PROGRESS" else "COMPLETED" end),
+             conclusion: null, createdAt: $runs[0].startedAt, app: {slug: "github-actions"},
+             workflowRun: {event: "pull_request", file: {path: file_of($runs[0].workflowName)}},
+             checkRuns: {totalCount: ($runs | length), nodes: [$runs[]
+               | {status: (.status // "COMPLETED"), conclusion: (if (.conclusion // "") == "" then null else .conclusion end)}]}} ]
+      end' "$GH_FIX/suites.json" 2>/dev/null || cat "$GH_FIX/suites.json" ;;
   "pr view")
     if [ -f "$GH_FIX/rollup.err" ]; then cat "$GH_FIX/rollup.err" >&2; exit 1; fi
     cat "$GH_FIX/rollup.json" ;;
@@ -127,7 +145,7 @@ PUSH_FACTS="$(jq -cn '{data: {repository: {
     pushes: {nodes: []}, timelineItems: {nodes: []},
     commits: {nodes: [{commit: {oid: "H1", committedDate: "2026-12-10T10:00:00Z",
       checkSuites: {totalCount: 0, nodes: []}, status: {contexts: []}}}]}}}}}')"
-push_facts() { jq -c "${1:-.}" "${@:2}" <<<"$PUSH_FACTS" >"$TMP/fix/suites.json"; rm -f "$TMP/fix/suites.err"; }
+push_facts() { jq -c "${1:-.}" "${@:2}" <<<"$PUSH_FACTS" >"$TMP/fix/suites.json"; rm -f "$TMP/fix/suites.err"; touch "$TMP/fix/suites.auto"; }
 NO_CI='.data.repository.workflows.entries |= map(select(.path != ".github/workflows/ci.yml"))' 
 push_facts
 # shellcheck disable=SC2016 # a jq filter, not shell
@@ -202,10 +220,39 @@ push_facts "$PUSH_WAIVED" --arg at 2026-12-10T10:30:00Z --arg t User --arg who m
 check "...and ci:waived does not lift missing under ci=push" 1 "missing: no covered pull-request workflow" at 2026-12-12T10:00:00Z
 push_facts
 rollup '[{"context":"DCO","state":"SUCCESS","startedAt":"2026-12-10T10:00:00Z"},{"workflowName":"CI","name":"test","conclusion":"SUCCESS","startedAt":"2026-12-10T10:00:00Z"}]'
-check "...a covered workflow that reported, by its name, is enough" 0 "merge" at 2026-12-12T10:00:00Z
+check "...a covered workflow that reported is enough" 0 "merge" at 2026-12-12T10:00:00Z
 push_facts '.data.repository.workflows.entries[2].object.text = "# category: test\non:\n  pull_request:\n"'
 rollup '[{"workflowName":".github/workflows/ci.yml","name":"test","conclusion":"SUCCESS","startedAt":"2026-12-10T10:00:00Z"}]'
 check "...or, unnamed, by its path" 0 "merge" at 2026-12-12T10:00:00Z
+push_facts
+rollup '[{"context":"DCO","state":"SUCCESS","startedAt":"2026-12-10T10:00:00Z"},{"workflowName":"CI","name":"test","conclusion":"SKIPPED","startedAt":"2026-12-10T10:00:00Z"}]'
+check "the covered CI skipped beside a green DCO check refuses: the green must be a covered workflow's" 1 "nothing ran" \
+  at 2026-12-12T10:00:00Z
+rollup '[{"workflowName":"Lint","name":"lint","conclusion":"SUCCESS","startedAt":"2026-12-10T10:00:00Z"},{"workflowName":"CI","name":"test","conclusion":"SKIPPED","startedAt":"2026-12-10T10:00:00Z"}]'
+check "...as does a green workflow the default branch does not cover" 1 "nothing ran" at 2026-12-12T10:00:00Z
+push_facts "$PUSH_WAIVED" --arg at 2026-12-10T10:30:00Z --arg t User --arg who maint-bot
+check "...which ci:waived lifts, as all-skipped" 0 "merge" at 2026-12-12T10:00:00Z
+# A suite at the head, from the file $p, with one run concluding $k.
+# shellcheck disable=SC2016 # a jq filter, not shell
+AT_HEAD='.data.repository.pullRequest.commits.nodes[0].commit.checkSuites = {totalCount: 1, nodes: [{createdAt: "2026-12-10T10:00:00Z",
+  status: "COMPLETED", conclusion: $k, app: {slug: "github-actions"}, workflowRun: {event: "pull_request", file: {path: $p}},
+  checkRuns: {totalCount: 1, nodes: [{status: "COMPLETED", conclusion: $k}]}}]}'
+push_facts '.data.repository.workflows.entries += [{path: ".github/workflows/build.yml", object: {text: "# category: build\nname: CI\non:\n  pull_request:\n"}}] | '"$AT_HEAD" \
+  --arg p .github/workflows/build.yml --arg k SUCCESS
+rollup '[{"workflowName":"CI","name":"build","conclusion":"SUCCESS","startedAt":"2026-12-10T10:00:00Z"}]'
+check "a build workflow named as the covered one, green while the covered never ran, holds: matched by file, not name" 1 \
+  "missing: no covered pull-request workflow" at 2026-12-12T10:00:00Z
+push_facts '.data.repository.workflows.entries[3].object.text = "# category: test\nname: '"'it''s CI'"'\non:\n  pull_request:\n" | '"$AT_HEAD" \
+  --arg p .github/workflows/ci.yml --arg k SUCCESS
+rollup '[{"workflowName":"it'"'"'s CI","name":"test","conclusion":"SUCCESS","startedAt":"2026-12-10T10:00:00Z"}]'
+check "an unusual name: still matches the covered workflow, by its file" 0 "merge" at 2026-12-12T10:00:00Z
+push_facts "$AT_HEAD"' | .data.repository.pullRequest.commits.nodes[0].commit.checkSuites.nodes[0].workflowRun =
+  {event: "pull_request", workflow: {name: "CI", resourcePath: "/o/r/actions/workflows/ci.yml"}}' --arg p x --arg k SUCCESS
+rollup '[{"workflowName":"CI","name":"test","conclusion":"SUCCESS","startedAt":"2026-12-10T10:00:00Z"}]'
+check "...and a suite with no file path matches by its workflow's resourcePath" 0 "merge" at 2026-12-12T10:00:00Z
+push_facts "$AT_HEAD" --arg p .github/workflows/ci.yml --arg k SKIPPED
+rollup '[{"context":"DCO","state":"SUCCESS","startedAt":"2026-12-10T10:00:00Z"},{"workflowName":"CI","name":"test","conclusion":"SKIPPED","startedAt":"2026-12-10T10:00:00Z"}]'
+check "...and a skipped covered suite there, beside a green DCO, refuses" 1 "nothing ran" at 2026-12-12T10:00:00Z
 push_facts
 rollup '[]'
 
@@ -238,7 +285,10 @@ check "...a green housekeeping run beside the skips does not count as a run" 1 "
 rollup '[{"workflowName":"CI","name":"test","conclusion":"SKIPPED","startedAt":"2026-12-10T10:00:00Z"},{"workflowName":"housekeeping","name":"release-label","conclusion":"SUCCESS","startedAt":"2026-12-10T10:00:00Z"},{"workflowName":"housekeeping","name":"refs-not-closing","conclusion":"SUCCESS","startedAt":"2026-12-10T10:00:00Z"}]'
 check "...nor do the housekeeping guards' green verdicts" 1 "nothing ran" run_gate --repo o/r --pr 3 --sender maint-bot --head H1
 rollup '[{"workflowName":"CI","name":"test","conclusion":"SKIPPED","startedAt":"2026-12-10T10:00:00Z"},{"workflowName":"guards","name":"release-label","conclusion":"SUCCESS","startedAt":"2026-12-10T10:00:00Z"}]'
-check "...but a check that shares a guard's name in another workflow is a run" 0 "merge" run_gate --repo o/r --pr 3 --sender maint-bot --head H1
+push_facts "$NO_CI"
+check "...but a check that shares a guard's name in another workflow is a run (nothing covered)" 0 "merge" run_gate --repo o/r --pr 3 --sender maint-bot --head H1
+push_facts
+check "...though, with CI covered, its green is not the covered workflow's" 1 "nothing ran" run_gate --repo o/r --pr 3 --sender maint-bot --head H1
 rollup '[{"workflowName":"CI","name":"test","conclusion":"SKIPPED","startedAt":"2026-12-10T10:00:00Z"},{"workflowName":".github/workflows/sync.yml","name":"sync","conclusion":"SUCCESS","startedAt":"2026-12-10T10:00:00Z"}]'
 check "...an unnamed housekeeping workflow, as the rollup names it by path, is not a run" 1 "nothing ran" run_gate --repo o/r --pr 3 --sender maint-bot --head H1
 rollup '[{"workflowName":"CI","name":"test","conclusion":"SKIPPED","startedAt":"2026-12-10T10:00:00Z"},{"workflowName":"Labeler","name":"label","conclusion":"SUCCESS","startedAt":"2026-12-10T10:00:00Z"}]'
@@ -294,6 +344,7 @@ check "a stale --head reads no CI at all" 1 "" grep -n "statusCheckRollup" "$TMP
 
 conf "maintainer=maint-bot" "maintainer_merge=squash" "ci=ready"
 GREEN_SUITES='{"data":{"repository":{"workflows":{"entries":[{"path":".github/workflows/ci.yml","object":{"text":"# category: test\non:\n  pull_request:\n"}}]},"pullRequest":{"headRefOid":"H1","createdAt":"2026-12-10T08:00:00Z","timelineItems":{"nodes":[{"createdAt":"2026-12-10T10:00:00Z"}]},"commits":{"nodes":[{"commit":{"oid":"H1","checkSuites":{"totalCount":1,"nodes":[{"status":"COMPLETED","conclusion":"SUCCESS","createdAt":"2026-12-10T10:00:05Z","app":{"slug":"github-actions"},"workflowRun":{"file":{"path":".github/workflows/ci.yml"},"workflow":{"name":"CI","resourcePath":"/o/r/actions/workflows/ci.yml"}},"checkRuns":{"totalCount":1,"nodes":[{"status":"COMPLETED","conclusion":"SUCCESS"}]}}]},"status":{"contexts":[]}}}]}}}}}'
+rm -f "$TMP/fix/suites.auto"
 printf '%s' "$GREEN_SUITES" >"$TMP/fix/suites.json"
 check "ci=ready: a head whose CI ran since ready and passed merges" 0 "merge" run_gate --repo o/r --pr 3 --sender maint-bot --head H1
 jq -c '.data.repository.pullRequest.commits.nodes[0].commit.checkSuites.nodes[0].checkRuns.nodes[0].conclusion = "FAILURE"' \

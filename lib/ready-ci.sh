@@ -327,6 +327,30 @@ READY_CI_JQ_DEFS='
       elif ($last.actor.__typename // "") != "User" then null
       elif ([$m[] | select(. == $who)] | length) == 0 then null
       else (($last.createdAt // "") | epoch) end;
+  # A suite at the head: its grade (below), and the workflow file it ran (its run'"'"'s
+  # file path, else the file its workflow'"'"'s resourcePath names).
+  def suite_file:
+    .workflowRun.file.path
+    // (.workflowRun.workflow.resourcePath // "" | if . == "" then null
+        else ".github/workflows/" + (split("/") | last) end);
+  def red_conclusion: . as $k | ["FAILURE", "STARTUP_FAILURE", "TIMED_OUT", "CANCELLED"] | index($k) != null;
+  def hold_conclusion: . as $k | ["ACTION_REQUIRED", "STALE"] | index($k) != null;
+  def pass_conclusion: . as $k | ["SUCCESS", "SKIPPED", "NEUTRAL"] | index($k) != null;
+  def run_grade:
+    (.conclusion // "") as $k
+    | if .status != "COMPLETED" or $k == "" or ($k | hold_conclusion) then "pending"
+      elif ($k | pass_conclusion) then (if $k == "SUCCESS" then "green" else "notrun" end)
+      else "red" end;
+  def suite_grade:
+    (.conclusion // "") as $k
+    | [.checkRuns.nodes[]? | run_grade] as $runs
+    | ((.checkRuns.totalCount // 0) > ($runs | length)) as $truncated
+    | if ($k | red_conclusion) or ($runs | index("red")) != null then "red"
+      elif .status != "COMPLETED" or $truncated or ($k | hold_conclusion)
+           or ($runs | index("pending")) != null then "pending"
+      elif ($runs | length) == 0 then (if ($k | pass_conclusion) then "notrun" else "pending" end)
+      elif ($runs | index("green")) != null then "green"
+      else "notrun" end;
   # ...applied strictly after $after.
   def waiver_applied($pr; $maintainers; $label; $after):
     waiver_at($pr; $maintainers; $label) as $at
@@ -339,24 +363,6 @@ ready_ci_grade() { # $1 = the head graded; payload on stdin → moved|red|pendin
   files="$(_ready_ci_files <<<"$payload")" || return 1
   jq -r --arg head "$1" --argjson skew "${READY_CI_SKEW_SECONDS:-60}" --argjson files "$files" \
     --arg maintainers "${READY_CI_MAINTAINERS:-}" --arg wlabel "$READY_CI_WAIVER_LABEL" "$READY_CI_JQ_DEFS"'
-    def red_conclusion: . as $k | ["FAILURE", "STARTUP_FAILURE", "TIMED_OUT", "CANCELLED"] | index($k) != null;
-    def hold_conclusion: . as $k | ["ACTION_REQUIRED", "STALE"] | index($k) != null;
-    def pass_conclusion: . as $k | ["SUCCESS", "SKIPPED", "NEUTRAL"] | index($k) != null;
-    def run_grade:
-      (.conclusion // "") as $k
-      | if .status != "COMPLETED" or $k == "" or ($k | hold_conclusion) then "pending"
-        elif ($k | pass_conclusion) then (if $k == "SUCCESS" then "green" else "notrun" end)
-        else "red" end;
-    def suite_grade:
-      (.conclusion // "") as $k
-      | [.checkRuns.nodes[]? | run_grade] as $runs
-      | ((.checkRuns.totalCount // 0) > ($runs | length)) as $truncated
-      | if ($k | red_conclusion) or ($runs | index("red")) != null then "red"
-        elif .status != "COMPLETED" or $truncated or ($k | hold_conclusion)
-             or ($runs | index("pending")) != null then "pending"
-        elif ($runs | length) == 0 then (if ($k | pass_conclusion) then "notrun" else "pending" end)
-        elif ($runs | index("green")) != null then "green"
-        else "notrun" end;
     def rank: {"red": 4, "pending": 3, "notrun": 2, "green": 1}[.];
     def worse($a; $b): if ($a | rank) >= ($b | rank) then $a else $b end;
     def newest: if length == 0 then null else max_by([.ep, (.grade | rank)]) end;
@@ -397,9 +403,7 @@ ready_ci_grade() { # $1 = the head graded; payload on stdin → moved|red|pendin
         | ($files // [] | map(select(.cover == "yes" and (.bounded | not)) | .path)) as $unbounded
         | ($c.checkSuites // {}) as $cs
         | [ $cs.nodes[]?
-            | (.workflowRun.file.path
-               // (.workflowRun.workflow.resourcePath // "" | if . == "" then null
-                   else ".github/workflows/" + (split("/") | last) end)) as $file
+            | suite_file as $file
             | ((.app.slug // "") == "github-actions") as $actions
             | select($file != null or (.checkRuns.totalCount // 0) > 0)
             | select($file == null or ($housekeeping | index($file)) == null)
@@ -474,8 +478,10 @@ ready_ci_since() {
 #                 has (then no checks at all is never no CI); null when its
 #                 workflows were not read (only no .github/workflows at all
 #                 is 0)
-#   covered_names those workflows as the rollup may name them: `name:` and
-#                 path
+#   covered_reported  a covered workflow has a check suite at the head, in
+#                 any state, matched by its file path (the run's file, else
+#                 its workflow's resourcePath), never by `name:`
+#   covered_green a covered workflow's newest suite at the head is green
 #   wait_from     the newest of the head's arrival and the pull request's
 #                 updatedAt: the no-checks grace runs from it (updatedAt only
 #                 ever lengthens the wait)
@@ -493,8 +499,15 @@ ready_ci_push_facts() {
     | arrival($pr; $head) as $arrival
     | ($files // [] | map(select(.cover != "no"
          and ((.category as $k | ["housekeeping", "release", "build", "deploy"] | index($k)) == null)))) as $cov
+    | ($cov | map(.path)) as $paths
+    | ($pr.commits.nodes[0].commit // {}) as $c
+    | [ if ($c.oid // "") == $head then $c.checkSuites.nodes[]? else empty end
+        | suite_file as $f | select($f != null and ($paths | index($f)) != null)
+        | {f: $f, at: (.createdAt // ""), g: suite_grade} ]
+    | (group_by(.f) | map(max_by(.at) | .g)) as $cg
     | {covered: (if $files == null then null else ($cov | length) end),
-       covered_names: ([$cov[] | .path, (select(.name != "") | .name)] | unique),
+       covered_reported: ($cg | length > 0),
+       covered_green: ($cg | index("green") != null),
        arrival: $arrival,
        wait_from: ([$arrival, (($pr.updatedAt // "") | epoch)] | map(select(. != null)) | max),
        waiver_at: waiver_at($pr; $maintainers; $wlabel),

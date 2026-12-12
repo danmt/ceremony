@@ -1855,15 +1855,20 @@ merely shares a guard's name in another workflow is a run.
   unknown, and the gate holds. Only a default branch with no
   `.github/workflows` at all has nothing covered.
 - If the default branch has a covered pull-request workflow, at least one
-  of them must have reported at the head, in any state, matched by its
-  `name:` or, unnamed, by its path. Otherwise the head is **missing** and
-  the gate holds for as long as that lasts, with no grace. One green check
-  from elsewhere (a DCO app, a push-only lint) is not CI. A pull request
+  of them must have a check suite at the head, in any state. Suites are
+  matched by workflow file path, as under `ci=ready` (the run's file, else
+  its workflow's `resourcePath`), never by `name:`, which a build workflow
+  may share. Otherwise the head is **missing** and the gate holds for as
+  long as that lasts, with no grace. One green check from elsewhere (a DCO
+  app, a push-only lint) is not CI, and neither passes the head: the green
+  must be a covered workflow's newest suite at the head. A covered
+  workflow that skipped every job beside a green from elsewhere is
+  all-skipped (below). A pull request
   whose every covered workflow filtered it out by `paths:` (a docs-only
   change under `paths-ignore`) therefore holds under `ci=push` too, until
   a maintainer merges it by hand; `ci:waived` does not lift missing here.
-- If everything else that reported skipped, nothing ran, and the gate
-  refuses.
+- If everything else that reported skipped, or no covered workflow is
+  green, nothing ran, and the gate refuses.
 - Only a repository with no covered workflow gets the grace: the gate
   waits 15 minutes from the newest of the head's arrival and the pull
   request's last update, then passes with a warning. The head's arrival is
