@@ -83,7 +83,13 @@ cat >"$TMP/stub/gh" <<'EOF'
 printf '%s\n' "$*" >>"$GH_RECORD"
 case "$*" in
   *contents/.github/labels.conf*) cat "$GH_CONF" ;;
-  *convertPullRequestToDraft*) [ "${GH_CONVERT_FAIL:-}" = 1 ] && exit 1; echo '{}' ;;
+  *convertPullRequestToDraft*)
+    [ "${GH_CONVERT_FAIL:-}" = 1 ] && { echo "Resource not accessible by integration" >&2; exit 1; }
+    printf '{"data":{"convertPullRequestToDraft":{"pullRequest":{"isDraft":%s}}}}\n' "${GH_CONVERT_ANSWER:-true}" ;;
+  *"actions/runs/"*) printf '%s\n' "${GH_RUN_CREATED-2026-12-10T10:00:00Z}" ;;
+  *"issues/7/comments?per_page"*) printf '%s\n' "${GH_COMMENTS:-}" ;;
+  *"issues/7/comments"*) echo '{}' ;;
+  *"workflow run"*) [ "${GH_DISPATCH_FAIL:-}" = 1 ] && exit 1; echo ok ;;
   *ReadyForReviewEvent*) cat "$GH_PR" ;;
   *"/commits/"*"/pulls"*) printf '%s\n' "${GH_COMMIT_PULLS:-}" ;;
   *"repos/o/r/pulls"*) printf '%s\n' "${GH_HEAD_PULLS:-}" ;;
@@ -103,7 +109,7 @@ gate() { # $1 = event name, $2 = payload file, $3 = conf, $4 = PR fixture; rest 
   shift 4
   : >"$TMP/record"
   env PATH="$TMP/stub:$PATH" GH_RECORD="$TMP/record" GH_CONF="$c" GH_PR="$pr" \
-    GITHUB_REPOSITORY=o/r GITHUB_EVENT_NAME="$event" GITHUB_EVENT_PATH="$payload" "$@" \
+    GITHUB_REPOSITORY=o/r GITHUB_EVENT_NAME="$event" GITHUB_EVENT_PATH="$payload" GITHUB_RUN_ID=55 "$@" \
     bash "$ROOT/actions/ready-gate/run.sh"
 }
 converted() { grep -c convertPullRequestToDraft "$TMP/record"; }
@@ -114,6 +120,7 @@ cat >"$TMP/sync.json" <<'EOF'
 {"action":"synchronize","repository":{"default_branch":"main"},
  "pull_request":{"number":7,"head":{"sha":"h1"},"updated_at":"2026-12-10T10:00:00Z","draft":false}}
 EOF
+sed 's/2026-12-10T10:00:00Z/2026-12-10T11:00:00Z/' "$TMP/sync.json" >"$TMP/sync-edited.json"
 pr_json false h1 "2026-12-10T09:00:00Z" >"$TMP/pr-ready.json"
 pr_json true h1 "2026-12-10T09:00:00Z" >"$TMP/pr-draft.json"
 pr_json false h1 "2026-12-10T10:00:05Z" >"$TMP/pr-reready.json"
@@ -134,8 +141,28 @@ check "...one call in all" 0 "1" bash -c 'wc -l <"$1" | tr -d " "' _ "$TMP/recor
 check "DRY_RUN narrates the conversion" 0 "DRY_RUN: would convert to draft" \
   gate pull_request_target "$TMP/sync.json" "$READY_CONF" "$TMP/pr-ready.json" DRY_RUN=1
 check "...and makes none" 1 "0" converted
+check "the push's time is this run's creation, never the payload's updated_at" 0 "repos/o/r/actions/runs/55" cat "$TMP/record"
+check "...so an edit after the push (updated_at moved past the ready moment) still converts" 0 "converted to draft" \
+  gate pull_request_target "$TMP/sync-edited.json" "$READY_CONF" "$TMP/pr-ready.json"
+check "...and an unread run time converts: unknown order" 0 "converted to draft" \
+  gate pull_request_target "$TMP/sync.json" "$READY_CONF" "$TMP/pr-reready.json" GH_RUN_CREATED=
+check "a ReopenedEvent is a ready moment too" 0 "ReopenedEvent" cat "$TMP/record"
 check "a refused conversion is a red job" 1 "could not convert to draft" \
   gate pull_request_target "$TMP/sync.json" "$READY_CONF" "$TMP/pr-ready.json" GH_CONVERT_FAIL=1
+check "...that comments on the pull request, naming the head" 0 "ready-gate:refused:h1" cat "$TMP/record"
+check "...with the API's reason" 0 "Resource not accessible by integration" cat "$TMP/record"
+check "...posting it" 0 "1" bash -c 'grep -c "issues/7/comments -f" "$1"' _ "$TMP/record"
+gate pull_request_target "$TMP/sync.json" "$READY_CONF" "$TMP/pr-ready.json" GH_CONVERT_FAIL=1 \
+  GH_COMMENTS='<!-- ready-gate:refused:h1 -->' >/dev/null 2>&1
+check "...the second refusal at that head posts no second comment" 0 "0" \
+  bash -c 'grep -c "issues/7/comments -f" "$1" || true' _ "$TMP/record"
+check "an answer that is not a draft is a refusal too, never a silent success" 1 "is not a draft" \
+  gate pull_request_target "$TMP/sync.json" "$READY_CONF" "$TMP/pr-ready.json" GH_CONVERT_ANSWER=false
+gate pull_request_target "$TMP/sync.json" "$READY_CONF" "$TMP/pr-ready.json" SWEEP_WORKFLOW=housekeeping.yml >/dev/null
+check "a conversion dispatches the sweep when asked, so the labels follow at once" 0 "workflow run housekeeping.yml -R o/r -f bootstrap=no" \
+  cat "$TMP/record"
+check "...and a failed dispatch only warns: the conversion stands" 0 "could not dispatch housekeeping.yml" \
+  gate pull_request_target "$TMP/sync.json" "$READY_CONF" "$TMP/pr-ready.json" SWEEP_WORKFLOW=housekeeping.yml GH_DISPATCH_FAIL=1
 sed 's/"synchronize"/"labeled"/' "$TMP/sync.json" >"$TMP/labeled.json"
 check "a non-push PR event is no push" 0 "keep: a labeled event is not a push" \
   gate pull_request_target "$TMP/labeled.json" "$READY_CONF" "$TMP/pr-ready.json"
@@ -145,7 +172,7 @@ check "an unreadable conf is a red job" 1 "ci=draft" \
 # A fork's run names no pull request; the commit's pull requests are asked,
 # then the head branch.
 run_payload() { # $1 = conclusion, $2 = event, $3 = pull_requests JSON
-  printf '{"repository":{"default_branch":"main"},"workflow_run":{"event":"%s","conclusion":"%s","head_sha":"h1","run_started_at":"2026-12-10T10:00:00Z","head_branch":"feat/x","head_repository":{"owner":{"login":"forker"}},"pull_requests":%s}}\n' "$2" "$1" "$3"
+  printf '{"repository":{"default_branch":"main"},"workflow_run":{"event":"%s","conclusion":"%s","head_sha":"h1","created_at":"2026-12-10T10:00:00Z","run_started_at":"2026-12-10T10:00:00Z","head_branch":"feat/x","head_repository":{"owner":{"login":"forker"}},"pull_requests":%s}}\n' "$2" "$1" "$3"
 }
 run_payload failure pull_request '[]' >"$TMP/red-fork.json"
 check "a red run on a fork's ready head converts it" 0 "#7: converted to draft — the run on the ready head h1 concluded failure" \
@@ -167,6 +194,10 @@ check "...and writes nothing" 1 "0" converted
 pr_json false h1 "2026-12-10T10:00:05Z" >"$TMP/pr-later-ready.json"
 check "a red run older than the newest ready moment keeps it" 0 "keep: this run started before" \
   gate workflow_run "$TMP/red-fork.json" "$READY_CONF" "$TMP/pr-later-ready.json" GH_COMMIT_PULLS=7
+sed 's/"run_started_at":"2026-12-10T10:00:00Z"/"run_started_at":"2026-12-10T11:00:00Z"/; s/"created_at":"2026-12-10T10:00:00Z"/"created_at":"2026-12-10T08:00:00Z"/' \
+  "$TMP/red-fork.json" >"$TMP/red-rerun.json"
+check "a rerun, now, of a run created before the newest ready moment keeps it" 0 "keep: this run started before" \
+  gate workflow_run "$TMP/red-rerun.json" "$READY_CONF" "$TMP/pr-ready.json" GH_COMMIT_PULLS=7
 check "a schedule is neither" 0 "keep: a schedule event" \
   gate schedule "$TMP/green.json" "$READY_CONF" "$TMP/pr-ready.json"
 
@@ -175,6 +206,8 @@ check "a schedule is neither" 0 "keep: a schedule event" \
 check "the action checks out nothing" 1 "" grep -n "checkout" "$ROOT/actions/ready-gate/action.yml" "$ROOT/actions/ready-gate/run.sh"
 check "the action splices no expression into its script" 1 "" \
   grep -n 'github.event' "$ROOT/actions/ready-gate/action.yml"
+check "the token is an input, GITHUB_TOKEN by default" 0 "default: \${{ github.token }}" cat "$ROOT/actions/ready-gate/action.yml"
+check "...and the step converts with it" 0 "GH_TOKEN: \${{ inputs.token }}" cat "$ROOT/actions/ready-gate/action.yml"
 
 # ---- the round close (labels-reconcile) ----------------------------------------
 reconcile() { # runs a probe in a subshell with the reconciler sourced
@@ -186,12 +219,15 @@ reconcile() { # runs a probe in a subshell with the reconciler sourced
     set_required_bots author
     REPO=o/r HEAD_SHA=h2 DRAFT=false REQUESTED="" PR_NODE_ID=PR_node CI_MODE=ready
     : >"$TMP/rc-record"
+    RC_EMPTY='{"data":{"repository":{"pullRequest":{"timelineItems":{"nodes":[]},"comments":{"nodes":[]}}}}}'
     # shellcheck disable=SC2317 # called by the sourced reconciler
     gh() {
       printf '%s\n' "$*" >>"$TMP/rc-record"
       case "$*" in
-        *ReadyForReviewEvent*) printf '%s\n' "${RC_READY:-{\"data\":{\"repository\":{\"pullRequest\":{\"timelineItems\":{\"nodes\":[]}}}}}}" ;;
-        *convertPullRequestToDraft*) return 0 ;;
+        *convertPullRequestToDraft*)
+          [ -z "${RC_CONVERT_FAIL:-}" ] || { echo "Resource not accessible by integration"; return 1; }
+          echo '{"data":{"convertPullRequestToDraft":{"pullRequest":{"isDraft":true}}}}' ;;
+        *ReadyForReviewEvent*) printf '%s\n' "${RC_READY:-$RC_EMPTY}" ;;
       esac
     }
     "$@"
@@ -235,6 +271,121 @@ check "a ready moment before the round does not" 0 "converted=1 draft=true" \
   probe "$CLOSED_BLOCK" 'RC_READY={"data":{"repository":{"pullRequest":{"timelineItems":{"nodes":[{"createdAt":"2026-12-10T09:00:00Z"}]}}}}}'
 check "a draft is a no-op" 0 "converted=0 draft=true" probe "$CLOSED_BLOCK" DRAFT=true
 check "ci=push converts nothing" 0 "converted=0 draft=false" probe "$CLOSED_BLOCK" CI_MODE=push
+# The builder's round-answered signal (crew's MARK_ANSWERED) spends the licence
+# as a ready moment does: strictly after the round's newest verdict, at HEAD.
+answered() { # $1 = comment time, $2 = sha named, $3 = author → RC_READY with that comment
+  printf 'RC_READY={"data":{"repository":{"pullRequest":{"timelineItems":{"nodes":[]},"comments":{"nodes":[{"author":{"login":"%s"},"body":"📣 round answered at head %s","createdAt":"%s"}]}}}}}' \
+    "${3:-author}" "$2" "$1"
+}
+check "the builder's answered signal after the round spends the licence" 0 "converted=0 draft=false" \
+  probe "$CLOSED_BLOCK" AUTHOR=author "$(answered 2026-12-10T10:06:00Z h2)"
+check "...but one posted before the round's last verdict does not" 0 "converted=1 draft=true" \
+  probe "$CLOSED_BLOCK" AUTHOR=author "$(answered 2026-12-10T10:04:00Z h2)"
+check "...nor one in the verdict's own second (order unknown drafts)" 0 "converted=1 draft=true" \
+  probe "$CLOSED_BLOCK" AUTHOR=author "$(answered 2026-12-10T10:05:00Z h2)"
+check "...nor one naming an older head" 0 "converted=1 draft=true" \
+  probe "$CLOSED_BLOCK" AUTHOR=author "$(answered 2026-12-10T10:06:00Z h1)"
+check "...nor one someone else posted" 0 "converted=1 draft=true" \
+  probe "$CLOSED_BLOCK" AUTHOR=author "$(answered 2026-12-10T10:06:00Z h2 bot1)"
+check "a ready moment in the verdict's own second does not spend it" 0 "converted=1 draft=true" \
+  probe "$CLOSED_BLOCK" 'RC_READY={"data":{"repository":{"pullRequest":{"timelineItems":{"nodes":[{"createdAt":"2026-12-10T10:05:00Z"}]}}}}}'
+check "changes requested, then approved by the same reviewer at the head, closes no unapproved round" 0 "converted=0 draft=false" \
+  probe "[$(rv bot1 APPROVED h2 2026-12-10T10:00:00Z),$(rv bot2 CHANGES_REQUESTED h2 2026-12-10T10:05:00Z),$(rv bot2 APPROVED h2 2026-12-10T10:07:00Z)]"
+check "approved, then changes requested by the same reviewer, closes it" 0 "converted=1 draft=true" \
+  probe "[$(rv bot1 APPROVED h2 2026-12-10T10:00:00Z),$(rv bot2 APPROVED h2 2026-12-10T10:05:00Z),$(rv bot2 CHANGES_REQUESTED h2 2026-12-10T10:07:00Z)]"
+check "a dismissed changes-requested verdict is no verdict: no round closes" 0 "converted=0 draft=false" \
+  probe "[$(rv bot1 APPROVED h2 2026-12-10T10:00:00Z),$(rv bot2 CHANGES_REQUESTED h2 2026-12-10T10:05:00Z),$(rv bot2 DISMISSED h2 2026-12-10T10:07:00Z)]"
+check "a refused conversion leaves it ready" 0 "converted=1 draft=false" probe "$CLOSED_BLOCK" RC_CONVERT_FAIL=1
+check "...and comments on the pull request, naming the head" 0 "ready-gate:refused:h2" cat "$TMP/rc-record"
+check "...once per head: a marker already there posts nothing" 0 "0" bash -c '
+  grep -c "issues/7/comments" "$1" || true' _ "$(probe "$CLOSED_BLOCK" RC_CONVERT_FAIL=1 \
+  'RC_READY={"data":{"repository":{"pullRequest":{"timelineItems":{"nodes":[]},"comments":{"nodes":[{"author":{"login":"x"},"body":"<!-- ready-gate:refused:h2 -->","createdAt":"2026-12-10T10:06:00Z"}]}}}}}' >/dev/null; echo "$TMP/rc-record")"
+
+# ---- the merge gate under ci=ready (lib/ready-ci.sh) ----------------------------
+# shellcheck source=lib/ready-ci.sh
+. "$ROOT/lib/ready-ci.sh"
+suite() { # workflow name (or "" for an app), status, createdAt, then run conclusions ("-" = running)
+  local wf="$1" st="$2" at="$3" runs="" c
+  shift 3
+  for c in "$@"; do
+    if [ "$c" = - ]; then runs+='{"status":"IN_PROGRESS","conclusion":null},'
+    else runs+="{\"status\":\"COMPLETED\",\"conclusion\":\"$c\"},"; fi
+  done
+  runs="[${runs%,}]"
+  if [ -n "$wf" ]; then wf="{\"workflow\":{\"name\":\"$wf\"}}"; else wf=null; fi
+  printf '{"status":"%s","createdAt":"%s","app":{"slug":"github-actions"},"workflowRun":%s,"checkRuns":{"totalCount":%s,"nodes":%s}}' \
+    "$st" "$at" "$wf" "$(jq length <<<"$runs")" "$runs"
+}
+head_payload() { # $1 = head oid, $2 = suites JSON array, $3 = status contexts JSON array, $4 = newest ready moment
+  printf '{"data":{"repository":{"pullRequest":{"createdAt":"2026-12-10T08:00:00Z","timelineItems":{"nodes":[{"createdAt":"%s"}]},"commits":{"nodes":[{"commit":{"oid":"%s","checkSuites":{"nodes":%s},"status":{"contexts":%s}}}]}}}}}' \
+    "${4:-2026-12-10T10:00:00Z}" "$1" "$2" "${3:-[]}"
+}
+grade() { SELF_WORKFLOW=housekeeping ready_ci_grade h1 <<<"$(head_payload h1 "$@")"; }
+HK_GREEN="$(suite housekeeping COMPLETED 2026-12-10T10:00:00Z SUCCESS SUCCESS)"
+check "a ready head whose CI passed is green" 0 "green" grade "[$(suite CI COMPLETED 2026-12-10T10:01:00Z SUCCESS SKIPPED)]"
+check "the draft run's skips beside a green housekeeping run are not green: not run yet" 0 "notrun" \
+  grade "[$(suite CI COMPLETED 2026-12-10T09:00:00Z SKIPPED SKIPPED),$HK_GREEN]"
+check "...nor are skips and neutrals" 0 "notrun" grade "[$(suite CI COMPLETED 2026-12-10T09:00:00Z SKIPPED NEUTRAL)]"
+check "housekeeping alone is no CI" 0 "notrun" grade "[$HK_GREEN]"
+check "nothing reported at all is not run" 0 "notrun" grade "[]"
+check "a suite still in progress holds" 0 "pending" grade "[$(suite CI IN_PROGRESS 2026-12-10T10:01:00Z SUCCESS)]"
+check "...as does a running check in a completed-looking suite" 0 "pending" grade "[$(suite CI COMPLETED 2026-12-10T10:01:00Z SUCCESS -)]"
+check "an expected status holds" 0 "pending" grade "[$(suite CI COMPLETED 2026-12-10T10:01:00Z SUCCESS)]" '[{"state":"EXPECTED"}]'
+check "a pending status holds" 0 "pending" grade "[$(suite CI COMPLETED 2026-12-10T10:01:00Z SUCCESS)]" '[{"state":"PENDING"}]'
+check "a failed run is red" 0 "red" grade "[$(suite CI COMPLETED 2026-12-10T10:01:00Z SUCCESS FAILURE)]"
+check "a cancelled run is red, never a pass" 0 "red" grade "[$(suite CI COMPLETED 2026-12-10T10:01:00Z CANCELLED)]"
+check "a workflow's newest suite is its word: the ready run over the draft run" 0 "green" \
+  grade "[$(suite CI COMPLETED 2026-12-10T09:00:00Z SKIPPED),$(suite CI COMPLETED 2026-12-10T10:01:00Z SUCCESS)]"
+check "...and a newer all-skipped suite is not run, whatever passed before" 0 "notrun" \
+  grade "[$(suite CI COMPLETED 2026-12-10T09:00:00Z SUCCESS),$(suite CI COMPLETED 2026-12-10T10:01:00Z SKIPPED)]"
+check "one green workflow beside one not yet run is not green" 0 "notrun" \
+  grade "[$(suite CI COMPLETED 2026-12-10T10:01:00Z SUCCESS),$(suite E2E COMPLETED 2026-12-10T10:01:00Z SKIPPED)]"
+check "an empty suite (no runs) is no evidence" 0 "green" \
+  grade "[$(suite CI COMPLETED 2026-12-10T10:01:00Z SUCCESS),$(suite "" QUEUED 2026-12-10T10:01:00Z)]"
+check "a third-party app's red suite counts" 0 "red" \
+  grade "[$(suite CI COMPLETED 2026-12-10T10:01:00Z SUCCESS),$(suite "" COMPLETED 2026-12-10T10:01:00Z FAILURE)]"
+check "a moved head is moved" 0 "moved" bash -c '. "$1"; ready_ci_grade h9 <<<"$2"' _ "$ROOT/lib/ready-ci.sh" \
+  "$(head_payload h1 "[$(suite CI COMPLETED 2026-12-10T10:01:00Z SUCCESS)]")"
+READY_EPOCH="$(date -u -d 2026-12-10T10:00:00Z +%s)"
+word() { ready_ci_word h1 "$1" <<<"$2"; }
+NOTRUN="$(head_payload h1 "[$(suite CI COMPLETED 2026-12-10T09:00:00Z SKIPPED)]")"
+check "not run inside the grace holds as pending" 0 "pending" word "$((READY_EPOCH + 899))" "$NOTRUN"
+check "...and after 15 minutes from the ready moment reads as no CI" 0 "noci" word "$((READY_EPOCH + 900))" "$NOTRUN"
+check "an unreadable ready moment never starts the clock" 0 "pending" word "$((READY_EPOCH + 9999))" \
+  "$(jq -c '.data.repository.pullRequest.timelineItems.nodes = [] | .data.repository.pullRequest.createdAt = null' <<<"$NOTRUN")"
+check "...with no ready event, the pull request's opening starts it" 0 "noci" word "$((READY_EPOCH + 1))" \
+  "$(jq -c '.data.repository.pullRequest.timelineItems.nodes = [] | .data.repository.pullRequest.createdAt = "2026-12-10T09:00:00Z"' <<<"$NOTRUN")"
+check "a green head is green at once" 0 "green" word "$READY_EPOCH" \
+  "$(head_payload h1 "[$(suite CI COMPLETED 2026-12-10T10:01:00Z SUCCESS)]")"
+check "an unparseable payload holds" 0 "pending" word "$READY_EPOCH" "not json"
+
+gate_probe() { # $1 = READY_CI, $2 = CI_MODE → decide_state and the auto-merge verdict, over a mergeable approved round
+  # shellcheck disable=SC2317 # stand-ins the sourced reconciler calls
+  round_state() { echo state:needs-human; }
+  # shellcheck disable=SC2317
+  blockers() { :; }
+  # shellcheck disable=SC2317
+  is_fleet_login() { return 0; }
+  READY_CI="$1" CI_MODE="$2" AUTO_MERGE=squash MERGEABLE=MERGEABLE AUTHOR=author LABELS=""
+  printf '%s %s\n' "$(decide_state)" "$(auto_merge_verdict "$(decide_state)")"
+}
+check "ci=ready: green CI at the head is mergeable" 0 "state:needs-human MERGE" reconcile gate_probe green ready
+check "...not run yet is held, and never pressed" 0 "state:addressing SKIP:state" reconcile gate_probe notrun ready
+check "...pending is held" 0 "state:addressing SKIP:state" reconcile gate_probe pending ready
+check "...no CI after the grace is never green" 0 "state:addressing SKIP:state" reconcile gate_probe noci ready
+check "...an unread grade is held" 0 "state:addressing SKIP:state" reconcile gate_probe "" ready
+press_probe() { # the auto-merge verdict handed state:needs-human directly
+  # shellcheck disable=SC2317
+  is_fleet_login() { return 0; }
+  READY_CI="$1" CI_MODE=ready AUTO_MERGE=squash MERGEABLE=MERGEABLE AUTHOR=author LABELS=""
+  auto_merge_verdict state:needs-human
+}
+check "...and the press asks again, whatever the state said: no CI" 0 "SKIP:ci-not-run" reconcile press_probe noci
+check "...not run" 0 "SKIP:ci-not-run" reconcile press_probe notrun
+check "...green presses" 0 "MERGE" reconcile press_probe green
+check "ci=push reads as before" 0 "state:needs-human MERGE" reconcile gate_probe "" push
+check "the sweep grades suites only under ci=ready, and only ever holds or reddens the rollup" 0 \
+  'red) CHECKS=FAILURE ;;' cat "$ROOT/actions/labels-reconcile/labels-reconcile.sh"
 check "the reconciler's sourced default is push" 0 "push" \
   bash -c '. "$1"; echo "$CI_MODE"' _ "$ROOT/actions/labels-reconcile/labels-reconcile.sh"
 addressing_probe() {
@@ -259,19 +410,20 @@ check "the guide publishes a minimal CI under ci=ready" 0 "types: [opened, reope
 check "...with no synchronize" 1 "" grep -n synchronize "$TMP/ci-stub.yml"
 check "...a draft gate on the job, read from the event and never from a job's output" 0 \
   "if: github.event.pull_request.draft != true" cat "$TMP/ci-stub.yml"
+check "...a draft-payload run in a group of its own, so it never cancels a ready run" 0 \
+  "-\${{ github.event.pull_request.draft && 'draft' || 'ready' }}" cat "$TMP/ci-stub.yml"
 check "...and a per-PR group that cancels on pull requests only" 0 \
   "cancel-in-progress: \${{ github.event_name == 'pull_request' }}" cat "$TMP/ci-stub.yml"
-check "ceremony's own CI takes the same three edits" 0 "types: [opened, reopened, ready_for_review]" \
-  cat "$ROOT/.github/workflows/ci.yml"
+check "ceremony's own CI keeps running on every push until the conversion is checked live" 1 "" \
+  grep -n "types: \[opened, reopened, ready_for_review\]" "$ROOT/.github/workflows/ci.yml"
 jobs_without_gate() { # $1 = workflow → the jobs with no draft gate in their if:
   awk '/^jobs:/ { on = 1; next }
        on && /^  [a-z][a-z-]*:$/ { if (job != "" && !gated) print job; job = $1; gated = 0; next }
        on && /^    if: .*github\.event\.pull_request\.draft != true/ { gated = 1 }
        END { if (job != "" && !gated) print job }' "$1"
 }
-check "every job of ceremony's CI carries the draft gate" 0 "" jobs_without_gate "$ROOT/.github/workflows/ci.yml"
 check "...and the guide's minimal CI's" 0 "" jobs_without_gate "$TMP/ci-stub.yml"
-check "ceremony runs ci=ready" 0 "ready" conf_ci "$ROOT/.github/labels.conf"
+check "ceremony runs ci=push: turning ci=ready on is an operator step" 0 "push" conf_ci "$ROOT/.github/labels.conf"
 check "the driver=crew stub under ci=ready triggers on synchronize alone" 0 "    types: [synchronize]" \
   cat "$TMP/crew-stub.yml"
 check "...keeps its sweep to a hand dispatch" 0 "    if: github.event_name == 'workflow_dispatch'" \

@@ -215,6 +215,12 @@ release_judged() { # $1 = PR → "yes|no HEAD" from RELEASE_JUDGED, empty when a
 # shellcheck source=lib/ready-gate.sh
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../../lib/ready-gate.sh"
 CI_MODE="${CI_MODE:-push}"
+# Under ci=ready, the head's CI as its check suites grade it (lib/ready-ci.sh):
+# moved | pending | red | notrun | green. Empty under ci=push and on a draft,
+# where nothing reads it.
+# shellcheck source=lib/ready-ci.sh
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../../lib/ready-ci.sh"
+READY_CI=""
 # The PR's GraphQL node id, set per PR by the sweep: the draft conversion's
 # one argument. Initialized for LABELS' reason — set -u in the fixtures.
 PR_NODE_ID=""
@@ -444,6 +450,11 @@ auto_merge_verdict() { # $1 = this pass's decide_state conclusion (#459, #468)
   fi
   is_fleet_login "$AUTHOR" || { echo SKIP:author; return; }
   [ "$MERGEABLE" = MERGEABLE ] || { echo SKIP:mergeable; return; }
+  # Asked again here, not only through the state (#645): this is the press.
+  if [ "$CI_MODE" = ready ] && [ "${READY_CI:-}" != green ]; then
+    echo SKIP:ci-not-run
+    return
+  fi
   echo MERGE
 }
 
@@ -865,6 +876,15 @@ decide_state() { # → the one state:* label this PR should carry
     echo state:addressing; return
   fi
 
+  # Under ci=ready the sweep is the merge gate, so needs-human also needs CI
+  # that ran at this head and passed (#645): a head whose suites are pending,
+  # red, or ran nothing (the draft run's skips, or no CI at all after the
+  # grace) is not mergeable now. No branch protection stands behind this:
+  # the sweep is the gate.
+  if [ "$s" = state:needs-human ] && [ "$CI_MODE" = ready ] && [ "${READY_CI:-}" != green ]; then
+    echo state:addressing; return
+  fi
+
   # A pending ruling disqualifies needs-human the same way (#51): while
   # `needs-ruling` is up, the human's turn lives in the THREAD — the flag
   # marks it — and "mergeable right now" must not read true beside an open
@@ -1048,7 +1068,7 @@ round_close_verdicts() { # → the required reviewers' latest opinionated verdic
   local b
   for b in "${REQUIRED_BOTS[@]}"; do
     jq -c --arg u "$b" \
-      '[.[] | select(.user.login == $u and (.state == "APPROVED" or .state == "CHANGES_REQUESTED"))]
+      '[.[] | select(.user.login == $u and (.state == "APPROVED" or .state == "CHANGES_REQUESTED" or .state == "DISMISSED"))]
        | sort_by(.submitted_at) | last // {user: {login: $u}, state: "MISSING"}' \
       <<<"$REVIEWS_JSON"
   done
@@ -1073,15 +1093,38 @@ round_close_verdict_at() { # → epoch seconds of the round's newest verdict; no
   iso_epoch "$at"
 }
 
-round_close_licence_spent() { # $1 = epoch of the newest ReadyForReviewEvent (may be empty)
-  local verdict_at
-  [ -n "${1:-}" ] || return 1
+# The builder's round-answered signal, crew's wire string: a comment by the
+# author that starts with it and names the head it answered. Crew's engine
+# spends the same licence on it (its answered-head rule), so a builder who
+# answered a round without a push is not re-drafted by either engine.
+ROUND_ANSWERED_MARK="${ROUND_ANSWERED_MARK:-📣 round answered at head}"
+
+round_close_licence_spent() { # $1 = epoch of the newest ready moment (may be empty), $2 = epoch of the newest answered signal at this head (may be empty)
+  # Strictly newer than the round's newest verdict: in the same second the
+  # order is unknown, and an unknown order drafts (a builder re-readies in one
+  # click; a ready head over an unanswered round is the worse error).
+  local verdict_at t
   verdict_at="$(round_close_verdict_at)" || return 1
-  [ "$1" -gt "$verdict_at" ]
+  for t in "${1:-}" "${2:-}"; do
+    [ -n "$t" ] || continue
+    [ "$t" -gt "$verdict_at" ] && return 0
+  done
+  return 1
+}
+
+round_answered_at() { # GraphQL payload on stdin → epoch of the author's newest answered signal naming HEAD_SHA
+  local at
+  at="$(jq -r --arg me "${AUTHOR:-}" --arg mark "$ROUND_ANSWERED_MARK" --arg head "$HEAD_SHA" '
+    [ .data.repository.pullRequest.comments.nodes[]?
+      | select((.author.login // "") == $me and ((.body // "") | startswith($mark))
+               and ((.body // "") | ltrimstr($mark) | test($head)))
+      | .createdAt ] | max // empty' 2>/dev/null)" || return 0
+  [ -n "$at" ] || return 0
+  iso_epoch "$at" || true
 }
 
 reconcile_round_close_draft() { # $1 = PR number; sets DRAFT=true when it converts
-  local n="$1" facts ready_iso ready_at=""
+  local n="$1" facts ready_iso ready_at="" answered_at="" out
   [ "$CI_MODE" = ready ] || return 0
   [ "$DRAFT" != true ] || return 0
   round_closed_unapproved || return 0
@@ -1090,32 +1133,51 @@ reconcile_round_close_draft() { # $1 = PR number; sets DRAFT=true when it conver
   if ! facts="$(gh api graphql \
     -f query='query($owner: String!, $name: String!, $number: Int!) {
       repository(owner: $owner, name: $name) { pullRequest(number: $number) {
-        timelineItems(last: 1, itemTypes: [READY_FOR_REVIEW_EVENT]) {
-          nodes { ... on ReadyForReviewEvent { createdAt } } } } } }' \
+        timelineItems(last: 20, itemTypes: [READY_FOR_REVIEW_EVENT, REOPENED_EVENT]) {
+          nodes { ... on ReadyForReviewEvent { createdAt } ... on ReopenedEvent { createdAt } } }
+        comments(last: 100) { nodes { author { login } body createdAt } } } } }' \
     -F owner="${REPO%%/*}" -F name="${REPO#*/}" -F number="$n" 2>/dev/null)"; then
     log "#$n: round closed without full approval, but its ready moments are unreadable — left ready this pass"
     return 0
   fi
-  ready_iso="$(jq -r '.data.repository.pullRequest.timelineItems.nodes[0].createdAt // empty' <<<"$facts" 2>/dev/null || true)"
+  ready_iso="$(jq -r '[.data.repository.pullRequest.timelineItems.nodes[]?.createdAt // empty] | max // empty' <<<"$facts" 2>/dev/null || true)"
   if [ -n "$ready_iso" ]; then
     ready_at="$(iso_epoch "$ready_iso")" || ready_at=""
   fi
-  if round_close_licence_spent "$ready_at"; then
-    log "#$n: round closed without full approval, and the builder marked this head ready since — left ready"
+  answered_at="$(round_answered_at <<<"$facts")"
+  if round_close_licence_spent "$ready_at" "$answered_at"; then
+    log "#$n: round closed without full approval, and the builder answered it at this head since — left ready"
     return 0
   fi
   if [ -z "$PR_NODE_ID" ]; then
-    log "#$n: round closed without full approval, but the PR's node id is unread — left ready this pass"
+    round_close_refused "$n" "$facts" "the pull request's node id is unread"
     return 0
   fi
   # shellcheck disable=SC2016 # GraphQL variables, not shell
-  if run gh api graphql \
+  if out="$(run gh api graphql \
     -f query='mutation($id: ID!) { convertPullRequestToDraft(input: {pullRequestId: $id}) { pullRequest { isDraft } } }' \
-    -f id="$PR_NODE_ID" --silent; then
+    -f id="$PR_NODE_ID" 2>&1)" &&
+    { [ -n "${DRY_RUN:-}" ] || [ "$(jq -r '.data.convertPullRequestToDraft.pullRequest.isDraft // false' <<<"$out" 2>/dev/null)" = true ]; }; then
+    [ -z "${DRY_RUN:-}" ] || printf '%s\n' "$out"
     log "#$n: round closed without full approval — converted to draft (ci=ready)"
     DRAFT=true
   else
-    log "#$n: round closed without full approval, but the draft conversion failed — retried next pass"
+    round_close_refused "$n" "$facts" "$(printf '%s' "$out" | tr '\n' ' ' | cut -c1-300)"
+  fi
+}
+
+round_close_refused() { # $1 = PR, $2 = the payload read above, $3 = why — loud, once per head
+  # A refused conversion leaves a ready pull request whose round is owed: say
+  # so where the builder and the human look, once per head, and on the run.
+  local n="$1" marker="<!-- ready-gate:refused:$HEAD_SHA -->"
+  echo "::warning::labels: #$n: round closed without full approval, but the draft conversion failed: $3" >&2
+  log "#$n: round closed without full approval, but the draft conversion failed — commented; retried next pass"
+  if ! jq -e --arg m "$marker" '[.data.repository.pullRequest.comments.nodes[]?.body // "" | contains($m)] | any' <<<"$2" >/dev/null 2>&1; then
+    run gh api "repos/$REPO/issues/$n/comments" -f body="$marker
+⚠️ **The round closed without full approval, but this pull request could not be returned to draft** at \`$HEAD_SHA\`: $3
+
+Under \`ci=ready\` the builder answers a round in draft. Convert it by hand (\`gh pr ready $n --undo\`), and check the sweep's token." --silent ||
+      log "#$n: could not post the refusal comment either"
   fi
 }
 
@@ -2221,6 +2283,28 @@ main() {
         log "#$n: could not read mergeability/checks — left alone this pass"
         log "#$n: read failed: $(read_failure_reason "$GH_VIEW_ERR")"
         exit 0
+      fi
+      # Under ci=ready, grade the head by its check suites (#645) and let that
+      # grade only ever hold or redden CHECKS, never green it: the rollup
+      # counts the draft run's skips as passing. An unreadable grade holds.
+      READY_CI=""
+      if [ "$CI_MODE" = ready ] && [ "$DRAFT" != true ]; then
+        if READY_CI_PAYLOAD="$(gh api graphql -f query="$READY_CI_QUERY" \
+          -F owner="${REPO%%/*}" -F name="${REPO#*/}" -F number="$n" 2>/dev/null)"; then
+          READY_CI="$(ready_ci_word "$HEAD_SHA" "${NOW_EPOCH:-$(date +%s)}" <<<"$READY_CI_PAYLOAD")"
+        else
+          READY_CI=pending
+          log "#$n: ci=ready: the head's check suites are unreadable — held as pending this pass"
+        fi
+        case "$READY_CI" in
+          red) CHECKS=FAILURE ;;
+          green) ;;
+          noci)
+            # A skipped CI must be visible, not silent.
+            echo "::warning::labels: #$n: no CI ran at head ${HEAD_SHA:0:12} within ${READY_CI_GRACE_SECONDS}s of ready — this ci=ready repository runs no PR CI; read as no CI, never mergeable" >&2
+            log "#$n: ci=ready: no CI ran at this head after the grace — read as no CI, never mergeable (the repository is missing PR CI)" ;;
+          *) case "$CHECKS" in SUCCESS | NONE) CHECKS=PENDING ;; esac ;;
+        esac
       fi
       # The head's own clock, for the blocker:unrequested grace (#236 D2). One
       # read, pinned to the head SHA — not `gh pr view --json commits`, which

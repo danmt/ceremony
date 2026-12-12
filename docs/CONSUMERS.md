@@ -1566,9 +1566,22 @@ verdict at the current head and none is still requested, and at least one
 verdict is changes-requested. Drafting at the first verdict would freeze
 the reviewers still reading it. A verdict on an older head closes no round
 at this one, and a ready moment newer than the round's last verdict (the
-builder answering without a push) keeps the pull request ready. Any other
+builder answering without a push) keeps the pull request ready, and so
+does the builder's round-answered comment (`📣 round answered at head
+<sha>`, crew's signal) naming the current head, posted after the round's
+last verdict. Strictly after: in the same second the order is unknown, and
+the pull request is drafted. Any other
 engine that converts at round close is safe beside this one, in either
 order: converting a draft is a no-op.
+
+Two differences from crew's own round-close rule remain. The required
+reviewers here are `labels.conf`'s `panel=` for the author, every one of
+them, where crew may ask a risk-sized subset of its bench: a pull request
+crew asked of two reviewers closes for crew at two verdicts and for the
+sweep only when the rest of `panel=` has a verdict too, so the sweep drafts
+later, never earlier. And a dismissed review is the reviewer's newest word
+here: a dismissed changes-requested verdict is no verdict, so it closes no
+round, as GitHub's own newest-opinionated-review reading treats it.
 
 The feature is opt-in, available at `0.8.1` and later. A repository turns
 it on with one line in `.github/labels.conf`:
@@ -1601,9 +1614,11 @@ on:
   push:
     branches: [main]
 # A ready, draft, ready flip does not stack runs: the newer ready moment
-# cancels the older run. Pushes to the default branch never cancel.
+# cancels the older run. A run whose payload is a draft (opened as a draft)
+# has a group of its own, so it can never cancel a ready run. Pushes to the
+# default branch never cancel.
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}-${{ github.event.pull_request.draft && 'draft' || 'ready' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 permissions:
   contents: read
@@ -1624,7 +1639,9 @@ jobs:
   joins it: `if: (<yours>) && github.event.pull_request.draft != true`.
   On a push to the default branch the event has no pull request, so the
   gate reads true and the job runs.
-- **The concurrency group is per pull request** and cancels there only.
+- **The concurrency group is per pull request** and cancels there only. A
+  draft-payload run sits in its own group: its jobs all skip, and in the
+  ready group it could cancel the ready run that started beside it.
 
 ### The housekeeping caller
 
@@ -1659,6 +1676,16 @@ and the job to its `jobs:`:
     steps:
       - uses: heavy-duty/ceremony/actions/ready-gate@<pinned-tag>
 ```
+
+Two optional inputs. `token:` replaces the job's `GITHUB_TOKEN` with a
+GitHub App installation token where GitHub refuses `GITHUB_TOKEN` the
+conversion (see [Feedback, forks and the merge gate](#feedback-forks-and-the-merge-gate)).
+`sweep-workflow:` names the housekeeping caller's own file, and after a
+conversion the job dispatches it so the `state:*` labels follow the draft
+at once; it needs `actions: write` added to the job's permissions. Without
+it the labels follow at the next event or scheduled sweep. A conversion
+the API refuses fails the job and comments on the pull request once per
+head, so a ready, untested head is never left silently.
 
 The stub's other jobs route by event and none of them names
 `workflow_run`, so a completed run starts this job alone. Its run belongs
@@ -1725,12 +1752,15 @@ jobs:
       - uses: heavy-duty/ceremony/actions/ready-gate@<pinned-tag>
 ```
 
-### Feedback, forks and required checks
+### Feedback, forks and the merge gate
 
 **No conversion feeds another.** The `ready-gate` job and the Actions sweep
 convert with the job's `GITHUB_TOKEN`, and GitHub starts no workflow run
 from an event that token raises, so the `converted_to_draft` event wakes
-nothing. Crew's engine converts with its own token, and its
+nothing. A conversion made with an App token does raise it: it reaches the
+label derivation only, which reads the pull request as a draft and
+converts nothing (converting a draft is a no-op, and the round-close check
+skips a draft first); `ready-gate` routes `synchronize` alone. Crew's engine converts with its own token, and its
 `converted_to_draft` reaches only the housekeeping caller's label
 derivation under `driver=actions`: no covered workflow triggers on it, and
 `ready-gate` routes `synchronize` alone. A draft push starts no CI run,
@@ -1746,26 +1776,44 @@ request and `labels.conf` through the API, and the strings a fork controls
 a command or an expression. The covered workflows keep `pull_request` and
 its read-only token.
 
-**Required checks still gate the merge.** The checks attach to the head
-CI ran on, so branch protection needs no change:
+**Ceremony is the merge gate.** The fleet's repositories run with no
+branch protection, so nothing in GitHub stops a merge on a head where no
+CI ran: the sweep's state and its auto-merge, and crew's engine, are the
+only gate. Under
+`ci=ready` the sweep therefore grades a ready head by its check suites,
+not the check rollup, before it reads `state:needs-human` or auto-merges:
+
+- a workflow's newest suite at the head is its word; a suite still running,
+  or any check pending or expected, holds the pull request in
+  `state:addressing`;
+- a suite whose runs were all skipped or neutral (the run a pull request
+  opened as a draft starts) has not run yet, and is never a pass;
+- green needs at least one completed CI run that passed at this head, and
+  nothing red. The housekeeping caller's runs are never CI.
+- A head on which no CI reported at all is held for a grace of 15 minutes
+  from its newest ready moment, then read as **no CI**. No CI is never
+  green: the pull request stays out of `state:needs-human` and is never
+  auto-merged, and every sweep warns that the repository runs no CI on
+  ready. A `ci=ready` repository is expected to have CI that runs on a
+  pull request.
+
+Under `ci=push` the rollup reading is unchanged.
+
+How the checks themselves read, and why the rollup is not enough:
 
 - A push to a ready pull request starts no CI run, so the new head carries
-  no result for a required check. Protection shows it as expected and
-  waiting, and the pull request is a draft besides, which GitHub never
-  merges. Marking it ready runs the checks on that head.
+  no result at all, and the pull request is a draft besides.
 - A pull request opened as a draft starts one run whose jobs all skip on
-  the draft gate. A skipped job's check reads as **passing** to branch
-  protection, so that run's entries do pass on the draft's head; but a
-  draft cannot be merged, and marking it ready starts a new run whose
-  results are that head's newest. That is why the gate is a job `if:` on
+  the draft gate. GitHub's rollup counts a skipped check as **passing**.
+  That is why the sweep grades suites, and why the gate is a job `if:` on
   the event payload and never on another job's output: a failed
-  prerequisite skips its dependants, and a skipped required check is a
-  green one.
+  prerequisite skips its dependants, and a skipped check reads green.
 - A red run or a round close leaves the head's results as they are and the
   pull request a draft. Marking it ready runs them again.
 
-A required check whose workflow filters `paths:` is unchanged by this: a
-ready moment that matches no path starts no run, exactly as a push did.
+A workflow that filters `paths:` starts no run on a ready moment that
+matches no path, exactly as a push did; if no workflow runs at all, the
+head reads as no CI after the grace.
 
 **Rerun servicing.** A red run on a ready head returns the pull request to
 draft before any `rerun-owed` servicing. A rerun that then passes leaves a

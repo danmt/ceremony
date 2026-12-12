@@ -7,11 +7,28 @@ description: >-
   the pull request and labels.conf through the API and checks out nothing,
   so the privileged token never meets PR code. Under `ci=push`, or with no
   `ci=` line, it reads labels.conf and stops.
+inputs:
+  token:
+    description: >-
+      The token that converts. Keep the default, the job's GITHUB_TOKEN, whose
+      events start no workflow run. Pass a GitHub App installation token where
+      GitHub refuses GITHUB_TOKEN the conversion; its converted_to_draft event
+      then wakes the housekeeping caller's label jobs, which convert nothing.
+    required: false
+    default: ${{ github.token }}
+  sweep-workflow:
+    description: >-
+      The housekeeping caller's file name, dispatched after a conversion so
+      the state labels follow at once (the caller needs actions: write).
+      Empty dispatches nothing.
+    required: false
+    default: ''
 runs:
   using: composite
   steps:
     - name: a ready head is a tested head
       shell: bash
       env:
-        GH_TOKEN: ${{ github.token }}
+        GH_TOKEN: ${{ inputs.token }}
+        SWEEP_WORKFLOW: ${{ inputs.sweep-workflow }}
       run: bash "$GITHUB_ACTION_PATH/run.sh"
