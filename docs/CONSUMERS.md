@@ -1052,9 +1052,7 @@ which has no `housekeeping.yml` until the PR merges, and a `pull_request`
 run reads the PR's own tree, where `refs-guard.yml` is gone. So read that
 one PR's body for a closing keyword by hand; every PR after it is guarded
 by the new job. The labels jobs are unaffected: the base branch's
-`labels.yml` still runs for it. A repo whose branch protection requires
-`refs-not-closing` sees that PR wait on it as "Expected" forever: an
-admin merges it past the rule, after the hand check. On a PR open across
+`labels.yml` still runs for it. On a PR open across
 the move, a red verdict of the old guard workflow stays in that
 workflow's own context, which the new guard never replaces: it clears on
 a push, or on a rerun of the old run from the Actions tab. And the old
@@ -1101,10 +1099,12 @@ it depends on the repository:
 | `actions`, or no line | the `release-label` job of the [housekeeping caller](#housekeeping-caller), on every PR event | the job's check run |
 | `crew` | crew's engine, whenever it sees the PR change (a push or a label); no runner | an App check run |
 
-**Branch protection must require `release-label`** on the default branch
-of every ceremony repository. Without the requirement the guard only
-reports. Add the requirement only once one of the two drivers posts the
-check, or every PR waits on it as "Expected" forever.
+**Ceremony's own gate enforces `release-label`.** The fleet uses no branch
+protection: the sweep grades the `release-label` check as a verdict about
+the pull request (as it grades `refs-not-closing`), so a red one keeps the
+pull request out of `state:needs-human` and off auto-merge, and crew's
+engine reads it the same way before it presses merge. A guard nothing
+posts gates nothing, so make sure one of the two drivers posts it.
 
 **The version files** come from `version_file=` in `.github/labels.conf`,
 with paths relative to the repository root. The value is everything after
@@ -1306,8 +1306,9 @@ move the sweep caller's `auto_merge` and `auto_merge_release` inputs into
 `.github/labels.conf` as `auto_merge=` and `auto_merge_release=` lines (the
 stub above passes neither, and a repository that skips this stops
 auto-merging), replace `housekeeping.yml` with the stub above (keeping your
-`runner:` routing), and add the guard job to CI. Branch protection keeps
-requiring `refs-not-closing`; the check name is unchanged.
+`runner:` routing), and add the guard job to CI. The check name,
+`refs-not-closing`, is unchanged, so the sweep and crew's engine keep
+grading it.
 
 **[`ceremony-upgrade`](#ceremony-upgrade--the-bump-run-for-you) makes this
 move at the `0.8.0` crossing** when `.github/labels.conf` already names
@@ -1322,8 +1323,8 @@ in force: with no `release_workflow` the Actions sweep never merged a
 release PR, so no line is written and the plan says so. It adds the guard
 job above to `ci.yml` with the old guard job's `runs-on:` and grant, unless
 a workflow that stays already has a `refs-not-closing` job running the
-guard: a guard step inside another job posts that job's check, not the one
-branch protection requires. Either way, the workflow carrying that job must
+guard: a guard step inside another job posts that job's check, not the
+`refs-not-closing` check the sweep and crew's engine grade. Either way, the workflow carrying that job must
 run on every pull request, with no filter on its `pull_request` trigger. It
 also adds the `release-trigger` job from
 [The trigger audit](#the-trigger-audit-one-release-merge-one-release-run)
@@ -1538,6 +1539,448 @@ A repository with no release caller passes. The default branch is the
 action's `default-branch` input, which defaults to the repository's. Together with `ceremony-maintain`'s own rule (pinned in
 `test/labels-reconcile.test.sh`), that is one release merge, one release
 run.
+
+## CI on ready
+
+CI runs when a pull request reaches the state a reviewer will read, not on
+every commit. A builder works in draft and pushes freely there;
+marking the pull request ready is the submit, and that is when the test
+and guard workflows run, once, on that head. The invariant is that CI ran
+on exactly the head being reviewed, and three events would break it, so
+each returns the pull request to draft:
+
+| event on a ready pull request | what returns it to draft |
+| --- | --- |
+| a push | the housekeeping caller's `ready-gate` job, on the push's `synchronize` |
+| a test or guard run on its head goes red (`failure`, `timed_out`, `startup_failure`) | the same job, on that run's `workflow_run` completion |
+| a review round closes without full approval | the sweep, at round close (crew's engine runs it under `driver=crew`) |
+
+The builder marks it ready again when the work is done, which starts CI on
+the new head; only the builder undrafts. The review request follows the
+ready head's green CI, as [BUILDER.md](../BUILDER.md) already orders it.
+A cancelled run converts nothing: a newer ready moment cancels the older
+run, and the newer run is the verdict.
+
+**Round close, never the first changes-requested verdict.** The round
+closes when every required reviewer has an approve or changes-requested
+verdict at the current head and none is still requested, and at least one
+verdict is changes-requested. Drafting at the first verdict would freeze
+the reviewers still reading it. A verdict on an older head closes no round
+at this one, and a ready moment newer than the round's last verdict (the
+builder answering without a push) keeps the pull request ready, and so
+does the builder's round-answered comment (`📣 round answered at head
+<sha>`, crew's signal) naming the current head, posted after the round's
+last verdict. Strictly after: in the same second the order is unknown, and
+the pull request is drafted. Any other
+engine that converts at round close is safe beside this one, in either
+order: converting a draft is a no-op.
+
+Two differences from crew's own round-close rule remain. The required
+reviewers here are `labels.conf`'s `panel=` for the author, every one of
+them, where crew may ask a risk-sized subset of its bench: a pull request
+crew asked of two reviewers closes for crew at two verdicts and for the
+sweep only when the rest of `panel=` has a verdict too, so the sweep drafts
+later, never earlier. And a dismissed review is the reviewer's newest word
+here: a dismissed changes-requested verdict is no verdict, so it closes no
+round, as GitHub's own newest-opinionated-review reading treats it.
+
+The feature is opt-in, available at `0.8.1` and later. A repository turns
+it on with one line in `.github/labels.conf`:
+
+```text
+ci=ready
+```
+
+No line means `ci=push`: CI on every push, nothing converted, the
+behaviour of every earlier tag. Any other value, or a second line, fails
+the run that reads it. The line is a parse failure on a pin below `0.8.1`,
+where the whole label board goes down, so write it only at `0.8.1` or
+later and never move the pin back below `0.8.1` with it written.
+
+### The test and guard workflows
+
+The rule covers every workflow whose first line is `# category: test` or
+`# category: guard` ([Workflow categories](#workflow-categories)) and that
+runs on pull requests. Release, build and deploy workflows keep their
+triggers. Each covered workflow takes three edits, shown on a minimal CI.
+Its `types:` must name `ready_for_review`: a covered workflow that does not
+(the default types are `opened`, `synchronize` and `reopened`) starts no
+run on a ready moment, so the sweep counts its run at the head whenever it
+ran, as crew does, and warns once per sweep that it should:
+
+```yaml
+# category: test
+name: CI
+on:
+  pull_request:
+    # CI on ready (#645): opened ready, reopened, or marked ready — never on
+    # a push. A push to a ready pull request returns it to draft instead.
+    types: [opened, reopened, ready_for_review]
+  push:
+    branches: [main]
+# A ready, draft, ready flip does not stack runs: the newer ready moment
+# cancels the older run. A run whose payload is a draft (opened as a draft)
+# has a group of its own, so it can never cancel a ready run. Pushes to the
+# default branch never cancel.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}-${{ github.event.pull_request.draft && 'draft' || 'ready' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+permissions:
+  contents: read
+jobs:
+  test:
+    # A pull request opened as a draft starts nothing.
+    if: github.event.pull_request.draft != true
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - run: make test
+```
+
+- **The trigger types are exactly `[opened, reopened, ready_for_review]`.**
+  No `synchronize`: the push is the housekeeping caller's to answer, and a
+  CI run started by it would only skip every job.
+- **Every job carries the draft gate.** A job that has an `if:` of its own
+  joins it: `if: (<yours>) && github.event.pull_request.draft != true`.
+  On a push to the default branch the event has no pull request, so the
+  gate reads true and the job runs.
+- **The concurrency group is per pull request** and cancels there only. A
+  draft-payload run sits in its own group: its jobs all skip, and in the
+  ready group it could cancel the ready run that started beside it.
+
+### The housekeeping caller
+
+The housekeeping caller gains one trigger and one job. Add the trigger to
+its `on:`, naming every covered workflow by its `name:`:
+
+```yaml
+  workflow_run:
+    # CI on ready (#645): a red test or guard run on a ready head returns the
+    # pull request to draft. Name every workflow whose first line is
+    # `# category: test` or `# category: guard` and that runs on pull requests.
+    workflows: [CI]
+    types: [completed]
+```
+
+and the job to its `jobs:`:
+
+```yaml
+  ready-gate:
+    # CI on ready (#645): a push to a ready pull request, or a red run on its
+    # ready head, returns it to draft. Under ci=push it reads labels.conf and
+    # stops. It reads the event, the pull request and labels.conf through the
+    # API and checks out nothing, so the write token never meets PR code.
+    if: >-
+      (github.event_name == 'pull_request_target' && github.event.action == 'synchronize' && !github.event.pull_request.draft) ||
+      (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request' &&
+      contains(fromJSON('["failure","timed_out","startup_failure"]'), github.event.workflow_run.conclusion))
+    permissions:
+      contents: read        # labels.conf through the API — never the head
+      pull-requests: write  # convertPullRequestToDraft
+      actions: read         # this run's own creation time: when the push happened
+    runs-on: ubuntu-latest
+    steps:
+      - uses: heavy-duty/ceremony/actions/ready-gate@<pinned-tag>
+```
+
+Two optional inputs. `token:` replaces the job's `GITHUB_TOKEN` with a
+GitHub App installation token where GitHub refuses `GITHUB_TOKEN` the
+conversion (see [Feedback, forks and the merge gate](#feedback-forks-and-the-merge-gate)).
+`sweep-workflow:` names the housekeeping caller's own file, and after a
+conversion the job dispatches it so the `state:*` labels follow the draft
+at once; it needs `actions: write` added to the job's permissions. Without
+it the labels follow at the next event or scheduled sweep. A conversion
+the API refuses fails the job and comments on the pull request once per
+head, so a ready, untested head is never left silently.
+
+The stub's other jobs route by event and none of them names
+`workflow_run`, so a completed run starts this job alone. Its run belongs
+to the default branch, as every `workflow_run` run does, so its skipped
+jobs land on no pull request's head. The concurrency expression already
+gives it a group of its own that never cancels. A `runs-on:` routes it as
+the guard jobs are routed in [Housekeeping caller](#housekeeping-caller).
+
+A `driver=crew` caller has no pull request trigger, so it gains that too,
+limited to `synchronize`, and its sweep job keeps to a hand dispatch. The
+complete housekeeping caller for a `driver=crew` repository under
+`ci=ready`:
+
+```yaml
+# category: housekeeping
+name: housekeeping
+# driver=crew (#652): crew's engine runs this repository's bookkeeping with
+# bin/ceremony-maintain, and this caller's sweep is the hand-operated
+# fallback. Under ci=ready (#645) it also returns a ready pull request to
+# draft on a push or a red test or guard run; nothing else triggers it.
+on:
+  pull_request_target:
+    types: [synchronize]
+  workflow_run:
+    # Name every workflow whose first line is `# category: test` or
+    # `# category: guard` and that runs on pull requests.
+    workflows: [CI]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      bootstrap:
+        description: Bootstrap the label taxonomy before sweeping
+        type: choice
+        options: ["yes", "no"]
+        default: "yes"
+permissions: {}
+# Pushes to one pull request collapse to the newest; nothing else cancels.
+concurrency:
+  group: housekeeping-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request_target' }}
+jobs:
+  sweep:
+    if: github.event_name == 'workflow_dispatch'
+    permissions:
+      contents: read
+      checks: read          # mergeability/check-rollup read for PR state
+      statuses: read        # commit-status rollup read for PR state
+      actions: read         # workflow-run nodes inside the check rollup — private repos do not imply it
+      issues: write
+      pull-requests: write
+    uses: heavy-duty/ceremony/.github/workflows/labels-sweep.yml@<pinned-tag>
+    with:
+      pr_workflow_name: housekeeping
+  ready-gate:
+    if: >-
+      (github.event_name == 'pull_request_target' && !github.event.pull_request.draft) ||
+      (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request' &&
+      contains(fromJSON('["failure","timed_out","startup_failure"]'), github.event.workflow_run.conclusion))
+    permissions:
+      contents: read        # labels.conf through the API — never the head
+      pull-requests: write  # convertPullRequestToDraft
+      actions: read         # this run's own creation time: when the push happened
+    runs-on: ubuntu-latest
+    steps:
+      - uses: heavy-duty/ceremony/actions/ready-gate@<pinned-tag>
+```
+
+### Feedback, forks and the merge gate
+
+**No conversion feeds another.** The `ready-gate` job and the Actions sweep
+convert with the job's `GITHUB_TOKEN`, and GitHub starts no workflow run
+from an event that token raises, so the `converted_to_draft` event wakes
+nothing. A conversion made with an App token does raise it: it reaches the
+label derivation only, which reads the pull request as a draft and
+converts nothing (converting a draft is a no-op, and the round-close check
+skips a draft first); `ready-gate` routes `synchronize` alone. Crew's engine converts with its own token, and its
+`converted_to_draft` reaches only the housekeeping caller's label
+derivation under `driver=actions`: no covered workflow triggers on it, and
+`ready-gate` routes `synchronize` alone. A draft push starts no CI run,
+and the push's `ready-gate` job skips on the draft flag.
+
+**The write token never meets PR code.** `ready-gate` runs under
+`pull_request_target` and `workflow_run`, both of which hold a write token
+on a fork's pull request, which is why the conversion lives there: CI
+under `pull_request` holds a read-only token on a fork and cannot convert
+anything. The job checks out nothing. It reads the event payload, the pull
+request and `labels.conf` through the API, and the strings a fork controls
+(its branch name, its run's title) are read as data and never spliced into
+a command or an expression. The covered workflows keep `pull_request` and
+its read-only token.
+
+**Ceremony is the merge gate.** The fleet's repositories run with no
+branch protection, so nothing in GitHub stops a merge on a head where no
+CI ran: the sweep's state and its auto-merge, the maintainer merge gate
+and crew's engine are the only gate. Under `ci=ready` the sweep grades a
+ready head by its check suites, not the check rollup, before it reads
+`state:needs-human` or auto-merges, and `bin/ceremony-merge-gate` grades
+it again at the head it answers for:
+
+- **CI is what the default branch runs on pull requests**: every workflow
+  file on the default branch with a `pull_request` trigger, except a
+  `# category: housekeeping`, `release`, `build` or `deploy` one, plus
+  any other app's checks and commit statuses. It is read from the default
+  branch, so a pull request cannot remove its own CI from the count, and
+  keyed by the workflow's file, never its `name:`.
+- Only suites created since the newest ready moment count: a green run of
+  an earlier ready moment at the same head is not this one's.
+- A workflow's newest suite is its word (in a same-second tie, the worse
+  one). Anything red is red: a failed, cancelled, timed-out or
+  never-started run or suite, or a failed status. Anything still queued or
+  running, waiting on approval, stale, or too large to read in one page
+  holds.
+- A suite whose runs were all skipped or neutral (the run a pull request
+  opened as a draft starts) has not run yet, and is never a pass, however
+  long it stands.
+- A covered workflow that has not reported since ready holds the pull
+  request, and after 15 minutes every sweep warns about it: a dropped
+  trigger, a `paths:` or `branches:` filter, or a run never created.
+  A `paths:`-filtered workflow that legitimately skipped is held too;
+  under-merging is the safe side, and the warning says why. Skipped or
+  neutral anywhere outranks it: then the word is not run.
+- Green needs every covered workflow to have passed, and nothing red.
+- A repository whose default branch has no covered workflow (or no
+  `.github/workflows` at all) and whose head reported nothing is held for
+  a grace of 15 minutes from its newest ready moment, then read as **no
+  CI**, and the state derives as it would without CI: `state:needs-human`
+  and auto-merge are allowed, as crew's engine allows them. Every sweep
+  warns, once for the repository, that it runs `ci=ready` with no PR CI.
+
+**What is covered.** A workflow file on the default branch is covered when
+its first line is not `# category: housekeeping`, `release`, `build` or
+`deploy`, and its `on:` names `pull_request`, or `pull_request_target` with
+types that run on a pull request's head (none given, or one of `reopened`,
+`synchronize`, `ready_for_review`). The `on:` key is read line by line, not
+by a YAML parser: the trigger names are the inline scalar, the items of an
+inline list, the keys of an inline map, and the keys or `- items` one
+level under a block `on:` (a column-0 list included). A UTF-8 byte-order
+mark is dropped first. A branch, path or tag that happens to be named
+`pull_request` is not a trigger. An alias (`on: *x`, `- *x`, `<<: *x`), an
+explicit `? key` or a flow it cannot balance is unknown, and holds until
+the file is written plainly. `types:` are read as a one-line list, a
+scalar, `- items` at the key's indent or deeper, or a one-line `{types:
+...}` map as the trigger's value, in a block `on:` or an inline `on: {...}`
+alike; types written as an alias, a block
+scalar or a multi-line flow are unread, which covers (and counts as naming
+`ready_for_review`). A file whose triggers cannot be read at all holds
+the head as pending, unless its category is housekeeping, release, build
+or deploy: those are never covered, so they never hold. Empty types are
+the default. A `pull_request_target` workflow that is not CI
+(a labeler, an auto-assigner) belongs in `# category: housekeeping`: that
+takes it out of the grade entirely, red and all. A labeler on `types:
+[opened]` alone is not covered anyway, since a ready moment never runs it.
+
+Under `ci=push` the sweep's rollup reading is unchanged. The merge gate
+reads the same rollup at the head first: red or pending refuses, and a
+check waiting on approval holds. The housekeeping caller's own runs are
+left out; its guards are graded.
+
+- If the default branch's workflows could not be read, what must report is
+  unknown, and the gate holds. Only a default branch with no
+  `.github/workflows` at all has nothing covered.
+- If the default branch has a covered pull-request workflow, the gate
+  grades the head's check suites exactly as `ci=ready` does (above),
+  without the ready-moment bound: every suite at the head counts, matched
+  to its workflow by file path (the run's file, else its workflow's
+  `resourcePath`), never by `name:`. The newest suite per file is its word,
+  the worse on a same-second tie, with the same event-family and
+  `CANCELLED` rules. The worst word wins:
+  - **red** refuses, including a covered suite that failed to start and so
+    has no check run in the rollup;
+  - **pending** holds: queued, running, awaiting approval (a fork run), a
+    suite with no runs yet, or runs truncated from the read;
+  - **missing** (a covered workflow with no suite at the head) holds for as
+    long as it lasts, with no grace. One green check from elsewhere (a DCO
+    app, a push-only lint) is not CI. A docs-only change every covered
+    workflow filtered out by `paths:` therefore holds under `ci=push` too;
+  - **notrun** refuses, naming what did not run: one covered workflow or
+    app whose newest suite skipped every job or reported neutral is
+    enough. A neutral-reporting third-party app counts too. Before this
+    gate graded suites, the rollup read those as passing and merged; now
+    they refuse until a maintainer's `ci:waived`;
+  - **green** merges.
+- With no covered workflow, the rollup alone decides. What ran is read
+  from the newest entry per check, leaving out every workflow the default
+  branch marks `# category: housekeeping` (by `name:`, or by path when it
+  has none): a guard's green is a verdict about the pull request, not CI.
+  Something that ran and passed merges; everything skipped refuses. No
+  checks at all wait 15 minutes from the newest of the head's arrival and
+  the pull request's last update, then pass with a warning. The head's
+  arrival is the newest of the opening, the head commit's date and a
+  force-push to that head. GitHub dates no ordinary push and a commit's
+  date can be old, so the last update stands in for the push; it can only
+  lengthen the wait.
+
+**This is a change for `ci=push` consumers**: the gate used to pass an
+all-skipped rollup, and no checks at all, at once. Under `ci=push`,
+`ci:waived` (below), from a maintainer, lifts:
+
+- **notrun**, when no covered workflow is missing (with nothing covered:
+  an all-skipped rollup);
+- **missing**, under the `ci=ready` rules: at least one covered workflow
+  green and nothing red, pending or skipped.
+
+It counts only when applied after both the head's arrival and the earliest
+check suite (or, with nothing covered, the earliest check) at the head, so
+it never carries over to a later head. It never lifts red, pending, a check
+waiting on approval, or no checks at all.
+
+How the checks themselves read, and why the rollup is not enough:
+
+- A push to a ready pull request starts no CI run, so the new head carries
+  no result at all, and the pull request is a draft besides.
+- A pull request opened as a draft starts one run whose jobs all skip on
+  the draft gate. GitHub's rollup counts a skipped check as **passing**.
+  That is why the sweep grades suites, and why the gate is a job `if:` on
+  the event payload and never on another job's output: a failed
+  prerequisite skips its dependants, and a skipped check reads green.
+- A red run or a round close leaves the head's results as they are and the
+  pull request a draft. Marking it ready runs them again.
+
+A workflow that filters `paths:` or `branches:` starts no run on a ready
+moment that matches no filter, exactly as a push did. A covered workflow
+that did not report is **missing**, whether or not anything else ran, and
+missing holds **permanently**: the grace only adds a warning, and no
+sweep, rerun or wait clears it. Only a repository with no covered
+workflow at all reads as no CI after the grace. So a docs-only pull
+request whose CI has `paths-ignore: ['docs/**']` holds until a person
+acts. A person has to act. The
+way out is the `ci:waived` label (create it once in the repository).
+It is honoured only when all of these hold:
+- it is on the pull request now;
+- its newest application was by a user (never an App, so crew's App
+  cannot apply it) whose login is on the `maintainer=` line of
+  `.github/labels.conf`, compared without case;
+- that application is newer than the head's arrival, the newest ready
+  moment and the first check suite at the head;
+- every other covered workflow that reported is green, at least one of
+  them did, and nothing else is red, pending, skipped or neutral.
+
+It waives a missing workflow and nothing else. Nothing that ran at all is
+never waived. A new head or a new ready moment makes it lapse, so a push
+(which returns the pull request to draft) needs a fresh waiver. The sweep
+and the gate read the same `maintainer=` line, and both treat a doubled or
+malformed line as an error. With no `maintainer=` line, nothing waives;
+then drop the filter, or make the workflow report on every pull request (a
+job that always runs and exits early when nothing it tests changed).
+
+**Which suites count.** Red or pending from any Actions workflow since
+the ready moment reddens or holds, whether or not the workflow is
+covered. Only `# category: housekeeping` workflows are never graded. A
+`deploy` or `build` workflow that is red or pending therefore blocks the
+merge: rerun it, or, if it is not about the pull request, recategorise it
+`housekeeping`. The covered list decides only what must be present.
+Suites from other apps (CircleCI, Buildkite) are graded at the head
+regardless of when they were created: an app that does not rerun on ready
+keeps its word. The newest suite per app is that app's word. The ready
+moment allows a minute of clock skew, and a pull request opened ready is
+bounded by its opening. When one workflow has both a pull request run
+and a push run at the head, the newest pull request suite is the
+workflow's word. A push suite also speaks when it is at least as new,
+and then the worse of the two wins. So a green pull request rerun clears
+an older red push run, but a newer push run never clears a pull
+request's red. A cancelled suite is dropped when a suite of the same workflow
+file and the same event family, not cancelled, is as new or newer:
+`pull_request` and `pull_request_target` are one family, and any other
+event (a push, a dispatch) is its own. That is the cancel a concurrency
+group makes as the ready run starts, or a run cancelled under a newer run
+of the file. Otherwise a cancel stays red.
+
+**Rerun servicing.** A red run on a ready head returns the pull request to
+draft before any `rerun-owed` servicing. A rerun that then passes leaves a
+green draft, and marking it ready runs CI again on that head.
+
+### Moving a repository to `ci=ready`
+
+One PR, made by hand at a pin of `0.8.1` or later: add `ci=ready` to
+`.github/labels.conf`, make the three edits to every covered workflow, and
+add the trigger and the job to the housekeeping caller (a `driver=crew`
+caller becomes the stub above, keeping its `runner:` routing). Keep them
+together: the job without the workflow edits drafts a pull request whose
+CI then never runs on ready, and the workflow edits without the job leave
+a pushed ready head untested.
+
+The PR's own CI follows its own workflow files, so it runs the new way
+from that PR on; the housekeeping caller and the sweep read the base
+branch, so the conversions start once it merges.
+`ceremony-upgrade`'s `0.8.1` crossing asks a tree for nothing, because no
+tree below `0.8.1` can carry `ci=ready`: it moves the refs and the mirror,
+and this move stays a deliberate one.
 
 ## Labels automation
 
@@ -2018,7 +2461,7 @@ dispatch, and each guard's `if:` (`refs-not-closing`, and `release-label`
 from `0.8.0`) so the run a review starts on the PR head runs the guards
 too. A review run with a guard skipped would be the newest entry of that
 guard on that head, and a skipped entry grades as passing — it would hide a
-red guard from the sweep, and satisfy branch protection.
+red guard from the sweep, the only gate in front of the merge.
 
 ```yaml
 on:
@@ -2093,7 +2536,22 @@ order:
 4. the PR carries `state:needs-human`, so the panel has converged;
 5. the PR's head is still `--head`, the sha the maintainer judged. The
    flag is required: an approval never carries over to a push nobody
-   judged.
+   judged;
+6. CI at that head is mergeable now, graded by the command itself and not
+   read from the label: under `ci=ready` the check-suite grade of
+   [CI on ready](#ci-on-ready) (green, no CI after the grace, or a missing
+   workflow a maintainer's `ci:waived` lets through). Under `ci=push`
+   the check rollup the sweep grades must not be red or pending; then,
+   with covered workflows, the same check-suite grade without the
+   ready-moment bound must be green, or all-skipped or missing lifted by
+   a maintainer's `ci:waived`. With nothing covered it passes when one
+   check that is not housekeeping ran and passed, when everything skipped
+   and was waived, or when there were no checks at all 15 minutes after
+   the head arrived or the pull request last changed. The
+   command reads the default branch's workflows and the pull request's
+   label events for this. A
+   rerun or a status that went red after the sweep labelled the PR refuses
+   here.
 
 Anything else answers `refuse` (exit `1`) with the reason. A missing
 flag, an unreadable fact or a malformed conf exits `2`, with no verdict.
@@ -2106,8 +2564,9 @@ box the message came from (never from a field of the message), and on
 `merge` merges with that method and with `head_sha` as the merge API's
 `sha`, so a push between the gate and the press fails the merge instead
 of landing unjudged code. Without an engine, a human maintainer reads the
-same gate and presses merge themselves wherever the dial allows. Branch protection still applies to that merge, `release-label`
-included.
+same gate and presses merge themselves wherever the dial allows. No branch
+protection stands behind that merge: the gate's own reading of the guards,
+`release-label` included, is the check.
 
 Maintainer merging is available at `0.8.0` and later.
 
