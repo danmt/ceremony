@@ -1834,7 +1834,8 @@ mark is dropped first. A branch, path or tag that happens to be named
 explicit `? key` or a flow it cannot balance is unknown, and holds until
 the file is written plainly. `types:` are read as a one-line list, a
 scalar, `- items` at the key's indent or deeper, or a one-line `{types:
-...}` map as the trigger's value; types written as an alias, a block
+...}` map as the trigger's value, in a block `on:` or an inline `on: {...}`
+alike; types written as an alias, a block
 scalar or a multi-line flow are unread, which covers (and counts as naming
 `ready_for_review`). Empty types are the default. A `pull_request_target` workflow that is not CI
 (a labeler, an auto-assigner) belongs in `# category: housekeeping`: that

@@ -529,6 +529,8 @@ check "...a block list of types without ready_for_review too" 0 "green" \
 check "...but one that names ready_for_review is bounded by the ready moment" 0 "missing" \
   grade "[$(suite $CI COMPLETED $OLD SUCCESS SUCCESS)]" "" 2026-12-10T10:00:00Z "$(base_of $'on:\n  pull_request:\n    types:\n      - opened\n      - ready_for_review\n')"
 check "...and types it cannot read count as naming it" 0 "missing" \
+  grade "[$(suite $CI COMPLETED $OLD SUCCESS SUCCESS)]" "" 2026-12-10T10:00:00Z "$(base_of $'on:\n  pull_request:\n    types: *t\n')"
+check "...while types in an inline on: map are read: default types there are unbounded" 0 "green" \
   grade "[$(suite $CI COMPLETED $OLD SUCCESS SUCCESS)]" "" 2026-12-10T10:00:00Z "$(base_of $'on: {pull_request: {types: [opened]}}\n')"
 check "the files that do not name ready_for_review are listed for the sweep's warning" 0 ".github/workflows/ci.yml" \
   bash -c '. "$1"; ready_ci_unbounded <<<"$2"' _ "$ROOT/lib/ready-ci.sh" "$(head_payload "[]" "" 2026-12-10T10:00:00Z "$(base_of "$DEFAULT_YML")")"
@@ -574,6 +576,11 @@ for form in 'types: [opened,\n      synchronize]' 'types: *t' 'types: >\n      l
 done
 check "a quoted types key is read" 0 "|no|" facts 'on:\n  pull_request_target:\n    "types": [labeled]\n'
 check "a one-line map as the trigger's value is read" 0 "|no|" facts 'on:\n  pull_request_target: {types: [labeled]}\n'
+check "...and inside an inline on: map alike" 0 "|no|" facts 'on: {pull_request_target: {types: [labeled]}}\n'
+check "...where synchronize covers" 0 "|yes|" facts 'on: {pull_request_target: {types: [opened, synchronize]}}\n'
+check "...and ready_for_review bounds pull_request" 0 "|yes||yes" facts 'on: {push: {}, pull_request: {types: [ready_for_review]}}\n'
+check "...while default types there do not" 0 "|yes||no" facts 'on: {push: {}, pull_request: {types: [opened]}}\n'
+check "...and an alias value there is unread" 0 "|yes||unknown" facts 'on: {pull_request: *pr}\n'
 check "...and its ready_for_review bounds pull_request" 0 "|yes||yes" facts 'on:\n  pull_request: {types: [ready_for_review]}\n'
 check "a child value that is not a map or null is unread (M4)" 0 "|yes||unknown" facts 'on:\n  pull_request: *pr\n'
 check "...as is one on pull_request_target, which then covers" 0 "|yes||unknown" facts 'on:\n  pull_request_target: *prt\n'

@@ -111,7 +111,7 @@ READY_CI_WAIVER_LABEL="ci:waived"
 # ready_for_review (a labeler on `opened` only never runs on a ready
 # moment). Types are read as a one-line [list], a scalar, `- items` under
 # the key (at its indent or deeper), or a one-line {types: ...} map as the
-# trigger's value; an alias, a block scalar or a multi-line or unbalanced
+# trigger's value, in a block `on:` or an inline `on: {...}` alike; an alias, a block scalar or a multi-line or unbalanced
 # flow is unread, and unread types cover. Empty types are the default.
 ready_ci_workflow_facts() {
   # Bytes, not characters: the byte-order mark is three bytes in any locale
@@ -161,7 +161,7 @@ ready_ci_workflow_facts() {
       n = items(v, arr)
       if (n < 0) { unknown = 1; return }
       for (j = 1; j <= n; j++) {
-        if (kind == "{") { k = keyof(arr[j]); add(k); if (valof(arr[j]) != "") unread[k] = 1 }
+        if (kind == "{") { k = keyof(arr[j]); add(k); childval(k, valof(arr[j])) }
         else if (arr[j] ~ /^[*&[{]/) unknown = 1
         else add(arr[j])
       }
