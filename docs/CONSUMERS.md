@@ -1883,6 +1883,77 @@ branch, so the conversions start once it merges.
 tree below `0.8.1` can carry `ci=ready`: it moves the refs and the mirror,
 and this move stays a deliberate one.
 
+### No duplicate test CI after a merge
+
+A merge to the default branch starts the test workflows on `push`, and
+most of those runs re-test content the pull request's own run already
+passed. The `tested-tree` job skips them. It is independent of
+`ci=ready` and available at `0.8.1` and later.
+
+A `pull_request` run tests `refs/pull/N/merge`, the head merged into the
+base as the base stood then. The job records that merge commit's tree as
+an artifact, `ceremony-tested-tree-<tree>`, kept 30 days. On the push a
+merge makes, it compares **trees, not commits**: a merge commit, a squash
+and a rebase each mint a new SHA over the same content. It answers
+`duplicate: true` only when all of these hold, and `false` on any doubt,
+so CI runs:
+
+- this workflow's first line is `# category: test` or `# category: guard`
+  (release, build and deploy workflows are never skipped, whatever they
+  call);
+- the pushed commit is a merged pull request's merge commit (a direct
+  push runs);
+- that pull request's own `pull_request` run of this same workflow
+  recorded the pushed tree, concluded `success`, and its artifact has not
+  expired.
+
+A base that moved after the pull request's run gives a different tree,
+so CI runs; requiring branches to be up to date before merging makes the
+trees match by construction. Every failed read answers `false`, and the
+job never fails its run.
+
+The run that counts is the merged pull request's own successful run, the
+one branch protection already accepted as the merge's proof, so skipping
+the push extends no trust protection did not already give. That run
+executed the pull request's code and wrote its own artifact; the binding
+to the merged head is what keeps another pull request's run from vouching
+for this merge.
+
+Add one job to each covered workflow and tie every other job to it; the
+post-merge duplicate is skipped:
+
+```yaml
+  tested-tree:
+    # No duplicate test CI after a merge (#645): records the tested tree on a
+    # pull request, and answers whether a push re-tests it. Never fails the run.
+    if: github.event.pull_request.draft != true
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read        # the tree, and this workflow's category line
+      actions: read         # the tested-tree artifacts and their runs
+      pull-requests: read   # the merged pull request behind a push
+    outputs:
+      duplicate: ${{ steps.tree.outputs.duplicate }}
+    steps:
+      - id: tree
+        uses: heavy-duty/ceremony/actions/tested-tree@<pinned-tag>
+  test:
+    needs: tested-tree
+    if: ${{ !cancelled() && github.event.pull_request.draft != true && needs.tested-tree.outputs.duplicate != 'true' }}
+```
+
+- **`!cancelled()` is load-bearing.** Without a status function a job is
+  skipped when a job it needs fails, and on a pull request a skipped
+  required check reads as passing. With it, a failed `tested-tree` job
+  leaves the answer empty, which is not `true`, and the tests run.
+- The draft gate is the one from [The test and guard
+  workflows](#the-test-and-guard-workflows); a `ci=push` repository leaves
+  it out of both jobs.
+- A job that already `needs:` others adds `tested-tree` to its list.
+- A skipped job on the default branch is no required check: protection
+  reads pull request heads.
+
 ## Labels automation
 
 The labels automation is two reusable workflows since #209, adopted

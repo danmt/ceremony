@@ -10,7 +10,29 @@ permissions:
   contents: read
 
 jobs:
+  # No duplicate test CI after a merge (#645): on a pull request it records
+  # the merge ref's tree; on a push to main it answers whether the merged
+  # pull request's own successful run already tested this exact tree. Every
+  # doubt answers no, and the job never fails the run. The jobs below skip on
+  # a duplicate push; `!cancelled()` keeps them running when this job fails,
+  # because a failed prerequisite would otherwise skip them.
+  tested-tree:
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read        # the tree, and this workflow's category line
+      actions: read         # the tested-tree artifacts and their runs
+      pull-requests: read   # the merged pull request behind a push
+    outputs:
+      duplicate: ${{ steps.tree.outputs.duplicate }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - id: tree
+        uses: ./actions/tested-tree
+
   test:
+    needs: tested-tree
+    if: ${{ !cancelled() && needs.tested-tree.outputs.duplicate != 'true' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -95,6 +117,8 @@ jobs:
   # eviction note — the file backend hardcodes the VERSION name, so a
   # scratch write would SHADOW the real file, not sit beside it.
   self-guards:
+    needs: tested-tree
+    if: ${{ !cancelled() && needs.tested-tree.outputs.duplicate != 'true' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -135,6 +159,8 @@ jobs:
   # version source, so it is immune to the VERSION-shadowing problem that
   # evicted the other two.)
   action-exercise:
+    needs: tested-tree
+    if: ${{ !cancelled() && needs.tested-tree.outputs.duplicate != 'true' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -172,6 +198,8 @@ jobs:
   # override; no ref carrying docs/VENDORED.txt exists to fetch until this
   # lands, and the exercised bytes should be THIS PR's anyway).
   docs-sync-exercise:
+    needs: tested-tree
+    if: ${{ !cancelled() && needs.tested-tree.outputs.duplicate != 'true' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0

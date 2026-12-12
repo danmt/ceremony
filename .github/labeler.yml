@@ -105,6 +105,11 @@ scope:guards:
           - actions/runner-lanes/**
           - actions/sha-pinned/**
           - actions/release-trigger/**
+          # the post-merge duplicate skip (#645): CI machinery a test workflow
+          # calls, beside the guards it shares that workflow with
+          - actions/tested-tree/**
+          - lib/tested-tree.sh
+          - test/tested-tree.test.sh
           # the refs guard is a job of the housekeeping caller since #644; the
           # file wears both scopes, as a mixed file honestly does (#267 D4)
           - .github/workflows/self-housekeeping.yml
