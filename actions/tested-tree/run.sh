@@ -53,31 +53,40 @@ OWN_PATH="${OWN_PATH%%@*}"
 case "$OWN_PATH" in .github/workflows/*) ;; *) OWN_PATH="" ;; esac
 
 CATEGORY=""
-if [ -n "$OWN_PATH" ]; then
-  CATEGORY="$(gh api -H "Accept: application/vnd.github.raw+json" \
-    "repos/$repo/contents/$OWN_PATH?ref=$GITHUB_SHA" 2>/dev/null | head -n 1 | tr -d '\r' || true)"
+HEAD_CHECKOUT=""
+if [ -n "$OWN_PATH" ] && workflow="$(gh api -H "Accept: application/vnd.github.raw+json" \
+  "repos/$repo/contents/$OWN_PATH?ref=$GITHUB_SHA" 2>/dev/null)"; then
+  CATEGORY="$(printf '%s\n' "$workflow" | head -n 1 | tr -d '\r')"
+  # A workflow that checks out the pull request's head instead of its merge
+  # ref tested a tree the merge never produces, so its record proves nothing
+  # about the merge: it never skips.
+  if grep -qE 'pull_request\.head\.(sha|ref)' <<<"$workflow"; then HEAD_CHECKOUT=yes; fi
 fi
 
 PUSH_TREE="$(tree_of "$GITHUB_SHA")"
-MERGED_HEAD="$(gh api "repos/$repo/commits/$GITHUB_SHA/pulls" \
-  --jq "[.[] | select(.merged_at != null and .merge_commit_sha == \"$GITHUB_SHA\") | .head.sha] | first // empty" \
+# The filter is passed through the environment, never spliced into the program.
+MERGED_HEAD="$(PUSHED="$GITHUB_SHA" gh api "repos/$repo/commits/$GITHUB_SHA/pulls" \
+  --jq '[.[] | select(.merged_at != null and .merge_commit_sha == env.PUSHED) | .head.sha] | first // empty' \
   2>/dev/null || true)"
 
+# One line per artifact the name filter returns, carrying the artifact's own
+# name: the decision compares it with the pushed tree itself rather than
+# trusting the API's filter alone.
 CANDIDATES=""
 if [ -n "$PUSH_TREE" ] && [ -n "$MERGED_HEAD" ]; then
-  while read -r run_id run_head expired; do
+  while read -r art_name run_id run_head expired; do
     [ -n "${run_id:-}" ] || continue
     [ "$run_head" = "$MERGED_HEAD" ] || continue
     if run="$(gh api "repos/$repo/actions/runs/$run_id" \
       --jq '"\(.event) \(.conclusion) \(.path)"' 2>/dev/null)"; then
-      CANDIDATES+="$run_head $run $expired"$'\n'
+      CANDIDATES+="$art_name $run_head $run $expired"$'\n'
     fi
   done < <(gh api -X GET "repos/$repo/actions/artifacts" \
     -f name="ceremony-tested-tree-$PUSH_TREE" -f per_page=100 \
-    --jq '.artifacts[] | "\(.workflow_run.id) \(.workflow_run.head_sha) \(.expired)"' 2>/dev/null || true)
+    --jq '.artifacts[] | "\(.name) \(.workflow_run.id) \(.workflow_run.head_sha) \(.expired)"' 2>/dev/null || true)
 fi
 
-export EVENT=push CATEGORY PUSH_TREE MERGED_HEAD OWN_PATH CANDIDATES
+export EVENT=push CATEGORY HEAD_CHECKOUT PUSH_TREE MERGED_HEAD OWN_PATH CANDIDATES
 answer="$(tested_tree_decide)"
 printf '%s\n' "$answer" | sed -n 's/^reason: /tested-tree: /p'
 printf '%s\n' "$answer" | grep -E '^duplicate=(true|false)$' >>"$GITHUB_OUTPUT"

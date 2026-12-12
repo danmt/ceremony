@@ -13,9 +13,11 @@ jobs:
   # No duplicate test CI after a merge (#645): on a pull request it records
   # the merge ref's tree; on a push to main it answers whether the merged
   # pull request's own successful run already tested this exact tree. Every
-  # doubt answers no, and the job never fails the run. The jobs below skip on
-  # a duplicate push; `!cancelled()` keeps them running when this job fails,
-  # because a failed prerequisite would otherwise skip them.
+  # doubt answers no, and the job never fails the run. The root jobs below
+  # (tested-tree is their only need) skip on a duplicate push; `!cancelled()`
+  # keeps them running when this job fails, because a failed prerequisite
+  # would otherwise skip them. Never give `!cancelled()` to a job with other
+  # needs: it would run past a failed one.
   tested-tree:
     continue-on-error: true
     runs-on: ubuntu-latest
@@ -26,9 +28,15 @@ jobs:
     outputs:
       duplicate: ${{ steps.tree.outputs.duplicate }}
     steps:
+      # The base branch's copy of the action, never the pull request's: the
+      # recording a later merge trusts is made by code main already reviewed.
+      # (The pull request can still edit this file; the guide says so.)
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.event.pull_request.base.sha || github.sha }}
+          path: ceremony-base
       - id: tree
-        uses: ./actions/tested-tree
+        uses: ./ceremony-base/actions/tested-tree
 
   test:
     needs: tested-tree

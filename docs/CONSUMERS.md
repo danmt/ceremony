@@ -1908,19 +1908,21 @@ so CI runs:
   expired.
 
 A base that moved after the pull request's run gives a different tree,
-so CI runs; requiring branches to be up to date before merging makes the
-trees match by construction. Every failed read answers `false`, and the
+so CI runs; a pull request updated with its base before the merge makes
+the trees match. Every failed read answers `false`, and the
 job never fails its run.
 
-The run that counts is the merged pull request's own successful run, the
-one branch protection already accepted as the merge's proof, so skipping
-the push extends no trust protection did not already give. That run
-executed the pull request's code and wrote its own artifact; the binding
-to the merged head is what keeps another pull request's run from vouching
-for this merge.
+The run that counts is the merged pull request's own successful run of
+this workflow, the run the merge gate (the sweep, or crew's engine)
+accepted as the merge's proof. That run is the pull request's own: it
+executed the pull request's code, from the pull request's own copy of the
+workflow, and its record of the tree it tested is self-reported. The skip
+therefore trusts that run's report of what it tested, a little more than
+the merge gate trusts its verdict. The binding to the merged head and to this workflow's path is
+what keeps another pull request's run from vouching for this merge.
 
-Add one job to each covered workflow and tie every other job to it; the
-post-merge duplicate is skipped:
+Add one job to each covered workflow, and tie to it the **root jobs**: the
+jobs that need nothing else. The post-merge duplicate is skipped:
 
 ```yaml
   tested-tree:
@@ -1939,20 +1941,52 @@ post-merge duplicate is skipped:
       - id: tree
         uses: heavy-duty/ceremony/actions/tested-tree@<pinned-tag>
   test:
+    # A root job: tested-tree is its only need.
     needs: tested-tree
     if: ${{ !cancelled() && github.event.pull_request.draft != true && needs.tested-tree.outputs.duplicate != 'true' }}
 ```
 
-- **`!cancelled()` is load-bearing.** Without a status function a job is
-  skipped when a job it needs fails, and on a pull request a skipped
-  required check reads as passing. With it, a failed `tested-tree` job
-  leaves the answer empty, which is not `true`, and the tests run.
+- **`needs: tested-tree` is a root job's only need.** `!cancelled()`
+  drops the implicit `success()` for every need at once, so a job that
+  needs `[lint, test, tested-tree]` with it would run, and pass, after
+  `test` failed. A job that already needs other jobs gets neither the
+  `needs:` entry nor the `if:`: it keeps its default, and a duplicate push
+  skips it through the root jobs it needs.
+- **`!cancelled()` is load-bearing on a root job.** Without a status
+  function a job is skipped when a job it needs fails, and on a pull
+  request a skipped required check reads as passing. The action's steps
+  never fail the job, and `continue-on-error` keeps a failure that does
+  happen (a lost runner) out of the run's conclusion; with `!cancelled()`
+  the root job then runs on an empty answer, which is not `true`.
 - The draft gate is the one from [The test and guard
   workflows](#the-test-and-guard-workflows); a `ci=push` repository leaves
   it out of both jobs.
-- A job that already `needs:` others adds `tested-tree` to its list.
-- A skipped job on the default branch is no required check: protection
-  reads pull request heads.
+- **A skipped duplicate is not a verdict on the default branch.** Its run
+  concludes success with the tied jobs skipped, which says only that the
+  merged tree was tested on the pull request. Nothing in ceremony reads
+  the default branch's checks to admit another merge: every merge is
+  gated on its own pull request's head, and under `ci=ready` a suite
+  whose jobs all skipped is never a pass there. Do not make a deploy or
+  another gate read this run's success as "the default branch is green"
+  beyond that: tie no such job, and keep a `workflow_run` deploy on a
+  release, build or deploy workflow, which never skips.
+
+**Jobs that must not be tied**, because a skip on the push would lose work
+the pull request's run never did:
+
+- a job that runs only on `push`: an upload, a coverage report, or an
+  artifact a `workflow_run` deploy consumes;
+- a job that is filtered on a pull request (by changed paths, a label, or
+  an `if:` of its own) but runs in full on the push: its pull request run
+  did not test what its push run would;
+- a job that checks out `github.event.pull_request.head.sha` (or `.ref`)
+  instead of the merge ref: it tested the head, never the merged tree. The
+  action answers `false` for any workflow whose text names
+  `pull_request.head.sha` or `pull_request.head.ref`, so such a workflow
+  never skips.
+
+Such a job stays as it was. If a whole workflow is made of them, it does
+not take the `tested-tree` job at all.
 
 ## Labels automation
 

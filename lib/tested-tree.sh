@@ -17,9 +17,10 @@
 # Release, build and deploy are never skipped: the answer is false for any
 # workflow whose first line is not `# category: test` or `# category: guard`.
 #
-# The trust is branch protection's own: the run that counts is the merged
-# pull request's own successful run of this same workflow, the run protection
-# already accepted as the merge's proof.
+# The run that counts is the merged pull request's own successful run of
+# this same workflow, the run the merge gate (the sweep, or crew's engine;
+# no branch protection is assumed) already accepted as the merge's proof.
+# Its record of the tree is self-reported by that run (docs/CONSUMERS.md).
 
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then
   set -euo pipefail
@@ -34,11 +35,13 @@ fi
 #   MERGED_HEAD  the head SHA of the pull request whose merge is the pushed
 #                commit; empty when none, or unread
 #   OWN_PATH     this workflow's path, .github/workflows/<file>
-#   CANDIDATES   one line per tested-tree artifact named for PUSH_TREE:
-#                "<run head sha> <run event> <run conclusion> <run path> <expired>"
+#   HEAD_CHECKOUT  yes when the workflow checks out the pull request's head
+#                rather than its merge ref; its record proves nothing about a merge
+#   CANDIDATES   one line per tested-tree artifact the API returned:
+#                "<artifact name> <run head sha> <run event> <run conclusion> <run path> <expired>"
 # Output: `duplicate=true` or `duplicate=false`, then a `reason:` line.
 tested_tree_decide() {
-  local head event conclusion path expired
+  local name head event conclusion path expired
   if [ "${EVENT:-}" != push ]; then
     printf 'duplicate=false\nreason: a %s run is never a post-merge duplicate\n' "${EVENT:-unknown}"
     return 0
@@ -50,6 +53,10 @@ tested_tree_decide() {
       return 0
       ;;
   esac
+  if [ "${HEAD_CHECKOUT:-}" = yes ]; then
+    printf 'duplicate=false\nreason: this workflow checks out the pull request head, not the merge ref it would record\n'
+    return 0
+  fi
   if [ -z "${PUSH_TREE:-}" ] || [ -z "${OWN_PATH:-}" ]; then
     printf 'duplicate=false\nreason: the pushed tree or this workflow path is unread\n'
     return 0
@@ -58,8 +65,10 @@ tested_tree_decide() {
     printf 'duplicate=false\nreason: no merged pull request explains this push\n'
     return 0
   fi
-  while read -r head event conclusion path expired; do
+  while read -r name head event conclusion path expired; do
     [ -n "${head:-}" ] || continue
+    # The tree is compared here, not left to the API's name filter.
+    [ "$name" = "ceremony-tested-tree-$PUSH_TREE" ] || continue
     [ "$head" = "$MERGED_HEAD" ] || continue
     [ "$event" = pull_request ] || continue
     [ "$conclusion" = success ] || continue
