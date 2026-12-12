@@ -183,8 +183,32 @@ at() { env NOW_EPOCH="$(date -u -d "$1" +%s)" PATH="$TMP/bin:$PATH" GH_FIX="$TMP
 at_merged() { at "$1" 2>&1; }
 rollup '[]'
 check "ci=push: no checks at all, with a covered PR workflow on the default branch, holds" 1 \
-  "no checks have reported yet, and the default branch runs CI on pull requests" at 2026-12-10T10:14:59Z
-check "...for as long as it lasts: no grace" 1 "the default branch runs CI on pull requests" at 2026-12-12T10:00:00Z
+  "missing: no covered pull-request workflow of the default branch has reported at the head" at 2026-12-10T10:14:59Z
+check "...for as long as it lasts: no grace" 1 "missing: no covered pull-request workflow" at 2026-12-12T10:00:00Z
+for shape in 'del(.data.repository.workflows)' '.data.repository.workflows = {}' '.data.repository.workflows.entries = null'; do
+  push_facts "$shape"
+  check "an unread workflows tree ($shape) holds: what must report is unknown" 1 "the default branch's workflows were not read" \
+    at 2026-12-12T10:00:00Z
+done
+push_facts '.data.repository.workflows = null'
+check "...but no .github/workflows at all is nothing covered: the grace, then a pass" 0 "merge" at 2026-12-12T10:00:00Z
+push_facts '.data.repository.workflows.entries = [{path: ".github/workflows/ci.yml", object: {text: null}}]'
+check "an unreadable workflow file with no checks holds (M1)" 1 "missing: no covered pull-request workflow" at 2026-12-12T10:00:00Z
+push_facts
+rollup '[{"context":"DCO","state":"SUCCESS","startedAt":"2026-12-10T10:00:00Z"},{"workflowName":"Lint","name":"lint","conclusion":"SUCCESS","startedAt":"2026-12-10T10:00:00Z"}]'
+check "one green non-CI check while every covered workflow is missing holds as missing (a paths-ignored docs PR)" 1 \
+  "missing: no covered pull-request workflow" at 2026-12-12T10:00:00Z
+push_facts "$PUSH_WAIVED" --arg at 2026-12-10T10:30:00Z --arg t User --arg who maint-bot
+check "...and ci:waived does not lift missing under ci=push" 1 "missing: no covered pull-request workflow" at 2026-12-12T10:00:00Z
+push_facts
+rollup '[{"context":"DCO","state":"SUCCESS","startedAt":"2026-12-10T10:00:00Z"},{"workflowName":"CI","name":"test","conclusion":"SUCCESS","startedAt":"2026-12-10T10:00:00Z"}]'
+check "...a covered workflow that reported, by its name, is enough" 0 "merge" at 2026-12-12T10:00:00Z
+push_facts '.data.repository.workflows.entries[2].object.text = "# category: test\non:\n  pull_request:\n"'
+rollup '[{"workflowName":".github/workflows/ci.yml","name":"test","conclusion":"SUCCESS","startedAt":"2026-12-10T10:00:00Z"}]'
+check "...or, unnamed, by its path" 0 "merge" at 2026-12-12T10:00:00Z
+push_facts
+rollup '[]'
+
 push_facts "$NO_CI"
 check "with no covered workflow, no checks at all waits 15 minutes from the head's arrival" 1 "no checks have reported yet" \
   at 2026-12-10T10:14:59Z
@@ -194,7 +218,7 @@ push_facts "$NO_CI"' | .data.repository.pullRequest.updatedAt = "2026-12-10T12:0
 check "...an ordinary push of an old commit (opened 09:00, committed 10:00, pushed 12:00): the update dates it, and it holds" 1 \
   "no checks have reported yet" at 2026-12-10T12:00:30Z
 push_facts '.data.repository.pullRequest.updatedAt = "2026-12-10T12:00:00Z"'
-check "...with a covered workflow too" 1 "the default branch runs CI on pull requests" at 2026-12-10T12:00:30Z
+check "...with a covered workflow too" 1 "missing: no covered pull-request workflow" at 2026-12-10T12:00:30Z
 push_facts "$NO_CI"' | .data.repository.pullRequest.pushes.nodes = [{createdAt: "2026-12-10T11:00:00Z", afterCommit: {oid: "H1"}}]'
 check "...a force-push of the head restarts the wait" 1 "no checks have reported yet" at 2026-12-10T11:14:00Z
 push_facts "$NO_CI"' | .data.repository.pullRequest.pushes.nodes = [{createdAt: "2026-12-10T11:00:00Z", afterCommit: {oid: "H0"}}]'
@@ -203,7 +227,7 @@ push_facts "$NO_CI"' | .data.repository.pullRequest |= (.commits.nodes[0].commit
 check "...and an unread arrival holds" 1 "no checks have reported yet" at 2026-12-11T10:00:00Z
 push_facts
 rollup '[{"workflowName":"housekeeping","name":"labels","conclusion":"SUCCESS","startedAt":"2026-12-10T10:00:00Z"},{"workflowName":"housekeeping","name":"refs-not-closing","conclusion":"SUCCESS","startedAt":"2026-12-10T10:00:00Z"}]'
-check "ci=push: the housekeeping caller and its green guards alone are no CI: the wait" 1 "no checks have reported yet" \
+check "ci=push: the housekeeping caller and its green guards alone are no CI: missing while CI is covered" 1 "missing: no covered pull-request workflow" \
   at 2026-12-10T10:14:59Z
 rollup "$SKIPS"
 check "ci=push: every check skipped refuses: nothing ran" 1 "every check at the head skipped: nothing ran" \
@@ -242,7 +266,7 @@ push_facts "$PUSH_WAIVED" --arg at 2026-12-10T10:30:00Z --arg t User --arg who b
 check "...nor anyone not the maintainer's" 1 "nothing ran" run_gate --repo o/r --pr 3 --sender maint-bot --head H1
 push_facts "$PUSH_WAIVED" --arg at 2026-12-10T10:30:00Z --arg t User --arg who maint-bot
 rollup '[]'
-check "...and never over no checks at all" 1 "no checks have reported yet" at 2026-12-10T10:14:59Z
+check "...and never over no checks at all" 1 "missing: no covered pull-request workflow" at 2026-12-10T10:14:59Z
 rollup '[{"workflowName":"CI","name":"test","conclusion":"FAILURE","startedAt":"2026-12-10T10:00:00Z"}]'
 check "...nor red" 1 "its checks are FAILURE" run_gate --repo o/r --pr 3 --sender maint-bot --head H1
 rollup '[{"workflowName":"CI","name":"test","status":"IN_PROGRESS","conclusion":"","startedAt":"2026-12-10T10:00:00Z"}]'

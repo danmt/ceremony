@@ -1851,18 +1851,27 @@ housekeeping`, matched by its `name:` or, when it has none, by its path. A
 guard's green is a verdict about the pull request, not CI; a check that
 merely shares a guard's name in another workflow is a run.
 
+- If the default branch's workflows could not be read, what must report is
+  unknown, and the gate holds. Only a default branch with no
+  `.github/workflows` at all has nothing covered.
+- If the default branch has a covered pull-request workflow, at least one
+  of them must have reported at the head, in any state, matched by its
+  `name:` or, unnamed, by its path. Otherwise the head is **missing** and
+  the gate holds for as long as that lasts, with no grace. One green check
+  from elsewhere (a DCO app, a push-only lint) is not CI. A pull request
+  whose every covered workflow filtered it out by `paths:` (a docs-only
+  change under `paths-ignore`) therefore holds under `ci=push` too, until
+  a maintainer merges it by hand; `ci:waived` does not lift missing here.
 - If everything else that reported skipped, nothing ran, and the gate
   refuses.
-- If nothing else reported at all and the default branch has a covered
-  pull-request workflow, CI has not run yet: the gate holds for as long as
-  that lasts, with no grace.
 - Only a repository with no covered workflow gets the grace: the gate
   waits 15 minutes from the newest of the head's arrival and the pull
   request's last update, then passes with a warning. The head's arrival is
   the newest of the opening, the head commit's date and a force-push to
   that head. GitHub dates no ordinary push and a commit's date can be old,
   so the last update stands in for the push; it can only lengthen the
-  wait.
+  wait. Any edit, comment or label moves the last update, so activity on
+  the pull request restarts the 15 minutes.
 
 **This is a change for `ci=push` consumers**: the gate used to pass an
 all-skipped rollup, and no checks at all, at once. Under `ci=push`,
@@ -1885,11 +1894,13 @@ How the checks themselves read, and why the rollup is not enough:
   pull request a draft. Marking it ready runs them again.
 
 A workflow that filters `paths:` or `branches:` starts no run on a ready
-moment that matches no filter, exactly as a push did. If no workflow runs
-at all, the head reads as no CI after the grace and proceeds with the
-warning. But if any other covered workflow does run, the filtered one is
-**missing**, and missing holds **permanently**: the grace only adds a
-warning, and no sweep, rerun or wait clears it. A person has to act. The
+moment that matches no filter, exactly as a push did. A covered workflow
+that did not report is **missing**, whether or not anything else ran, and
+missing holds **permanently**: the grace only adds a warning, and no
+sweep, rerun or wait clears it. Only a repository with no covered
+workflow at all reads as no CI after the grace. So a docs-only pull
+request whose CI has `paths-ignore: ['docs/**']` holds until a person
+acts. A person has to act. The
 way out is the `ci:waived` label (create it once in the repository).
 It is honoured only when all of these hold:
 - it is on the pull request now;

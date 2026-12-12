@@ -483,6 +483,8 @@ check "a cancelled suite beside a same-instant green suite of its file is supers
   grade "[$(suite $CI COMPLETED $T0 CANCELLED CANCELLED | ev pull_request),$(suite $CI COMPLETED $T0 SUCCESS SUCCESS | ev pull_request)]"
 check "...and one with a newer green of its event family is superseded (pull_request_target is pull_request's)" 0 "green" \
   grade "[$(suite $CI COMPLETED $T0 CANCELLED CANCELLED | ev pull_request),$(suite $CI COMPLETED 2026-12-10T10:05:00Z SUCCESS SUCCESS | ev pull_request_target)]"
+check "...and a same-instant pull_request_target green supersedes a pull_request cancel (one family)" 0 "green" \
+  grade "[$(suite $CI COMPLETED $T0 CANCELLED CANCELLED | ev pull_request),$(suite $CI COMPLETED $T0 SUCCESS SUCCESS | ev pull_request_target)]"
 check "...a push's green never supersedes a PR cancel" 0 "red" \
   grade "[$(suite $CI COMPLETED $T0 CANCELLED CANCELLED | ev pull_request),$(suite $CI COMPLETED 2026-12-10T10:05:00Z SUCCESS SUCCESS | ev push)]"
 check "...nor a same-instant PR green a push cancel" 0 "red" \

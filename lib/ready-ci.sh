@@ -471,7 +471,11 @@ ready_ci_since() {
 # ready_ci_push_facts HEAD — payload on stdin → one JSON line for the merge
 # gate under ci=push:
 #   covered       how many covered pull-request workflows the default branch
-#                 has (then no checks at all is never no CI)
+#                 has (then no checks at all is never no CI); null when its
+#                 workflows were not read (only no .github/workflows at all
+#                 is 0)
+#   covered_names those workflows as the rollup may name them: `name:` and
+#                 path
 #   wait_from     the newest of the head's arrival and the pull request's
 #                 updatedAt: the no-checks grace runs from it (updatedAt only
 #                 ever lengthens the wait)
@@ -487,8 +491,10 @@ ready_ci_push_facts() {
     --arg wlabel "$READY_CI_WAIVER_LABEL" "$READY_CI_JQ_DEFS"'
     (.data.repository.pullRequest // {}) as $pr
     | arrival($pr; $head) as $arrival
-    | {covered: ($files // [] | map(select(.cover != "no"
-         and ((.category as $k | ["housekeeping", "release", "build", "deploy"] | index($k)) == null))) | length),
+    | ($files // [] | map(select(.cover != "no"
+         and ((.category as $k | ["housekeeping", "release", "build", "deploy"] | index($k)) == null)))) as $cov
+    | {covered: (if $files == null then null else ($cov | length) end),
+       covered_names: ([$cov[] | .path, (select(.name != "") | .name)] | unique),
        arrival: $arrival,
        wait_from: ([$arrival, (($pr.updatedAt // "") | epoch)] | map(select(. != null)) | max),
        waiver_at: waiver_at($pr; $maintainers; $wlabel),
