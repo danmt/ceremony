@@ -1673,6 +1673,7 @@ and the job to its `jobs:`:
     permissions:
       contents: read        # labels.conf through the API — never the head
       pull-requests: write  # convertPullRequestToDraft
+      actions: read         # this run's own creation time: when the push happened
     runs-on: ubuntu-latest
     steps:
       - uses: heavy-duty/ceremony/actions/ready-gate@<pinned-tag>
@@ -1748,6 +1749,7 @@ jobs:
     permissions:
       contents: read        # labels.conf through the API — never the head
       pull-requests: write  # convertPullRequestToDraft
+      actions: read         # this run's own creation time: when the push happened
     runs-on: ubuntu-latest
     steps:
       - uses: heavy-duty/ceremony/actions/ready-gate@<pinned-tag>
@@ -1779,27 +1781,43 @@ its read-only token.
 
 **Ceremony is the merge gate.** The fleet's repositories run with no
 branch protection, so nothing in GitHub stops a merge on a head where no
-CI ran: the sweep's state and its auto-merge, and crew's engine, are the
-only gate. Under
-`ci=ready` the sweep therefore grades a ready head by its check suites,
-not the check rollup, before it reads `state:needs-human` or auto-merges:
+CI ran: the sweep's state and its auto-merge, the maintainer merge gate
+and crew's engine are the only gate. Under `ci=ready` the sweep grades a
+ready head by its check suites, not the check rollup, before it reads
+`state:needs-human` or auto-merges, and `bin/ceremony-merge-gate` grades
+it again at the head it answers for:
 
-- a workflow's newest suite at the head is its word; a suite still running,
-  or any check pending or expected, holds the pull request in
-  `state:addressing`;
-- a suite whose runs were all skipped or neutral (the run a pull request
+- **CI is what the default branch runs on pull requests**: every workflow
+  file on the default branch with a `pull_request` trigger, except a
+  `# category: housekeeping`, `release`, `build` or `deploy` one, plus
+  any other app's checks and commit statuses. It is read from the default
+  branch, so a pull request cannot remove its own CI from the count, and
+  keyed by the workflow's file, never its `name:`.
+- Only suites created since the newest ready moment count: a green run of
+  an earlier ready moment at the same head is not this one's.
+- A workflow's newest suite is its word (in a same-second tie, the worse
+  one). Anything red is red: a failed, cancelled, timed-out or
+  never-started run or suite, or a failed status. Anything still queued or
+  running, waiting on approval, stale, or too large to read in one page
+  holds.
+- A suite whose runs were all skipped or neutral (the run a pull request
   opened as a draft starts) has not run yet, and is never a pass, however
-  long it stands;
-- green needs at least one completed CI run that passed at this head, and
-  nothing red. The housekeeping caller's runs are never CI.
-- A head on which no CI reported at all is held for a grace of 15 minutes
-  from its newest ready moment, then read as **no CI**, and the state
-  derives as it would without CI: `state:needs-human` and auto-merge are
-  allowed, as crew's engine allows them. Every sweep warns, once for the
-  repository, that it runs `ci=ready` with no PR CI. A `ci=ready`
-  repository is expected to have CI that runs on a pull request.
+  long it stands.
+- A covered workflow that has not reported since ready holds the pull
+  request, and after 15 minutes every sweep warns about it: a dropped
+  trigger, a `paths:` or `branches:` filter, or a run never created.
+  A `paths:`-filtered workflow that legitimately skipped is held too;
+  under-merging is the safe side, and the warning says why.
+- Green needs every covered workflow to have passed, and nothing red.
+- A repository whose default branch has no covered workflow and whose
+  head reported nothing is held for a grace of 15 minutes from its newest
+  ready moment, then read as **no CI**, and the state derives as it would
+  without CI: `state:needs-human` and auto-merge are allowed, as crew's
+  engine allows them. Every sweep warns, once for the repository, that it
+  runs `ci=ready` with no PR CI.
 
-Under `ci=push` the rollup reading is unchanged.
+Under `ci=push` the sweep's rollup reading is unchanged, and the merge
+gate grades the same rollup at the head (red or pending refuses).
 
 How the checks themselves read, and why the rollup is not enough:
 
@@ -2392,7 +2410,14 @@ order:
 4. the PR carries `state:needs-human`, so the panel has converged;
 5. the PR's head is still `--head`, the sha the maintainer judged. The
    flag is required: an approval never carries over to a push nobody
-   judged.
+   judged;
+6. CI at that head is mergeable now, graded by the command itself and not
+   read from the label: under `ci=ready` the check-suite grade of
+   [CI on ready](#ci-on-ready) (green, or no CI after the grace), under
+   `ci=push` the check rollup the sweep grades (passing, or no checks),
+   with the housekeeping caller's own runs dropped and its guards kept. A
+   rerun or a status that went red after the sweep labelled the PR refuses
+   here.
 
 Anything else answers `refuse` (exit `1`) with the reason. A missing
 flag, an unreadable fact or a malformed conf exits `2`, with no verdict.

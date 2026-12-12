@@ -216,7 +216,7 @@ release_judged() { # $1 = PR → "yes|no HEAD" from RELEASE_JUDGED, empty when a
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../../lib/ready-gate.sh"
 CI_MODE="${CI_MODE:-push}"
 # Under ci=ready, the head's CI as its check suites grade it (lib/ready-ci.sh):
-# moved | pending | red | notrun | noci | green. Empty under ci=push and on a draft,
+# lib/ready-ci.sh's word (green and noci pass). Empty under ci=push and on a draft,
 # where nothing reads it.
 # shellcheck source=lib/ready-ci.sh
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../../lib/ready-ci.sh"
@@ -452,7 +452,7 @@ auto_merge_verdict() { # $1 = this pass's decide_state conclusion (#459, #468)
   is_fleet_login "$AUTHOR" || { echo SKIP:author; return; }
   [ "$MERGEABLE" = MERGEABLE ] || { echo SKIP:mergeable; return; }
   # Asked again here, not only through the state (#645): this is the press.
-  if [ "$CI_MODE" = ready ] && [ "${READY_CI:-}" != green ] && [ "${READY_CI:-}" != noci ]; then
+  if [ "$CI_MODE" = ready ] && ! ready_ci_mergeable "${READY_CI:-}"; then
     echo SKIP:ci-not-run
     return
   fi
@@ -883,8 +883,7 @@ decide_state() { # → the one state:* label this PR should carry
   # repository with no PR CI at all proceeds after the grace (noci), with a
   # warning, as crew's engine does. No branch protection stands behind this:
   # the sweep is the gate.
-  if [ "$s" = state:needs-human ] && [ "$CI_MODE" = ready ] &&
-    [ "${READY_CI:-}" != green ] && [ "${READY_CI:-}" != noci ]; then
+  if [ "$s" = state:needs-human ] && [ "$CI_MODE" = ready ] && ! ready_ci_mergeable "${READY_CI:-}"; then
     echo state:addressing; return
   fi
 
@@ -1175,12 +1174,52 @@ round_close_refused() { # $1 = PR, $2 = the payload read above, $3 = why — lou
   local n="$1" marker="<!-- ready-gate:refused:$HEAD_SHA -->"
   echo "::warning::labels: #$n: round closed without full approval, but the draft conversion failed: $3" >&2
   log "#$n: round closed without full approval, but the draft conversion failed — commented; retried next pass"
-  if ! jq -e --arg m "$marker" '[.data.repository.pullRequest.comments.nodes[]?.body // "" | contains($m)] | any' <<<"$2" >/dev/null 2>&1; then
+  # The newest hundred comments are in hand; an older marker is looked for
+  # through every page before a second comment is posted.
+  if ! jq -e --arg m "$marker" '[.data.repository.pullRequest.comments.nodes[]?.body // "" | contains($m)] | any' <<<"$2" >/dev/null 2>&1 &&
+    ! gh api --paginate "repos/$REPO/issues/$n/comments?per_page=100" --jq '.[].body' 2>/dev/null | grep -qF "$marker"; then
     run gh api "repos/$REPO/issues/$n/comments" -f body="$marker
 ⚠️ **The round closed without full approval, but this pull request could not be returned to draft** at \`$HEAD_SHA\`: $3
 
 Under \`ci=ready\` the builder answers a round in draft. Convert it by hand (\`gh pr ready $n --undo\`), and check the sweep's token." --silent ||
       log "#$n: could not post the refusal comment either"
+  fi
+}
+
+reconcile_ready_ci() { # $1 = PR number; sets READY_CI, and may hold or redden CHECKS
+  local n="$1"
+  # Under ci=ready, grade the head by its check suites (#645) and let that
+  # grade only ever hold or redden CHECKS, never green it: the rollup
+  # counts the draft run's skips as passing. An unreadable grade holds.
+  READY_CI=""
+  if [ "$CI_MODE" = ready ] && [ "$DRAFT" != true ]; then
+    if READY_CI_PAYLOAD="$(gh api graphql -f query="$READY_CI_QUERY" \
+      -F owner="${REPO%%/*}" -F name="${REPO#*/}" -F number="$n" 2>/dev/null)"; then
+      READY_CI="$(ready_ci_word "$HEAD_SHA" "${NOW_EPOCH:-$(date +%s)}" <<<"$READY_CI_PAYLOAD")"
+    else
+      READY_CI=pending
+      log "#$n: ci=ready: the head's check suites are unreadable — held as pending this pass"
+    fi
+    case "$READY_CI" in
+      red) CHECKS=FAILURE ;;
+      green) ;;
+      noci)
+        # No CI at all after the grace proceeds, as crew's engine does, but
+        # never silently: one warning per sweep for the repository, and a
+        # log line per pull request.
+        if [ -z "$NOCI_WARNED" ]; then
+          echo "::warning::labels: $REPO runs ci=ready but no PR CI reported within ${READY_CI_GRACE_SECONDS}s of ready (first seen on #$n) — pull requests proceed without CI" >&2
+          NOCI_WARNED=yes
+        fi
+        log "#$n: ci=ready: no CI reported at this head after the grace — proceeding as no CI (the repository is missing PR CI)" ;;
+      missing-late)
+        # CI the default branch runs on pull requests has not reported here
+        # since ready: held, never read as no CI, and said out loud.
+        echo "::warning::labels: #$n: a pull_request workflow of the default branch has not reported at head ${HEAD_SHA:0:12} since ready (a dropped trigger, a paths or branches filter, or a run never created) — held" >&2
+        log "#$n: ci=ready: a covered workflow has not reported at this head since ready — held"
+        case "$CHECKS" in SUCCESS | NONE) CHECKS=PENDING ;; esac ;;
+      *) case "$CHECKS" in SUCCESS | NONE) CHECKS=PENDING ;; esac ;;
+    esac
   fi
 }
 
@@ -2287,33 +2326,7 @@ main() {
         log "#$n: read failed: $(read_failure_reason "$GH_VIEW_ERR")"
         exit 0
       fi
-      # Under ci=ready, grade the head by its check suites (#645) and let that
-      # grade only ever hold or redden CHECKS, never green it: the rollup
-      # counts the draft run's skips as passing. An unreadable grade holds.
-      READY_CI=""
-      if [ "$CI_MODE" = ready ] && [ "$DRAFT" != true ]; then
-        if READY_CI_PAYLOAD="$(gh api graphql -f query="$READY_CI_QUERY" \
-          -F owner="${REPO%%/*}" -F name="${REPO#*/}" -F number="$n" 2>/dev/null)"; then
-          READY_CI="$(ready_ci_word "$HEAD_SHA" "${NOW_EPOCH:-$(date +%s)}" <<<"$READY_CI_PAYLOAD")"
-        else
-          READY_CI=pending
-          log "#$n: ci=ready: the head's check suites are unreadable — held as pending this pass"
-        fi
-        case "$READY_CI" in
-          red) CHECKS=FAILURE ;;
-          green) ;;
-          noci)
-            # No CI at all after the grace proceeds, as crew's engine does, but
-            # never silently: one warning per sweep for the repository, and a
-            # log line per pull request.
-            if [ -z "$NOCI_WARNED" ]; then
-              echo "::warning::labels: $REPO runs ci=ready but no PR CI reported within ${READY_CI_GRACE_SECONDS}s of ready (first seen on #$n) — pull requests proceed without CI" >&2
-              NOCI_WARNED=yes
-            fi
-            log "#$n: ci=ready: no CI reported at this head after the grace — proceeding as no CI (the repository is missing PR CI)" ;;
-          *) case "$CHECKS" in SUCCESS | NONE) CHECKS=PENDING ;; esac ;;
-        esac
-      fi
+      reconcile_ready_ci "$n"
       # The head's own clock, for the blocker:unrequested grace (#236 D2). One
       # read, pinned to the head SHA — not `gh pr view --json commits`, which
       # asks for the FIRST hundred commits and would date a longer PR by a

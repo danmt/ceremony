@@ -276,13 +276,14 @@ such as the panel roster live in that repo's own CONTRIBUTING.)
    ruled case, not an argued exception, so the request goes out at once
    with no evidence owed; that never covers nothing-answered-yet, and the
    machine partitions alike, admitting the ask on `SUCCESS` and `NONE`
-   (#236). Under `ci=ready` it is not green at once: a ready head where no
-   CI has run (nothing reported, or only skipped jobs) is pending for 15
-   minutes from the ready moment, then reads as no CI and proceeds as it
-   would without CI, while the machine warns that the repository is
-   missing PR CI — a repository on `ci=ready` is expected to run it. Only
-   skipped jobs is different: CI exists and has not run, and that head is
-   never green (#645). The costs behind the
+   (#236). Under `ci=ready` it is not green at once. Green there means
+   every workflow the default branch runs on pull requests ran since the
+   ready moment and passed. Only skipped jobs, or a workflow that has not
+   reported, is never green: CI exists and has not run. A repository with
+   no PR CI at all is pending for 15 minutes from the ready moment, then
+   reads as no CI and proceeds as it would without CI, while the machine
+   warns that the repository is missing PR CI — a repository on
+   `ci=ready` is expected to run it (#645). The costs behind the
    line are asymmetric: a false green spends a three-reviewer round, a false
    red one author session. What the machine drops from the rollup before
    grading is crew's to describe.

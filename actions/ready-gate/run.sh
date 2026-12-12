@@ -171,7 +171,7 @@ fi
 refuse_loudly() {
   local head="${PR_HEAD:-}" marker
   marker="<!-- ready-gate:refused:$head -->"
-  if ! gh api "repos/$repo/issues/$PR_NUMBER/comments?per_page=100" --jq '.[].body' 2>/dev/null |
+  if ! gh api --paginate "repos/$repo/issues/$PR_NUMBER/comments?per_page=100" --jq '.[].body' 2>/dev/null |
     grep -qF "$marker"; then
     gh api "repos/$repo/issues/$PR_NUMBER/comments" -f body="$marker
 ⚠️ **ready-gate could not return this pull request to draft** at \`$head\`: $1

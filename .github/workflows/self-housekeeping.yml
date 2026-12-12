@@ -132,6 +132,7 @@ jobs:
     permissions:
       contents: read        # labels.conf through the API — never the head
       pull-requests: write  # convertPullRequestToDraft
+      actions: read         # this run's own creation time: when the push happened
     runs-on: ubuntu-latest
     steps:
       # The implementation under test is the default branch's: neither
