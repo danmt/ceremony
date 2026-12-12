@@ -237,10 +237,11 @@ ready_ci_waived() {
     .data.repository.pullRequest as $pr
     | ($who | split(" ") | map(select(. != ""))) as $maintainers
     | (([$pr.timelineItems.nodes[]?.createdAt // empty] | max) // $pr.createdAt // "") as $since
-    | ([$pr.labels.nodes[]?.name] | index($label)) != null
-      and ([$pr.waivers.nodes[]? | select(.label.name == $label)] | max_by(.createdAt)) as $last
-      | $last != null and ($maintainers | index($last.actor.login // "")) != null
-        and ($last.createdAt // "") >= $since and $since != ""' >/dev/null 2>&1
+    | ([$pr.labels.nodes[]?.name] | any(. == $label)) as $carried
+    | ([$pr.waivers.nodes[]? | select(.label.name == $label)] | sort_by(.createdAt) | last) as $last
+    | $carried and $last != null and $since != ""
+      and ([$maintainers[] | select(. == ($last.actor.login // ""))] | length > 0)
+      and (($last.createdAt // "") >= $since)' >/dev/null 2>&1
 }
 
 # ready_ci_word HEAD NOW — payload on stdin → green|red|pending|notrun|missing|
