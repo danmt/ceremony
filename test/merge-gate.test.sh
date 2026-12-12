@@ -111,7 +111,10 @@ esac
 STUB
 chmod +x "$TMP/bin/gh"
 pull() { printf '%s' "$1" >"$TMP/fix/pull.json"; rm -f "$TMP/fix/pull.err"; }
-rollup() { printf '{"statusCheckRollup":%s}' "$1" >"$TMP/fix/rollup.json"; rm -f "$TMP/fix/rollup.err"; }
+rollup() { # entries [updatedAt]
+  printf '{"statusCheckRollup":%s,"updatedAt":"%s"}' "$1" "${2-2026-12-10T10:00:00Z}" >"$TMP/fix/rollup.json"
+  rm -f "$TMP/fix/rollup.err"
+}
 rollup '[{"workflowName":"CI","name":"test","conclusion":"SUCCESS","startedAt":"2026-12-10T10:00:00Z"}]'
 run_gate() { env PATH="$TMP/bin:$PATH" GH_FIX="$TMP/fix" LABELS_CONF="$TMP/labels.conf" bash "$CMD" "$@"; }
 # Every call names the head it judged unless a row is about --head itself.
@@ -155,17 +158,42 @@ rollup '[{"workflowName":"housekeeping","name":"labels","conclusion":"CANCELLED"
 check "ci=push: the housekeeping caller's own runs are not graded" 0 "merge" run_gate --repo o/r --pr 3 --sender maint-bot --head H1
 rollup '[{"workflowName":"housekeeping","name":"release-label","conclusion":"FAILURE","startedAt":"2026-12-10T10:00:00Z"}]'
 check "ci=push: its guards are" 1 "its checks are FAILURE" run_gate --repo o/r --pr 3 --sender maint-bot --head H1
+at() { env NOW_EPOCH="$(date -u -d "$1" +%s)" PATH="$TMP/bin:$PATH" GH_FIX="$TMP/fix" LABELS_CONF="$TMP/labels.conf" \
+  bash "$CMD" --repo o/r --pr 3 --sender maint-bot --head H1; }
+at_merged() { at "$1" 2>&1; }
 rollup '[]'
-check "ci=push: no checks at all merges, as today" 0 "merge" run_gate --repo o/r --pr 3 --sender maint-bot --head H1
+check "ci=push: no checks at all waits 15 minutes from the pull request's last update" 1 "no checks have reported yet" \
+  at 2026-12-10T10:14:59Z
+check "...then merges, with a warning (a behaviour change: it used to merge at once)" 0 "warning: #3 has no checks at all" \
+  at_merged 2026-12-10T10:15:00Z
+rollup '[]' ""
+check "...and holds when the update time is unread" 1 "no checks have reported yet" at 2026-12-11T10:00:00Z
+rollup '[{"workflowName":"CI","name":"test","conclusion":"SKIPPED","startedAt":"2026-12-10T10:00:00Z"},{"workflowName":"CI","name":"lint","conclusion":"NEUTRAL","startedAt":"2026-12-10T10:00:00Z"}]'
+check "ci=push: every check skipped refuses: nothing ran" 1 "every check at the head skipped: nothing ran" \
+  run_gate --repo o/r --pr 3 --sender maint-bot --head H1
+rollup '[{"workflowName":"CI","name":"test","conclusion":"SKIPPED","startedAt":"2026-12-10T10:00:00Z"},{"workflowName":"housekeeping","name":"labels","conclusion":"SUCCESS","startedAt":"2026-12-10T10:00:00Z"}]'
+check "...a green housekeeping run beside the skips does not count as a run" 1 "nothing ran" \
+  run_gate --repo o/r --pr 3 --sender maint-bot --head H1
+rollup '[{"workflowName":"CI","name":"test","conclusion":"SKIPPED","startedAt":"2026-12-10T10:00:00Z"},{"workflowName":"CI","name":"lint","conclusion":"SUCCESS","startedAt":"2026-12-10T10:00:00Z"}]'
+check "...one that ran beside skips merges" 0 "merge" run_gate --repo o/r --pr 3 --sender maint-bot --head H1
+rollup '[{"workflowName":"CI","name":"test","conclusion":"ACTION_REQUIRED","startedAt":"2026-12-10T10:00:00Z"}]'
+check "ci=push: a check waiting on approval holds" 1 "a check is waiting on approval" \
+  run_gate --repo o/r --pr 3 --sender maint-bot --head H1
 printf 'gh: Server Error (HTTP 502)\n' >"$TMP/fix/rollup.err"
 check "ci=push: an unreadable rollup is no verdict" 2 "cannot read the checks of #3" run_gate --repo o/r --pr 3 --sender maint-bot --head H1
+printf '{"updatedAt":"2026-12-10T10:00:00Z"}' >"$TMP/fix/rollup.json"; rm -f "$TMP/fix/rollup.err"
+check "ci=push: a rollup that read back without its key is no verdict" 2 "read back without a rollup" \
+  run_gate --repo o/r --pr 3 --sender maint-bot --head H1
+printf 'not json' >"$TMP/fix/rollup.json"
+check "ci=push: an unparseable rollup is no verdict (exit 2)" 2 "read back unparseable" \
+  run_gate --repo o/r --pr 3 --sender maint-bot --head H1
 rollup '[]'
 : >"$TMP/fix/calls"
 run_gate --repo o/r --pr 3 --sender maint-bot --head H0 >/dev/null
 check "a stale --head reads no CI at all" 1 "" grep -n "statusCheckRollup" "$TMP/fix/calls"
 
 conf "maintainer=maint-bot" "maintainer_merge=squash" "ci=ready"
-GREEN_SUITES='{"data":{"repository":{"workflows":{"entries":[{"path":".github/workflows/ci.yml","object":{"text":"# category: test\non:\n  pull_request:\n"}}]},"pullRequest":{"createdAt":"2026-12-10T08:00:00Z","timelineItems":{"nodes":[{"createdAt":"2026-12-10T10:00:00Z"}]},"commits":{"nodes":[{"commit":{"oid":"H1","checkSuites":{"totalCount":1,"nodes":[{"status":"COMPLETED","conclusion":"SUCCESS","createdAt":"2026-12-10T10:00:05Z","app":{"slug":"github-actions"},"workflowRun":{"file":{"path":".github/workflows/ci.yml"},"workflow":{"name":"CI","resourcePath":"/o/r/actions/workflows/ci.yml"}},"checkRuns":{"totalCount":1,"nodes":[{"status":"COMPLETED","conclusion":"SUCCESS"}]}}]},"status":{"contexts":[]}}}]}}}}}'
+GREEN_SUITES='{"data":{"repository":{"workflows":{"entries":[{"path":".github/workflows/ci.yml","object":{"text":"# category: test\non:\n  pull_request:\n"}}]},"pullRequest":{"headRefOid":"H1","createdAt":"2026-12-10T08:00:00Z","timelineItems":{"nodes":[{"createdAt":"2026-12-10T10:00:00Z"}]},"commits":{"nodes":[{"commit":{"oid":"H1","checkSuites":{"totalCount":1,"nodes":[{"status":"COMPLETED","conclusion":"SUCCESS","createdAt":"2026-12-10T10:00:05Z","app":{"slug":"github-actions"},"workflowRun":{"file":{"path":".github/workflows/ci.yml"},"workflow":{"name":"CI","resourcePath":"/o/r/actions/workflows/ci.yml"}},"checkRuns":{"totalCount":1,"nodes":[{"status":"COMPLETED","conclusion":"SUCCESS"}]}}]},"status":{"contexts":[]}}}]}}}}}'
 printf '%s' "$GREEN_SUITES" >"$TMP/fix/suites.json"
 check "ci=ready: a head whose CI ran since ready and passed merges" 0 "merge" run_gate --repo o/r --pr 3 --sender maint-bot --head H1
 jq -c '.data.repository.pullRequest.commits.nodes[0].commit.checkSuites.nodes[0].checkRuns.nodes[0].conclusion = "FAILURE"' \
@@ -188,6 +216,16 @@ check "ci=ready: no CI after the grace merges, as the sweep does" 0 "merge" \
 jq -c '.data.repository.pullRequest.commits.nodes[0].commit.checkSuites = {totalCount: 0, nodes: []}' \
   <<<"$GREEN_SUITES" >"$TMP/fix/suites.json"
 check "ci=ready: a covered workflow that never reported refuses, even after the grace" 1 "ci=ready grades it missing-late" \
+  env NOW_EPOCH="$(date -u -d 2026-12-11T10:00:00Z +%s)" PATH="$TMP/bin:$PATH" GH_FIX="$TMP/fix" LABELS_CONF="$TMP/labels.conf" \
+  bash "$CMD" --repo o/r --pr 3 --sender maint-bot --head H1
+jq -c '.data.repository.pullRequest.commits.nodes[0].commit.checkSuites = {totalCount: 0, nodes: []}
+  | .data.repository.pullRequest.labels = {nodes: [{name: "ci:waived"}]}
+  | .data.repository.pullRequest.waivers = {nodes: [{createdAt: "2026-12-10T11:00:00Z", actor: {login: $who}, label: {name: "ci:waived"}}]}' \
+  --arg who maint-bot <<<"$GREEN_SUITES" >"$TMP/fix/suites.json"
+check "ci=ready: the maintainer's ci:waived lets a missing workflow through, with a warning" 0 "a maintainer's ci:waived lets it through" \
+  at_merged 2026-12-11T10:00:00Z
+jq -c '.data.repository.pullRequest.waivers.nodes[0].actor.login = "builder-bot"' <"$TMP/fix/suites.json" >"$TMP/fix/s2" && mv "$TMP/fix/s2" "$TMP/fix/suites.json"
+check "...but not anyone else's" 1 "ci=ready grades it missing-late" \
   env NOW_EPOCH="$(date -u -d 2026-12-11T10:00:00Z +%s)" PATH="$TMP/bin:$PATH" GH_FIX="$TMP/fix" LABELS_CONF="$TMP/labels.conf" \
   bash "$CMD" --repo o/r --pr 3 --sender maint-bot --head H1
 printf 'gh: Server Error (HTTP 502)\n' >"$TMP/fix/suites.err"

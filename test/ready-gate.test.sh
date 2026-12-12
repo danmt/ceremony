@@ -342,7 +342,7 @@ head_payload() {
   local ready="${3-2026-12-10T10:00:00Z}" nodes='[]' base="${4:-$BASE_ONE}" wfs
   [ -z "$ready" ] || nodes="[{\"createdAt\":\"$ready\"}]"
   if [ "$base" = unread ]; then wfs=null; else wfs="{\"entries\":$base}"; fi
-  printf '{"data":{"repository":{"workflows":%s,"pullRequest":{"createdAt":"2026-12-10T08:00:00Z","timelineItems":{"nodes":%s},"commits":{"nodes":[{"commit":{"oid":"h1","checkSuites":{"totalCount":%s,"nodes":%s},"status":{"contexts":%s}}}]}}}}}' \
+  printf '{"data":{"repository":{"workflows":%s,"pullRequest":{"headRefOid":"h1","createdAt":"2026-12-10T08:00:00Z","timelineItems":{"nodes":%s},"commits":{"nodes":[{"commit":{"oid":"h1","checkSuites":{"totalCount":%s,"nodes":%s},"status":{"contexts":%s}}}]}}}}}' \
     "$wfs" "$nodes" "${5:-$(jq length <<<"$1")}" "$1" "${2:-[]}"
 }
 grade() { ready_ci_grade h1 <<<"$(head_payload "$@")"; }
@@ -359,7 +359,7 @@ check "housekeeping alone, with CI on the default branch, is missing CI, never n
 check "nothing reported, with CI on the default branch, is missing" 0 "missing" grade "[]"
 check "a default branch with no PR CI and nothing reported is none" 0 "none" grade "[$HK]" "" 2026-12-10T10:00:00Z "$BASE_NONE"
 check "an unreadable default branch holds" 0 "pending" grade "[$(suite $CI COMPLETED $T0 SUCCESS SUCCESS)]" "" 2026-12-10T10:00:00Z unread
-check "...whatever it reported" 0 "pending" grade "[$(suite $CI COMPLETED $T0 FAILURE FAILURE)]" "" 2026-12-10T10:00:00Z unread
+check "...unless something is already red" 0 "red" grade "[$(suite $CI COMPLETED $T0 FAILURE FAILURE)]" "" 2026-12-10T10:00:00Z unread
 check "a suite still in progress holds" 0 "pending" grade "[$(suite $CI IN_PROGRESS $T0 - SUCCESS)]"
 check "...as does a running check" 0 "pending" grade "[$(suite $CI COMPLETED $T0 SUCCESS SUCCESS -)]"
 check "a queued suite with no runs yet holds" 0 "pending" grade "[$(suite $CI QUEUED $T0 -)]"
@@ -396,8 +396,14 @@ check "a covered workflow named like the housekeeping caller still counts, by fi
   grade "[$(suite $CI COMPLETED $T0 FAILURE FAILURE | jq -c '.workflowRun.workflow.name = "housekeeping"'),$HK]"
 check "the file is read from resourcePath when the run names none" 0 "green" \
   grade "[$(suite $CI COMPLETED $T0 SUCCESS SUCCESS | jq -c '.workflowRun.file = null')]"
-check "a red non-covered workflow (housekeeping, release) is not CI" 0 "green" \
-  grade "[$(suite $CI COMPLETED $T0 SUCCESS SUCCESS),$(suite .github/workflows/housekeeping.yml COMPLETED $T0 STARTUP_FAILURE),$(suite .github/workflows/release.yml COMPLETED $T0 FAILURE FAILURE)]"
+check "the housekeeping caller (by its category, by file) is never CI, red or not" 0 "green" \
+  grade "[$(suite $CI COMPLETED $T0 SUCCESS SUCCESS),$(suite .github/workflows/housekeeping.yml COMPLETED $T0 STARTUP_FAILURE)]"
+check "a red workflow that is not covered (release) still reddens" 0 "red" \
+  grade "[$(suite $CI COMPLETED $T0 SUCCESS SUCCESS),$(suite .github/workflows/release.yml COMPLETED $T0 FAILURE FAILURE)]"
+check "...as does a pending one" 0 "pending" \
+  grade "[$(suite $CI COMPLETED $T0 SUCCESS SUCCESS),$(suite .github/workflows/release.yml IN_PROGRESS $T0 - -)]"
+check "...but its skips or its green say nothing" 0 "green" \
+  grade "[$(suite $CI COMPLETED $T0 SUCCESS SUCCESS),$(suite .github/workflows/release.yml COMPLETED $T0 SUCCESS SKIPPED),$(suite .github/workflows/x.yml COMPLETED $T0 SUCCESS SUCCESS)]"
 check "re-ready at the same head: an older ready moment's green suite does not count" 0 "pending" \
   grade "[$(suite $CI COMPLETED $OLD SUCCESS SUCCESS),$(suite $CI QUEUED $T0 -)]"
 check "...nor alone: the new ready moment has not reported" 0 "missing" grade "[$(suite $CI COMPLETED $OLD SUCCESS SUCCESS)]"
@@ -413,12 +419,67 @@ check "more runs than one page holds is unknown, and holds" 0 "pending" \
   grade "[$(suite $CI COMPLETED $T0 SUCCESS SUCCESS | jq -c '.checkRuns.totalCount = 150')]"
 check "...unless a fetched run is already red" 0 "red" \
   grade "[$(suite $CI COMPLETED $T0 FAILURE FAILURE | jq -c '.checkRuns.totalCount = 150')]"
-check "more suites than one page holds is unknown, and holds" 0 "pending" \
+check "more suites than one page, with every covered workflow in it, does not hold" 0 "green" \
   grade "[$(suite $CI COMPLETED $T0 SUCCESS SUCCESS)]" "" 2026-12-10T10:00:00Z "" 101
+check "...but with a covered workflow missing from it, holds: it may be on the next page" 0 "pending" \
+  grade "[$(suite $CI COMPLETED $T0 SUCCESS SUCCESS)]" "" 2026-12-10T10:00:00Z "$BASE_TWO" 101
+check "...and missing it is, when the page holds every suite" 0 "missing" \
+  grade "[$(suite $CI COMPLETED $T0 SUCCESS SUCCESS)]" "" 2026-12-10T10:00:00Z "$BASE_TWO" 1
 check "a moved head is moved" 0 "moved" bash -c '. "$1"; ready_ci_grade h9 <<<"$2"' _ "$ROOT/lib/ready-ci.sh" \
   "$(head_payload "[$(suite $CI COMPLETED $T0 SUCCESS SUCCESS)]")"
 check "no commit at all is moved" 0 "moved" bash -c '. "$1"; ready_ci_grade h1 <<<"$2"' _ "$ROOT/lib/ready-ci.sh" \
   '{"data":{"repository":{"pullRequest":{"commits":{"nodes":[]}}}}}'
+# Round 3: triggers in every form, the bounds, events and other apps.
+ev() { jq -c --arg e "$1" '.workflowRun.event = $e'; }   # set a suite's event
+base_of() { printf '[%s]' "$(wf_entry "$CI" "$1")"; }    # one-file default branch
+for form in \
+  $'on: {pull_request: {types: [opened]}, push: {branches: [main]}}' \
+  $'on: ["pull_request", "push"]' \
+  $'on:\n  \'pull_request\':\n    types: [opened]' \
+  $'"on":\n  - pull_request' \
+  $'on: pull_request_target' \
+  $'true:\n  pull_request:'; do
+  check "a trigger written as ${form//$'\n'/ } is covered" 0 "missing" \
+    grade "[]" "" 2026-12-10T10:00:00Z "$(base_of $'# category: test\n'"$form"$'\njobs: {}\n')"
+done
+check "a push-only workflow whose script names pull_request is not covered" 0 "none" \
+  grade "[]" "" 2026-12-10T10:00:00Z "$(base_of $'# category: test\non: push\njobs:\n  a:\n    steps:\n      - run: if [ "$E" = pull_request ]; then :; fi\n')"
+check "a commented-out trigger is not one" 0 "none" \
+  grade "[]" "" 2026-12-10T10:00:00Z "$(base_of $'# category: test\non:\n  # pull_request:\n  push:\n')"
+check "a build workflow on pull requests is not required to report" 0 "none" \
+  grade "[]" "" 2026-12-10T10:00:00Z "$(base_of $'# category: build\non:\n  pull_request:\n')"
+check "...nor a deploy one" 0 "none" \
+  grade "[]" "" 2026-12-10T10:00:00Z "$(base_of $'# category: deploy\non:\n  pull_request:\n')"
+check "...but its red still reddens" 0 "red" \
+  grade "[$(suite $CI COMPLETED $T0 FAILURE FAILURE)]" "" 2026-12-10T10:00:00Z "$(base_of $'# category: build\non:\n  pull_request:\n')"
+check "a workflow file the default branch could not serve holds" 0 "pending" \
+  grade "[$(suite $CI COMPLETED $T0 SUCCESS SUCCESS)]" "" 2026-12-10T10:00:00Z '[{"path":".github/workflows/ci.yml","object":{"text":null}}]'
+check "a suite cancelled with no runs is red" 0 "red" grade "[$(suite $CI COMPLETED $T0 CANCELLED)]"
+check "a suite timed out with no runs is red" 0 "red" grade "[$(suite $CI COMPLETED $T0 TIMED_OUT)]"
+check "another app's red from before the ready moment is still red" 0 "red" \
+  grade "[$(suite $CI COMPLETED $T0 SUCCESS SUCCESS),$(suite "" COMPLETED $OLD FAILURE FAILURE | jq -c '.app.slug = "circleci"')]"
+check "...while an Actions suite from before it does not count" 0 "missing" grade "[$(suite $CI COMPLETED $OLD FAILURE FAILURE)]"
+check "an Actions suite within a minute before the ready moment counts (clock skew)" 0 "green" \
+  grade "[$(suite $CI COMPLETED 2026-12-10T09:59:01Z SUCCESS SUCCESS)]"
+check "...but not one more than a minute before it" 0 "missing" grade "[$(suite $CI COMPLETED 2026-12-10T09:58:59Z SUCCESS SUCCESS)]"
+check "opened ready: the opening bounds the suites (none from before the PR)" 0 "missing" \
+  grade "[$(suite $CI COMPLETED 2026-12-10T07:00:00Z SUCCESS SUCCESS)]" "" ""
+check "...and a suite since the opening counts" 0 "green" grade "[$(suite $CI COMPLETED 2026-12-10T08:00:30Z SUCCESS SUCCESS)]" "" ""
+check "a push suite and a PR suite at one head: red from the older one still counts" 0 "red" \
+  grade "[$(suite $CI COMPLETED $T0 FAILURE FAILURE | ev pull_request),$(suite $CI COMPLETED 2026-12-10T10:05:00Z SUCCESS SUCCESS | ev push)]"
+check "...and the other order" 0 "red" \
+  grade "[$(suite $CI COMPLETED $T0 FAILURE FAILURE | ev push),$(suite $CI COMPLETED 2026-12-10T10:05:00Z SUCCESS SUCCESS | ev pull_request)]"
+check "within one event the newest suite is still the word" 0 "green" \
+  grade "[$(suite $CI COMPLETED $T0 FAILURE FAILURE | ev pull_request),$(suite $CI COMPLETED 2026-12-10T10:05:00Z SUCCESS SUCCESS | ev pull_request)]"
+check "an Actions suite the token cannot place (no workflow run) never satisfies CI" 0 "missing" \
+  grade "[$(suite $CI COMPLETED $T0 SUCCESS SUCCESS | jq -c '.workflowRun = null')]"
+check "a head the pull request no longer names is moved" 0 "moved" \
+  bash -c '. "$1"; ready_ci_grade h1 <<<"$2"' _ "$ROOT/lib/ready-ci.sh" \
+  "$(head_payload "[$(suite $CI COMPLETED $T0 SUCCESS SUCCESS)]" | jq -c '.data.repository.pullRequest.headRefOid = "h2"')"
+check "...(the head is the PR's headRefOid, not the last listed commit)" 0 "pending" \
+  bash -c '. "$1"; ready_ci_grade h1 <<<"$2"' _ "$ROOT/lib/ready-ci.sh" \
+  "$(head_payload "[$(suite $CI COMPLETED $T0 SUCCESS SUCCESS)]" | jq -c '.data.repository.pullRequest.commits.nodes[0].commit.oid = "h0"')"
+
 READY_EPOCH="$(date -u -d 2026-12-10T10:00:00Z +%s)"
 word() { ready_ci_word h1 "$1" <<<"$2"; }
 NOTRUN="$(head_payload "[$(suite $CI COMPLETED $T0 SUCCESS SKIPPED)]")"
@@ -429,6 +490,39 @@ check "...and after 15 minutes from the ready moment reads as no CI" 0 "noci" wo
 check "missing CI inside the grace is missing" 0 "missing" word "$((READY_EPOCH + 899))" "$MISSING"
 check "...and after it is missing-late, never no CI" 0 "missing-late" word "$((READY_EPOCH + 99999))" "$MISSING"
 check "all skipped never expires: CI exists and has not run" 0 "notrun" word "$((READY_EPOCH + 99999))" "$NOTRUN"
+# The way out of a covered workflow that never reports: a maintainer's ci:waived.
+waive() { # payload who at [label-present] → payload with a ci:waived event
+  jq -c --arg who "$2" --arg at "$3" --arg on "${4:-yes}" '.data.repository.pullRequest
+    |= (.waivers = {nodes: [{createdAt: $at, actor: {login: $who}, label: {name: "ci:waived"}}]}
+        | .labels = {nodes: (if $on == "yes" then [{name: "ci:waived"}] else [] end)})' <<<"$1"
+}
+wword() { READY_CI_MAINTAINERS="$1" ready_ci_word h1 "$2" <<<"$3"; }
+LATE=$((READY_EPOCH + 99999))
+check "a maintainer's ci:waived after the ready moment waives a missing workflow" 0 "waived" \
+  wword "maint-bot" "$LATE" "$(waive "$MISSING" maint-bot 2026-12-10T10:30:00Z)"
+check "...which both gates read as mergeable" 0 "" ready_ci_mergeable waived
+check "...even inside the grace" 0 "waived" \
+  wword "maint-bot" "$((READY_EPOCH + 10))" "$(waive "$MISSING" maint-bot 2026-12-10T10:00:05Z)"
+check "ci:waived from someone not the maintainer is ignored" 0 "missing-late" \
+  wword "maint-bot" "$LATE" "$(waive "$MISSING" builder-bot 2026-12-10T10:30:00Z)"
+check "ci:waived from before the ready moment has lapsed" 0 "missing-late" \
+  wword "maint-bot" "$LATE" "$(waive "$MISSING" maint-bot 2026-12-10T09:30:00Z)"
+check "ci:waived since removed is ignored" 0 "missing-late" \
+  wword "maint-bot" "$LATE" "$(waive "$MISSING" maint-bot 2026-12-10T10:30:00Z no)"
+check "with no maintainer named, nothing waives" 0 "missing-late" \
+  wword "" "$LATE" "$(waive "$MISSING" maint-bot 2026-12-10T10:30:00Z)"
+check "a waiver never greens red" 0 "red" \
+  wword "maint-bot" "$LATE" "$(waive "$(head_payload "[$(suite $CI COMPLETED $T0 FAILURE FAILURE)]")" maint-bot 2026-12-10T10:30:00Z)"
+check "...nor all-skipped" 0 "notrun" wword "maint-bot" "$LATE" "$(waive "$NOTRUN" maint-bot 2026-12-10T10:30:00Z)"
+check "...nor pending" 0 "pending" \
+  wword "maint-bot" "$LATE" "$(waive "$(head_payload "[$(suite $CI IN_PROGRESS $T0 - -)]")" maint-bot 2026-12-10T10:30:00Z)"
+printf 'maintainer=maint-bot other-1\nci=ready\n' >"$TMP/waivers.conf"
+wv() { printf '[%s]\n' "$(ready_ci_waivers "$1")"; }
+check "the waivers are the maintainer= logins" 0 "[maint-bot other-1]" wv "$TMP/waivers.conf"
+printf 'maintainer=maint-bot\nmaintainer=x\n' >"$TMP/waivers.conf"
+check "...and none when the line is doubled" 0 "[]" wv "$TMP/waivers.conf"
+printf 'maintainer=a;b\n' >"$TMP/waivers.conf"
+check "...or malformed" 0 "[]" wv "$TMP/waivers.conf"
 check "an unreadable ready moment never starts the clock" 0 "pending" word "$((READY_EPOCH + 9999))" \
   "$(jq -c '.data.repository.pullRequest.timelineItems.nodes = [] | .data.repository.pullRequest.createdAt = null' <<<"$NONE")"
 check "...with no ready event, the pull request's opening starts it" 0 "noci" word "$((READY_EPOCH + 1))" \
@@ -452,9 +546,11 @@ check "ci=ready: green CI at the head is mergeable" 0 "state:needs-human MERGE" 
 check "...not run yet is held, and never pressed" 0 "state:addressing SKIP:state" reconcile gate_probe notrun ready
 check "...pending is held" 0 "state:addressing SKIP:state" reconcile gate_probe pending ready
 check "...no CI after the grace proceeds, as crew's engine does" 0 "state:needs-human MERGE" reconcile gate_probe noci ready
+check "...a missing workflow a maintainer waived proceeds" 0 "state:needs-human MERGE" reconcile gate_probe waived ready
 check "...red is held" 0 "state:addressing SKIP:state" reconcile gate_probe red ready
 check "...a moved head is held" 0 "state:addressing SKIP:state" reconcile gate_probe moved ready
 check "...an unread grade is held" 0 "state:addressing SKIP:state" reconcile gate_probe "" ready
+check "...a covered workflow missing past the grace is held" 0 "state:addressing SKIP:state" reconcile gate_probe missing-late ready
 press_probe() { # the auto-merge verdict handed state:needs-human directly
   # shellcheck disable=SC2317,SC2329
   is_fleet_login() { return 0; }
@@ -464,6 +560,7 @@ press_probe() { # the auto-merge verdict handed state:needs-human directly
 check "...and the press asks again, whatever the state said: pending" 0 "SKIP:ci-not-run" reconcile press_probe pending
 check "...red" 0 "SKIP:ci-not-run" reconcile press_probe red
 check "...no CI after the grace presses" 0 "MERGE" reconcile press_probe noci
+check "...a covered workflow missing past the grace does not" 0 "SKIP:ci-not-run" reconcile press_probe missing-late
 check "...not run" 0 "SKIP:ci-not-run" reconcile press_probe notrun
 check "...green presses" 0 "MERGE" reconcile press_probe green
 check "ci=push reads as before" 0 "state:needs-human MERGE" reconcile gate_probe "" push

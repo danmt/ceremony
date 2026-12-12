@@ -1218,6 +1218,9 @@ reconcile_ready_ci() { # $1 = PR number; sets READY_CI, and may hold or redden C
         echo "::warning::labels: #$n: a pull_request workflow of the default branch has not reported at head ${HEAD_SHA:0:12} since ready (a dropped trigger, a paths or branches filter, or a run never created) — held" >&2
         log "#$n: ci=ready: a covered workflow has not reported at this head since ready — held"
         case "$CHECKS" in SUCCESS | NONE) CHECKS=PENDING ;; esac ;;
+      waived)
+        echo "::warning::labels: #$n: a covered workflow never reported at head ${HEAD_SHA:0:12}; a maintainer's ci:waived lets it proceed" >&2
+        log "#$n: ci=ready: a missing covered workflow is waived by a maintainer's ci:waived — proceeding" ;;
       *) case "$CHECKS" in SUCCESS | NONE) CHECKS=PENDING ;; esac ;;
     esac
   fi
@@ -2240,6 +2243,7 @@ main() {
   LABELS_CONF="${LABELS_CONF:-.github/labels.conf}"
   load_config "$LABELS_CONF"
   CI_MODE="$(conf_ci "$LABELS_CONF")"
+  READY_CI_MAINTAINERS="$(ready_ci_waivers "$LABELS_CONF")"
   NOW="$(date +%s)"
 
   # The caller asks for the bootstrap, and the event that woke the sweep is

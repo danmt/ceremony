@@ -98,18 +98,44 @@ if [ "$PR_STATE" = open ] && [ "$DRAFT" = false ] && [ "$HEAD_SHA" = "$approved"
     guarded_read ci_payload gh api graphql -f query="$READY_CI_QUERY" \
       -F owner="${repo%%/*}" -F name="${repo#*/}" -F number="$pr" ||
       nope "cannot read the check suites of #$pr: $(read_failure_reason "$READ_FAILURE_STDERR")"
-    word="$(ready_ci_word "$HEAD_SHA" "${NOW_EPOCH:-$(date +%s)}" <<<"$ci_payload")"
+    word="$(READY_CI_MAINTAINERS="${MAINTAINERS[*]-}" ready_ci_word "$HEAD_SHA" "${NOW_EPOCH:-$(date +%s)}" <<<"$ci_payload")"
+    [ "$word" != waived ] ||
+      echo "ceremony-merge-gate: warning: #$pr: a covered workflow never reported at $HEAD_SHA; a maintainer's ci:waived lets it through" >&2
     if ready_ci_mergeable "$word"; then CI_AT_HEAD=pass; else CI_AT_HEAD="ci=ready grades it $word"; fi
   else
+    # ci=push: the check rollup, read as lib/checks.sh reads it for the
+    # sweep, with the same rulings the suite grade applies (#645): a rollup
+    # whose graded entries all skipped ran nothing and refuses; a check
+    # waiting on approval holds; no checks at all waits READY_CI_GRACE_SECONDS
+    # from the pull request's last update, then passes with a warning.
     rollup=""
-    guarded_read rollup gh pr view "$pr" -R "$repo" --json statusCheckRollup ||
+    guarded_read rollup gh pr view "$pr" -R "$repo" --json statusCheckRollup,updatedAt ||
       nope "cannot read the checks of #$pr: $(read_failure_reason "$READ_FAILURE_STDERR")"
-    state="$(SELF_WORKFLOW="${SELF_WORKFLOW:-housekeeping}" SELF_GRADED="${SELF_GRADED-refs-not-closing release-label}" \
-      checks_state <<<"$rollup")"
+    self="${SELF_WORKFLOW:-housekeeping}" graded="${SELF_GRADED-refs-not-closing release-label}"
+    state="$(SELF_WORKFLOW="$self" SELF_GRADED="$graded" checks_state <<<"$rollup" 2>/dev/null)" ||
+      nope "the checks of #$pr read back unparseable"
+    outcomes="$(jq -r --arg self "$self" --arg graded "$graded" '
+      [ (.statusCheckRollup // [])[]
+        | select((.workflowName // "") != $self
+                 or ((.name // .context // "") as $n | $graded | split(" ") | index($n) != null))
+        | ((.conclusion // .state // "") | ascii_upcase) ] | unique | join(" ")' <<<"$rollup" 2>/dev/null)" ||
+      nope "the checks of #$pr read back unparseable"
     case "$state" in
-      SUCCESS | NONE) CI_AT_HEAD=pass ;;
       UNREADABLE) nope "the checks of #$pr read back without a rollup" ;;
-      *) CI_AT_HEAD="its checks are $state" ;;
+      SUCCESS)
+        if [[ " $outcomes " == *" SUCCESS "* ]]; then CI_AT_HEAD=pass
+        else CI_AT_HEAD="every check at the head skipped: nothing ran"; fi ;;
+      NONE)
+        updated="$(jq -r '.updatedAt // empty | fromdateiso8601' <<<"$rollup" 2>/dev/null || true)"
+        if [ -n "$updated" ] && [ $(( ${NOW_EPOCH:-$(date +%s)} - updated )) -ge "$READY_CI_GRACE_SECONDS" ]; then
+          echo "ceremony-merge-gate: warning: #$pr has no checks at all at $HEAD_SHA; passing as no CI after ${READY_CI_GRACE_SECONDS}s" >&2
+          CI_AT_HEAD=pass
+        else
+          CI_AT_HEAD="no checks have reported yet (held ${READY_CI_GRACE_SECONDS}s from the pull request's last update)"
+        fi ;;
+      *)
+        if [[ " $outcomes " == *" ACTION_REQUIRED "* ]]; then CI_AT_HEAD="a check is waiting on approval"
+        else CI_AT_HEAD="its checks are $state"; fi ;;
     esac
   fi
 fi

@@ -1816,8 +1816,13 @@ it again at the head it answers for:
   engine allows them. Every sweep warns, once for the repository, that it
   runs `ci=ready` with no PR CI.
 
-Under `ci=push` the sweep's rollup reading is unchanged, and the merge
-gate grades the same rollup at the head (red or pending refuses).
+Under `ci=push` the sweep's rollup reading is unchanged. The merge gate
+grades the same rollup at the head with the rulings above: red or pending
+refuses, a check waiting on approval holds, a rollup whose graded checks
+all skipped refuses (nothing ran), and no checks at all waits 15 minutes
+from the pull request's last update, then passes with a warning. **This
+is a change for `ci=push` consumers**: the gate used to pass an
+all-skipped rollup, and no checks at all, at once.
 
 How the checks themselves read, and why the rollup is not enough:
 
@@ -1831,9 +1836,31 @@ How the checks themselves read, and why the rollup is not enough:
 - A red run or a round close leaves the head's results as they are and the
   pull request a draft. Marking it ready runs them again.
 
-A workflow that filters `paths:` starts no run on a ready moment that
-matches no path, exactly as a push did; if no workflow runs at all, the
-head reads as no CI after the grace and proceeds with the warning.
+A workflow that filters `paths:` or `branches:` starts no run on a ready
+moment that matches no filter, exactly as a push did. If no workflow runs
+at all, the head reads as no CI after the grace and proceeds with the
+warning. But if any other covered workflow does run, the filtered one is
+**missing**, and missing holds **permanently**: the grace only adds a
+warning, and no sweep, rerun or wait clears it. A person has to act. The
+way out is the `ci:waived` label (create it once in the repository),
+honoured only when a login on the `maintainer=` line of
+`.github/labels.conf` applied it after the pull request's newest ready
+moment. It waives a missing workflow and nothing
+else: red, pending and all-skipped still refuse. It lapses when the pull
+request is marked ready again, so a push (which returns it to draft) needs
+a fresh waiver. With no `maintainer=` line, nothing waives; then drop the
+filter, or make the workflow report on every pull request (a job that
+always runs and exits early when nothing it tests changed).
+
+**Which suites count.** Red from any Actions workflow since the ready
+moment reddens, whether or not the workflow is covered (only the
+housekeeping caller is never graded); the covered list decides only what
+must be present. Suites from other apps (CircleCI, Buildkite) are graded
+at the head regardless of when they were created: an app that does not
+rerun on ready keeps its word. The ready moment allows a minute of clock
+skew, and a pull request opened ready is bounded by its opening. When one
+workflow has both a push run and a pull request run at the head, red from
+either counts.
 
 **Rerun servicing.** A red run on a ready head returns the pull request to
 draft before any `rerun-owed` servicing. A rerun that then passes leaves a
@@ -2414,8 +2441,11 @@ order:
 6. CI at that head is mergeable now, graded by the command itself and not
    read from the label: under `ci=ready` the check-suite grade of
    [CI on ready](#ci-on-ready) (green, or no CI after the grace), under
-   `ci=push` the check rollup the sweep grades (passing, or no checks),
-   with the housekeeping caller's own runs dropped and its guards kept. A
+   `ci=push` the check rollup the sweep grades (passing with at least one
+   check that ran, or no checks 15 minutes after the pull request's last
+   update), with the housekeeping caller's own runs dropped and its guards
+   kept. A covered workflow that never reported passes only with a
+   maintainer's `ci:waived`. A
    rerun or a status that went red after the sweep labelled the PR refuses
    here.
 

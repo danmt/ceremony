@@ -68,14 +68,17 @@ READY_CI_QUERY='query($owner: String!, $name: String!, $number: Int!) {
       ... on Tree { entries { path object { ... on Blob { text } } } }
     }
     pullRequest(number: $number) {
-      createdAt
+      createdAt headRefOid
+      labels(first: 100) { nodes { name } }
+      waivers: timelineItems(last: 50, itemTypes: [LABELED_EVENT]) {
+        nodes { ... on LabeledEvent { createdAt actor { login } label { name } } } }
       timelineItems(last: 20, itemTypes: [READY_FOR_REVIEW_EVENT, REOPENED_EVENT]) {
         nodes { ... on ReadyForReviewEvent { createdAt } ... on ReopenedEvent { createdAt } } }
       commits(last: 1) { nodes { commit {
         oid
         checkSuites(last: 100) { totalCount nodes {
           status conclusion createdAt app { slug }
-          workflowRun { file { path } workflow { name resourcePath } }
+          workflowRun { event file { path } workflow { name resourcePath } }
           checkRuns(first: 100, filterBy: {checkType: LATEST}) { totalCount nodes { status conclusion } }
         } }
         status { contexts { state } }
@@ -84,7 +87,7 @@ READY_CI_QUERY='query($owner: String!, $name: String!, $number: Int!) {
   } }'
 
 ready_ci_grade() { # $1 = the head graded; payload on stdin → moved|red|pending|missing|notrun|green|none
-  jq -r --arg head "$1" '
+  jq -r --arg head "$1" --argjson skew "${READY_CI_SKEW_SECONDS:-60}" '
     def red_conclusion: . as $k | ["FAILURE", "STARTUP_FAILURE", "TIMED_OUT", "CANCELLED"] | index($k) != null;
     def hold_conclusion: . as $k | ["ACTION_REQUIRED", "STALE"] | index($k) != null;
     def pass_conclusion: . as $k | ["SUCCESS", "SKIPPED", "NEUTRAL"] | index($k) != null;
@@ -109,43 +112,81 @@ ready_ci_grade() { # $1 = the head graded; payload on stdin → moved|red|pendin
       | if $st == "PENDING" or $st == "EXPECTED" then "pending"
         elif $st == "SUCCESS" then "green"
         else "red" end;
+    def epoch: try (sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601) catch null;
     def first_line: (split("\n") | map(select(test("^\\s*$") | not)) | first // "");
-    def pr_trigger:
-      split("\n") | map(select(test("^\\s*#") | not))
-      | any(.[]; test("(^|[\\s\\[,])pull_request(\\s*:|\\s*$|\\s*[,\\]])"));
+    def category: first_line | (capture("^#\\s*category:\\s*(?<c>[a-z]+)\\s*$").c // "");
+    # The trigger names of the `on:` key: its inline value and the lines
+    # indented under it, comments dropped, every word kept. Block, list and
+    # flow forms, quoted or not, all reduce to the same words.
+    def triggers:
+      split("\n") | map(sub("\r$"; ""))
+      | (map(test("^(on|\"on\"|\u0027on\u0027|true)\\s*:")) | index(true)) as $i
+      | if $i == null then []
+        else .[$i:] as $rest
+             | ([$rest[1:][] | test("^[^\\s#]")] | index(true)) as $end
+             | ($rest[0:(if $end == null then ($rest | length) else $end + 1 end)])
+             | map(sub("(^|\\s)#.*$"; "") | sub("^(on|\"on\"|\u0027on\u0027|true)\\s*:"; ""))
+             | join(" ") | [splits("[^A-Za-z0-9_]+")] | map(select(. != ""))
+        end;
+    def pr_trigger: triggers | (index("pull_request") != null or index("pull_request_target") != null);
     .data.repository as $repo
-    | ($repo.pullRequest.commits.nodes[0].commit // {}) as $c
-    | if ($c.oid // "") != $head then "moved"
+    | ($repo.pullRequest // {}) as $pr
+    | ($pr.commits.nodes[0].commit // {}) as $c
+    | if ($pr.headRefOid // "") != $head then "moved"
+      elif ($c.oid // "") != $head then "pending"
       else
-        # The covered workflow files, from the default branch; null when unread.
-        (if ($repo.workflows.entries | type) == "array" then
-           [ $repo.workflows.entries[]
-             | select((.path // "") | test("\\.ya?ml$"))
-             | select((.object.text // "") | pr_trigger)
-             | select((.object.text // "") | first_line
-                      | test("^#\\s*category:\\s*(housekeeping|release|build|deploy)\\s*$") | not)
-             | .path ]
-         else null end) as $covered
-        | ([$repo.pullRequest.timelineItems.nodes[]?.createdAt // empty] | max // "") as $since
+        ($repo.workflows.entries | if type == "array" then [.[] | select((.path // "") | test("\\.ya?ml$"))] else null end) as $files
+        # Workflow files whose text was not read: unknown, which holds.
+        | ($files // [] | map(select((.object.text | type) != "string")) | length > 0) as $unread
+        | ($files // [] | map(select((.object.text | type) == "string") | {path, category: (.object.text | category), pr: (.object.text | pr_trigger)})) as $wfs
+        | ($wfs | map(select(.category == "housekeeping") | .path)) as $housekeeping
+        # Covered: must report. Release, build, deploy and housekeeping never are.
+        | (if $files == null then null else
+             $wfs | map(select(.pr and ((.category as $k | ["housekeeping", "release", "build", "deploy"] | index($k)) == null)) | .path)
+           end) as $covered
+        # The lower bound: the newest ready moment, or the opening, less a skew.
+        | (([$pr.timelineItems.nodes[]?.createdAt // empty] | max) // $pr.createdAt // null) as $since_iso
+        | (if $since_iso == null then null else (($since_iso | epoch) // null) end) as $since
         | ($c.checkSuites // {}) as $cs
         | [ $cs.nodes[]?
-            | select($since == "" or (.createdAt // "") >= $since)
             | (.workflowRun.file.path
                // (.workflowRun.workflow.resourcePath // "" | if . == "" then null
                    else ".github/workflows/" + (split("/") | last) end)) as $file
+            | ((.app.slug // "") == "github-actions") as $actions
             | select($file != null or (.checkRuns.totalCount // 0) > 0)
-            | select($file == null or ($covered // [] | index($file)) != null)
-            | {key: ($file // ("app:" + (.app.slug // "?"))), at: (.createdAt // ""), grade: suite_grade} ] as $suites
-        | ($suites | group_by(.key) | map(max_by([.at, (.grade | rank)]))) as $latest
+            | select($file == null or ($housekeeping | index($file)) == null)
+            # The ready-moment bound applies to Actions suites only.
+            | select(($actions | not) or ($since != null and ((.createdAt // "" | epoch) // 0) >= $since - $skew))
+            | {file: $file, actions: $actions, app: (.app.slug // "?"), event: (.workflowRun.event // ""),
+               at: (.createdAt // ""), grade: suite_grade} ] as $suites
+        # A workflow file: per event, its newest suite (a same-second tie
+        # takes the worse); red or pending in either event wins, else the
+        # newest word.
+        | ($suites | map(select(.file != null)) | group_by(.file)
+           | map({file: .[0].file,
+                  groups: (group_by(.event) | map(max_by([.at, (.grade | rank)])))}
+                 | .grade = ([.groups[].grade] as $g
+                   | if ($g | index("red")) != null then "red"
+                     elif ($g | index("pending")) != null then "pending"
+                     else (.groups | max_by([.at, (.grade | rank)]) | .grade) end))) as $byfile
+        | ($byfile | map(select(.file as $f | ($covered // []) | index($f) != null))) as $coveredfiles
+        | ($byfile | map(select(.file as $f | ($covered // []) | index($f) == null))) as $otherfiles
+        # Other apps: the newest suite per app is its word (red anywhere was taken above).
+        | ($suites | map(select(.file == null)) | group_by(.app) | map(max_by([.at, (.grade | rank)]))) as $apps
         | ([($c.status // {}).contexts[]? | status_grade]) as $statuses
-        | (($latest | map(.grade)) + $statuses) as $g
-        | ($latest | map(.key)) as $reported
+        | (($coveredfiles | map(.grade)) + ($apps | map(.grade)) + $statuses
+           + ($otherfiles | map(.grade) | map(select(. == "red" or . == "pending")))) as $g
+        | ($coveredfiles | map(.file)) as $reported
         | [($covered // [])[] | . as $p | select(($reported | index($p)) == null)] as $missing
-        | if ($g | index("red")) != null then "red"
-          elif $covered == null then "pending"
-          elif (($cs.totalCount // 0) > ($cs.nodes // [] | length)) then "pending"
+        | (($cs.totalCount // 0) > ($cs.nodes // [] | length)) as $truncated
+        # Red from any workflow file, covered or not, in either event, and
+        # from any other app suite at the head, is red.
+        | (($byfile | map(.grade) | index("red")) != null
+           or ($suites | map(select(.file == null and .grade == "red")) | length) > 0) as $anyred
+        | if $anyred or ($g | index("red")) != null then "red"
+          elif $covered == null or $unread or $since == null then "pending"
           elif ($g | index("pending")) != null then "pending"
-          elif ($missing | length) > 0 then "missing"
+          elif ($missing | length) > 0 then (if $truncated then "pending" else "missing" end)
           elif ($g | index("notrun")) != null then "notrun"
           elif ($g | index("green")) != null then "green"
           else "none" end
@@ -160,11 +201,55 @@ ready_ci_since() {
       | if . == null or . == "" then empty else fromdateiso8601 end' 2>/dev/null || true
 }
 
+# The way out of a covered workflow that never reports (a paths or branches
+# filter, a trigger the head's copy dropped): a maintainer labels the pull
+# request ci:waived after its newest ready moment. It waives a missing
+# workflow and nothing else — red, pending and all-skipped still refuse — and
+# it lapses with the ready moment: a push returns the pull request to draft,
+# and marking it ready asks again.
+READY_CI_WAIVER_LABEL="ci:waived"
+
+# ready_ci_waivers CONF → the maintainer= logins, one line; empty when none
+# or the line is unreadable (no waiver is the safe side).
+ready_ci_waivers() {
+  local line value="" seen=false login out=""
+  [ -f "$1" ] || return 0
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in
+      maintainer=*)
+        [ "$seen" = false ] || return 0
+        seen=true value="${line#maintainer=}" ;;
+    esac
+  done <"$1"
+  for login in $value; do
+    case "$login" in *[!A-Za-z0-9-]*) return 0 ;; esac
+    out+="$login "
+  done
+  printf '%s\n' "${out% }"
+}
+
+# ready_ci_waived MAINTAINERS — payload on stdin → rc 0 when the pull request
+# carries ci:waived and its newest application, by a maintainer, is no older
+# than the newest ready moment.
+ready_ci_waived() {
+  [ -n "$1" ] || return 1
+  jq -e --arg who "$1" --arg label "$READY_CI_WAIVER_LABEL" '
+    .data.repository.pullRequest as $pr
+    | ($who | split(" ") | map(select(. != ""))) as $maintainers
+    | (([$pr.timelineItems.nodes[]?.createdAt // empty] | max) // $pr.createdAt // "") as $since
+    | ([$pr.labels.nodes[]?.name] | index($label)) != null
+      and ([$pr.waivers.nodes[]? | select(.label.name == $label)] | max_by(.createdAt)) as $last
+      | $last != null and ($maintainers | index($last.actor.login // "")) != null
+        and ($last.createdAt // "") >= $since and $since != ""' >/dev/null 2>&1
+}
+
 # ready_ci_word HEAD NOW — payload on stdin → green|red|pending|notrun|missing|
 # missing-late|noci|moved. none becomes pending inside the grace and noci
 # after it; missing becomes missing-late after it (still a hold: the caller
 # warns). A ready moment that cannot be read never starts the grace's clock,
-# so it holds. An unreadable or unparseable payload is pending.
+# so it holds. An unreadable or unparseable payload is pending. A missing
+# workflow a maintainer waived (READY_CI_MAINTAINERS, ready_ci_waived) is
+# waived, which proceeds with a warning.
 ready_ci_word() {
   local payload grade since late=""
   payload="$(cat)"
@@ -178,6 +263,10 @@ ready_ci_word() {
   if [ -n "$since" ] && [ $(($2 - since)) -ge "$READY_CI_GRACE_SECONDS" ]; then
     late=yes
   fi
+  if [ "$grade" = missing ] && ready_ci_waived "${READY_CI_MAINTAINERS:-}" <<<"$payload"; then
+    echo waived
+    return 0
+  fi
   case "$grade:$late" in
     none:yes) echo noci ;;
     none:) echo pending ;;
@@ -187,4 +276,4 @@ ready_ci_word() {
 }
 
 # ready_ci_mergeable WORD — the one predicate both gates ask.
-ready_ci_mergeable() { [ "$1" = green ] || [ "$1" = noci ]; }
+ready_ci_mergeable() { [ "$1" = green ] || [ "$1" = noci ] || [ "$1" = waived ]; }
