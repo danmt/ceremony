@@ -278,9 +278,12 @@ check "...keeps its sweep to a hand dispatch" 0 "    if: github.event_name == 'w
   cat "$TMP/crew-stub.yml"
 red_set() { grep -o "fromJSON('\[[^]]*\]'), github.event.workflow_run.conclusion" "$1" | head -n 1 |
   sed "s/fromJSON('\[//; s/\]').*//; s/\"//g; s/,/ /g"; }
-check "the job overlay's red set is the script's" 0 "$RED_CONCLUSIONS" red_set "$TMP/job-overlay.yml"
-check "...and the driver=crew stub's" 0 "$RED_CONCLUSIONS" red_set "$TMP/crew-stub.yml"
-check "...and the dogfood's" 0 "$RED_CONCLUSIONS" red_set "$ROOT/.github/workflows/self-housekeeping.yml"
+# The reconciler probes above source this lib again, in subshells only.
+# shellcheck disable=SC2031
+RED_SET="$RED_CONCLUSIONS"
+check "the job overlay's red set is the script's" 0 "$RED_SET" red_set "$TMP/job-overlay.yml"
+check "...and the driver=crew stub's" 0 "$RED_SET" red_set "$TMP/crew-stub.yml"
+check "...and the dogfood's" 0 "$RED_SET" red_set "$ROOT/.github/workflows/self-housekeeping.yml"
 check "the job overlay grants pull-requests: write and a read, nothing more" 0 \
   "      contents: read        # labels.conf through the API — never the head
       pull-requests: write  # convertPullRequestToDraft" cat "$TMP/job-overlay.yml"
