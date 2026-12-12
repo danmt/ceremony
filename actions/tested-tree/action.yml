@@ -1,12 +1,24 @@
 name: Tested tree
 description: >-
-  No duplicate test CI after a merge (#645). On a pull_request run it records
-  the tree of the merge ref under test as an artifact named
-  `ceremony-tested-tree-<tree>`. On a push to the default branch it answers
-  `duplicate`: true only when this workflow's first line is `# category: test`
-  or `# category: guard` and the merged pull request's own successful run of
-  this workflow tested exactly the pushed tree. Every doubt answers false, so
-  CI runs. Checks out nothing.
+  No duplicate test CI after a merge (#645). Two uses. As a step in each tied
+  job, right after its checkout, with `record: true`: on a pull_request run it
+  records the tree that job actually checked out, when that is the merge ref's
+  tree, as an artifact named `ceremony-tested-tree-<tree>-<job>`. As the
+  `tested-tree` job: on a push to the default branch it answers `duplicate`,
+  true only when this workflow opted in (`# tested-tree: merge-ref`), its first
+  line is `# category: test` or `# category: guard`, no tied job reads the
+  event, a ref or a secret, and one successful run of the merged pull request
+  recorded exactly the pushed tree in every tied job. Every doubt answers
+  false, so CI runs. Checks out nothing.
+inputs:
+  record:
+    description: "`true` in a tied job after its checkout: record the tree that job checked out"
+    required: false
+    default: "false"
+  path:
+    description: The checkout to read the tree of, when `record` is true
+    required: false
+    default: "."
 outputs:
   duplicate:
     description: "`true` when the push would re-test a tree this workflow already passed; otherwise `false`"
@@ -16,13 +28,15 @@ runs:
   steps:
     # Neither step can fail the job: a bookkeeping fault must never stand
     # between a dependant and its tests. A fault leaves `duplicate` empty,
-    # which is not `true`, so CI runs.
+    # which is not `true`, so CI runs, and records nothing, so a merge re-runs.
     - id: decide
       name: the tree under test
       continue-on-error: true
       shell: bash
       env:
         GH_TOKEN: ${{ github.token }}
+        RECORD: ${{ inputs.record }}
+        RECORD_PATH: ${{ inputs.path }}
       run: bash "$GITHUB_ACTION_PATH/run.sh"
     - name: record the tested tree
       if: steps.decide.outputs.record != ''
