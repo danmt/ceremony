@@ -114,7 +114,9 @@ READY_CI_WAIVER_LABEL="ci:waived"
 # trigger's value; an alias, a block scalar or a multi-line or unbalanced
 # flow is unread, and unread types cover. Empty types are the default.
 ready_ci_workflow_facts() {
-  awk '
+  # Bytes, not characters: the byte-order mark is three bytes in any locale
+  # (gawk under a UTF-8 locale would read it as one character).
+  LC_ALL=C awk '
     function trim(s) { sub(/^[ \t]+/, "", s); sub(/[ \t\r]+$/, "", s); return s }
     function unq(s) {
       s = trim(s)
