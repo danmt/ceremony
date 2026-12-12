@@ -37,36 +37,86 @@ else
   set -u
 fi
 
-# tested_tree_scan — a workflow file on stdin → its opt-in and its tied jobs:
+# tested_tree_scan — a workflow file on stdin → its opt-in, the jobs a
+# duplicate push would skip, and why any of them might run differently on a
+# push. A best-effort lint over the YAML text, not a parser and not a
+# guarantee; it errs toward refusing the skip.
 #   opt-in                  the file carries `# tested-tree: merge-ref`
-#   tied <job>              a job whose text reads needs.tested-tree.outputs.duplicate
-#   taint <job> <why>       a tied job that may run differently on a push
+#   tied <job>              a job a duplicate push skips: one whose text reads
+#                           the tested-tree answer, or one that needs such a
+#                           job (it skips with it), transitively
+#   taint <job> <why>       a skipped job that may run differently on a push
+#   taint workflow <why>    workflow-level env or defaults that may
 tested_tree_scan() {
   awk '
-    function flush() {
-      if (job == "" || !tied) return
-      print "tied " job
-      if (why != "") print "taint " job " " why
+    function strip(l) { sub(/\r$/, "", l); if (l ~ /^[ \t]*#/) return ""; sub(/[ \t]+#.*$/, "", l); return l }
+    function indent(l) { match(l, /^[ \t]*/); return RLENGTH }
+    function unquote(k) { gsub(/^["\047]|["\047]$/, "", k); return k }
+    function why_of(code) {
+      if (code ~ /github\.event_name|github\[|toJSON\(github/) return "reads the event name or the whole context"
+      if (code ~ /github\.(ref|ref_name|ref_type|ref_protected|base_ref|head_ref)([^A-Za-z_]|$)/) return "reads a git ref of the event"
+      if (code ~ /github\.event\./ && code !~ /github\.event\.pull_request\.draft/) return "reads the event payload"
+      if (code ~ /\$\{?GITHUB_(EVENT_NAME|EVENT_PATH|REF|REF_NAME|REF_TYPE|REF_PROTECTED|HEAD_REF|BASE_REF)([^A-Za-z_]|$)/) return "reads the event from the environment"
+      if (code ~ /secrets\./ || code ~ /env\.[A-Za-z0-9_]*SECRET/) return "reads a secret"
+      if (code ~ /vars\./) return "reads a configuration variable"
+      return ""
     }
-    { line = $0; sub(/\r$/, "", line) }
-    line ~ /^#[ \t]*tested-tree:[ \t]*merge-ref[ \t]*$/ { print "opt-in" }
-    line ~ /^jobs:[ \t]*$/ { on = 1; next }
-    on && line ~ /^[^ \t#]/ { flush(); on = 0; job = ""; next }
-    on && line ~ /^  [A-Za-z0-9_-]+:[ \t]*$/ {
-      flush(); job = line; sub(/^  /, "", job); sub(/:.*$/, "", job); tied = 0; why = ""; next }
-    on && job != "" {
-      code = line; sub(/^[ \t]*#.*$/, "", code)
-      if (code ~ /needs\.tested-tree\.outputs\.duplicate/) tied = 1
-      if (why == "") {
-        if (code ~ /github\.event_name/) why = "reads github.event_name"
-        else if (code ~ /github\.(ref|ref_name|ref_type|base_ref|head_ref)([^A-Za-z_]|$)/) why = "reads a git ref of the event"
-        else if (code ~ /secrets\./) why = "reads a secret"
-        else if (code ~ /env\.[A-Za-z0-9_]*SECRET/) why = "reads a secret through env"
-        else if (code ~ /github\.event\./ && code !~ /github\.event\.pull_request\.draft/) why = "reads the event payload"
-        else if (code ~ /^    uses:/) why = "calls a reusable workflow"
+    { line = strip($0) }
+    line ~ /^#?[ \t]*$/ && $0 ~ /^#[ \t]*tested-tree:[ \t]*merge-ref[ \t]*\r?$/ { print "opt-in"; next }
+    line ~ /^[ \t]*$/ { next }
+    # Top level.
+    indent(line) == 0 {
+      top = line; sub(/:.*$/, "", top); top = unquote(top)
+      injobs = (top == "jobs"); inwf = (top == "env" || top == "defaults")
+      if (inwf) { rest = line; sub(/^[^:]*:/, "", rest); w = why_of(rest); if (w != "" && wfwhy == "") wfwhy = w }
+      jobindent = -1; job = ""
+      next
+    }
+    inwf { w = why_of(line); if (w != "" && wfwhy == "") wfwhy = w; next }
+    !injobs { next }
+    # Under jobs: the first key sets the job indent.
+    jobindent < 0 { jobindent = indent(line) }
+    indent(line) == jobindent {
+      job = line; sub(/^[ \t]*/, "", job); sub(/:.*$/, "", job); job = unquote(job)
+      order[++n] = job; keyindent = -1; sub_ = ""
+      next
+    }
+    job == "" { next }
+    {
+      ind = indent(line); body = line; sub(/^[ \t]*/, "", body)
+      if (keyindent < 0) keyindent = ind
+      if (ind == keyindent) {
+        sub_ = body; sub(/:.*$/, "", sub_)
+        rest = body; sub(/^[^:]*:[ \t]*/, "", rest)
+        if (sub_ == "needs") { needs[job] = needs[job] " " rest }
+        if (sub_ == "uses" && !(job in taint)) taint[job] = "calls a reusable workflow"
+        if ((sub_ == "strategy" || sub_ == "matrix") && !(job in taint)) taint[job] = "is a matrix job (its legs record one name)"
+        if (sub_ == "environment" && !(job in taint)) taint[job] = "runs in an environment (its secrets and variables)"
+      } else if (sub_ == "needs") {
+        needs[job] = needs[job] " " body
       }
+      if (sub_ == "concurrency") next
+      if (body ~ /needs\.tested-tree\.outputs\.duplicate|needs\[["\047]tested-tree["\047]\]/) gated[job] = 1
+      if (body ~ /^-?[ \t]*uses:[ \t]*\.\// && body !~ /actions\/tested-tree[ \t]*$/ && !(job in taint))
+        taint[job] = "uses a local action"
+      w = why_of(body); if (w != "" && !(job in taint)) taint[job] = w
     }
-    END { flush() }'
+    END {
+      for (i = 1; i <= n; i++) if (order[i] in gated) skip[order[i]] = 1
+      changed = 1
+      while (changed) {
+        changed = 0
+        for (i = 1; i <= n; i++) {
+          j = order[i]; if (j in skip) continue
+          list = needs[j]; gsub(/[][,"\047]/, " ", list)
+          k = split(list, parts, /[ \t]+/)
+          for (m = 1; m <= k; m++) if (parts[m] != "" && (parts[m] in skip)) { skip[j] = 1; changed = 1; break }
+        }
+      }
+      for (i = 1; i <= n; i++) if (order[i] in skip) print "tied " order[i]
+      for (i = 1; i <= n; i++) if ((order[i] in skip) && (order[i] in taint)) print "taint " order[i] " " taint[order[i]]
+      if (wfwhy != "") print "taint workflow " wfwhy
+    }'
 }
 
 # tested_tree_decide — facts in the environment:

@@ -75,16 +75,57 @@ check "the opt-in line and the tied jobs are read" 0 $'opt-in\ntied test' scan "
 check "a job that is not tied is not listed" 0 "opt-in" scan "$WF_HEAD$(printf '  lint:\n    steps: []\n')"
 check "the opt-in line must be its own line" 0 "" scan $'# category: test\n# tested-tree: merge-ref please\njobs:\n'
 for case in \
-  "github.event_name|      - if: github.event_name == 'push'\n        run: deploy" \
+  "the event name or the whole context|      - if: github.event_name == 'push'\n        run: deploy" \
   "a git ref of the event|      - if: github.ref == 'refs/heads/main'\n        run: upload" \
   "a git ref of the event|      - if: github.ref_name == 'main'\n        run: upload" \
+  "a git ref of the event|      - if: github.ref_protected\n        run: long" \
   "a secret|      - if: secrets.TOKEN != ''\n        run: e2e" \
-  "a secret through env|      - if: env.HAS_SECRET == 'true'\n        run: e2e" \
-  "the event payload|    strategy:\n      matrix:\n        os: \${{ github.event.inputs.os }}\n" ; do
+  "a secret|      - if: env.HAS_SECRET == 'true'\n        run: e2e" \
+  "the event payload|      - run: echo \${{ github.event.after }}" \
+  "the event name or the whole context|      - run: echo \${{ github['event_name'] }}" \
+  "the event name or the whole context|      - run: echo \${{ toJSON(github.event) }}" \
+  "the event from the environment|      - run: if [ \"\$GITHUB_EVENT_NAME\" = push ]; then make full; fi" \
+  "the event from the environment|      - run: test \"\${GITHUB_REF}\" = refs/heads/main \&\& make slow" \
+  "the event from the environment|      - run: jq .pull_request \"\$GITHUB_EVENT_PATH\"" \
+  "a configuration variable|      - run: make test FLAGS=\${{ vars.TEST_FLAGS }}" ; do
   why="${case%%|*}" body="${case#*|}"
-  check "a tied job that reads $why refuses the skip" 0 "taint test reads $why" \
+  check "a tied job that reads $why refuses the skip ($(printf '%b' "$body" | tail -n 1 | sed 's/^ *//' | cut -c1-40))" 0 "taint test reads $why" \
     scan "$WF_HEAD$(tied_job test "$(printf '%b' "$body")")"
 done
+check "a tied matrix job refuses the skip: its legs would cover each other" 0 "taint test is a matrix job" \
+  scan "$WF_HEAD$(tied_job test "$(printf '%s\n' '    strategy:' '      matrix:' '        os: [a, b]')")"
+check "a tied job in an environment refuses the skip" 0 "taint test runs in an environment" \
+  scan "$WF_HEAD$(tied_job test "$(printf '%s\n' "    environment: ci")")"
+check "a tied job that uses a local action refuses the skip" 0 "taint test uses a local action" \
+  scan "$WF_HEAD$(tied_job test "$(printf '%s\n' '      - uses: ./.github/actions/test-suite')")"
+check "...but the local record step is not one" 0 $'opt-in\ntied test' \
+  scan "$WF_HEAD$(tied_job test "$(printf '%s\n' '      - uses: ./actions/tested-tree' '        with:' '          record: "true"')")"
+check "workflow-level env that reads the event refuses the skip" 0 "taint workflow reads the event name or the whole context" \
+  scan "$(printf '%s\n' '# category: test' '# tested-tree: merge-ref' 'env:' '  MODE: ${{ github.event_name }}' 'jobs:')
+$(tied_job test)"
+check "...or a secret" 0 "taint workflow reads a secret" \
+  scan "$(printf '%s\n' '# category: test' '# tested-tree: merge-ref' 'env:' '  TOKEN: ${{ secrets.NPM }}' 'jobs:')
+$(tied_job test)"
+check "a workflow-level concurrency group may read the event: it changes nothing that runs" 0 $'opt-in\ntied test' \
+  scan "$(printf '%s\n' '# category: test' '# tested-tree: merge-ref' 'concurrency:' '  group: ci-${{ github.event_name }}' 'jobs:')
+$(tied_job test)"
+check "a job that needs a tied job skips with it, so it is tied too" 0 $'tied test\ntied e2e' \
+  scan "$WF_HEAD$(tied_job test)
+$(printf '%s\n' '  e2e:' '    needs: test' '    steps:' '      - run: make e2e')"
+check "...transitively, through a list" 0 $'tied test\ntied e2e\ntied report' \
+  scan "$WF_HEAD$(tied_job test)
+$(printf '%s\n' '  e2e:' '    needs: [lint, test]' '  report:' '    needs:' '      - e2e')"
+check "...and its own event reads taint the workflow" 0 "taint e2e reads the event name" \
+  scan "$WF_HEAD$(tied_job test)
+$(printf '%s\n' '  e2e:' '    needs: test' "    if: github.event_name == 'push'")"
+check "a job gated on needs['tested-tree'] is tied" 0 "tied test" \
+  scan "$(printf '%s\n' '# tested-tree: merge-ref' 'jobs:' '  test:' "    if: needs['tested-tree'].outputs.duplicate != 'true'")"
+check "jobs at a four-space indent are read" 0 "tied test" \
+  scan "$(printf '%s\n' '# tested-tree: merge-ref' 'jobs:' '    test:' "        if: needs.tested-tree.outputs.duplicate != 'true'" '        steps:' '          - run: echo ${{ github.event_name }}')"
+check "...and their taint too" 0 "taint test reads the event name" \
+  scan "$(printf '%s\n' '# tested-tree: merge-ref' 'jobs:' '    test:' "        if: needs.tested-tree.outputs.duplicate != 'true'" '        steps:' '          - run: echo ${{ github.event_name }}')"
+check "a quoted job key is read" 0 "tied test" \
+  scan "$(printf '%s\n' '# tested-tree: merge-ref' 'jobs:' '  "test":' "    if: needs.tested-tree.outputs.duplicate != 'true'")"
 check "a tied job that calls a reusable workflow refuses the skip" 0 "taint test calls a reusable workflow" \
   scan "$WF_HEAD$(printf '%s\n' '  test:' '    needs: tested-tree' "    if: \${{ !cancelled() && needs.tested-tree.outputs.duplicate != 'true' }}" '    uses: ./.github/workflows/e2e.yml')"
 check "the draft flag is the one event field a tied job may read" 0 $'opt-in\ntied test' \
@@ -185,6 +226,16 @@ tree push RECORD=true RECORD_PATH="$TMP/co" GH_TREE="$CO_TREE" >/dev/null
 check_absent "a push records nothing" 0 "record=" cat "$TMP/out"
 record GH_TREE="$CO_TREE" GITHUB_JOB='a b' >/dev/null
 check_absent "an odd job id records nothing" 0 "record=" cat "$TMP/out"
+record GH_TREE="$CO_TREE" RECORD_MATRIX='{"os":"a","node":20}' >/dev/null
+LEG_A="$(grep '^record=' "$TMP/out")"
+record GH_TREE="$CO_TREE" RECORD_MATRIX='{"node":20,"os":"a"}' >/dev/null
+check "a matrix leg's record names its values (key order aside)" 0 "$LEG_A" cat "$TMP/out"
+check "...beyond the job id" 0 "record=$CO_TREE-test-m" cat "$TMP/out"
+record GH_TREE="$CO_TREE" RECORD_MATRIX='{"os":"b","node":20}' >/dev/null
+check_absent "...so another leg cannot stand for it" 0 "$LEG_A" cat "$TMP/out"
+record GH_TREE="$CO_TREE" RECORD_MATRIX='null' >/dev/null
+check "a job with no matrix records under its id alone" 0 "record=$CO_TREE-test" cat "$TMP/out"
+check_absent "...with no leg suffix" 0 "record=$CO_TREE-test-m" cat "$TMP/out"
 
 # ---- the wiring: the guide's snippet and ceremony's own CI --------------------
 GUIDE="$ROOT/docs/CONSUMERS.md"
@@ -270,6 +321,14 @@ check "...and scans clean: opted in, one tied job, no taint" 0 "$(printf 'opt-in
   bash -c '. "$1"; tested_tree_scan <"$2"' _ "$ROOT/lib/tested-tree.sh" "$TMP/wiring.yml"
 check "ceremony's CI opts in, and every tied job records after its checkout" 0 "$(printf 'opt-in\ntied test\ntied self-guards\ntied action-exercise\ntied docs-sync-exercise')" \
   bash -c '. "$1"; tested_tree_scan <"$2"' _ "$ROOT/lib/tested-tree.sh" "$CI"
+check "...and three of them use ceremony's own local actions, so ceremony's CI does not skip yet" 0 \
+  "$(printf 'taint self-guards uses a local action\ntaint action-exercise uses a local action\ntaint docs-sync-exercise uses a local action')" \
+  bash -c '. "$1"; tested_tree_scan <"$2"' _ "$ROOT/lib/tested-tree.sh" "$CI"
+check "the docs-sync record step reads the checkout it tested (ceremony-src)" 0 "$(printf '%s\n' \
+  '      - uses: ./ceremony-src/actions/tested-tree' '        with:' '          record: "true"' '          path: ceremony-src')" cat "$CI"
+check "the tested-tree job answers no in a step of its own while the base has no action" 0 \
+  "if: steps.present.outputs.present == 'yes'" cat "$CI"
+check "...and its output falls back to that answer" 0 "duplicate: \${{ steps.tree.outputs.duplicate || steps.present.outputs.duplicate }}" cat "$CI"
 records_missing() { # $1 = workflow → each tied job with no record step
   awk '
     function flush() { if (job != "" && tied && !rec) print job }

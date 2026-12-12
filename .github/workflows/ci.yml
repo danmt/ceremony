@@ -29,7 +29,7 @@ jobs:
       actions: read         # the tested-tree artifacts and their runs
       pull-requests: read   # the merged pull request behind a push
     outputs:
-      duplicate: ${{ steps.tree.outputs.duplicate }}
+      duplicate: ${{ steps.tree.outputs.duplicate || steps.present.outputs.duplicate }}
     steps:
       # The base branch's copy of the answering action, never the pull
       # request's. (The record steps run the pull request's copy, as they run
@@ -38,7 +38,20 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.base.sha || github.sha }}
           path: ceremony-base
+      # Until the base carries the action (the pull request that adds it),
+      # answer no in a step of its own, so the check run is green, not red.
+      - id: present
+        env:
+          ACTION: ceremony-base/actions/tested-tree/action.yml
+        run: |
+          if [ -f "$ACTION" ]; then
+            echo "present=yes" >>"$GITHUB_OUTPUT"
+          else
+            echo "duplicate=false" >>"$GITHUB_OUTPUT"
+            echo "tested-tree: the base branch has no actions/tested-tree yet — duplicate=false"
+          fi
       - id: tree
+        if: steps.present.outputs.present == 'yes'
         uses: ./ceremony-base/actions/tested-tree
 
   test:
@@ -229,9 +242,10 @@ jobs:
         with:
           path: ceremony-src
       # The tree this job tested, recorded for the merge to compare (#645).
-      - uses: ./actions/tested-tree
+      - uses: ./ceremony-src/actions/tested-tree
         with:
           record: "true"
+          path: ceremony-src
       - name: Construct a fixture consumer at the workspace root
         # The pin ref is scratch — --source overrides the fetch, but the
         # pin line itself is still parsed and required (one pin governs

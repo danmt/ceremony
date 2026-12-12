@@ -42,10 +42,17 @@ if [ "${RECORD:-}" = true ]; then
   case "${GITHUB_JOB:-}" in
     "" | *[!A-Za-z0-9_-]*) say "this job's id is unread — nothing recorded"; exit 0 ;;
   esac
-  file="${RUNNER_TEMP:-/tmp}/ceremony-tested-tree-$GITHUB_JOB.txt"
-  printf 'tree %s\nmerge %s\njob %s\n' "$merge_tree" "$GITHUB_SHA" "$GITHUB_JOB" >"$file"
+  # A matrix leg names its values too (the caller passes toJSON(matrix)),
+  # so one leg's record can never stand for another's.
+  leg=""
+  case "${RECORD_MATRIX:-}" in
+    "" | null | "{}") ;;
+    *) leg="-m$(printf '%s' "$RECORD_MATRIX" | jq -cS . 2>/dev/null | sha256sum | cut -c1-16)" ;;
+  esac
+  file="${RUNNER_TEMP:-/tmp}/ceremony-tested-tree-$GITHUB_JOB$leg.txt"
+  printf 'tree %s\nmerge %s\njob %s\nmatrix %s\n' "$merge_tree" "$GITHUB_SHA" "$GITHUB_JOB" "${RECORD_MATRIX:-}" >"$file"
   {
-    echo "record=$merge_tree-$GITHUB_JOB"
+    echo "record=$merge_tree-$GITHUB_JOB$leg"
     echo "record-file=$file"
   } >>"$GITHUB_OUTPUT"
   say "recording tree $merge_tree for job $GITHUB_JOB; the run's own conclusion says whether it passed"

@@ -1905,15 +1905,22 @@ of these hold, and `false` on any doubt, so CI runs:
   (release, build and deploy workflows are never skipped, whatever they
   call), and it carries the line `# tested-tree: merge-ref`, which says
   its tied jobs test the merge ref;
-- no tied job reads the event, a ref of it or a secret (`github.event_name`,
-  `github.ref`, `github.base_ref`, `github.head_ref`, `github.event.*`
-  beyond the draft flag, `secrets.*`, an `env.*SECRET*`), and none calls a
-  reusable workflow: such a job may run differently on the push;
+- no job the push would skip (a tied job, or any job that needs one,
+  transitively) may run differently on the push. A best-effort lint over
+  the workflow's text, not a guarantee, refuses the skip when such a job,
+  or the workflow-level `env:` or `defaults:`, reads the event, a ref or a
+  secret: `github.event_name`, `github[...]`, `toJSON(github...)`,
+  `github.ref`, `ref_name`, `ref_type`, `ref_protected`, `base_ref`,
+  `head_ref`, `github.event.*` beyond the draft flag, `$GITHUB_EVENT_NAME`,
+  `$GITHUB_REF` and its kin, `$GITHUB_EVENT_PATH`, `secrets.*`,
+  `env.*SECRET*` or `vars.*`; or when it calls a reusable workflow or a
+  local action (`uses: ./…`, other than `tested-tree`), runs in an
+  `environment:`, or is a matrix job;
 - the pushed commit is a merged pull request's merge commit (a direct
   push runs);
 - one `pull_request` run of this same workflow on that pull request's head
-  concluded `success` and recorded the pushed tree **in every tied job**,
-  and none of those artifacts has expired.
+  concluded `success` and recorded the pushed tree **in every job the push
+  would skip**, and none of those artifacts has expired.
 
 A base that moved after the pull request's run gives a different tree,
 so CI runs; a pull request updated with its base before the merge makes
@@ -1926,7 +1933,12 @@ accepted as the merge's proof. That run is the pull request's own: it
 executed the pull request's code, from the pull request's own copy of the
 workflow, and its jobs' records of the trees they tested are
 self-reported. The skip therefore trusts that run's report of what it
-tested, a little more than the merge gate trusts its verdict. The binding
+tested, a little more than the merge gate trusts its verdict. Its limits:
+a pull request that edits its own workflow or the record step can make
+its run record a tree it never tested, and the scan reads the pushed
+commit's workflow text, which the pull request also wrote. What stands
+behind it is the review of that change and the merge gate on the pull
+request's head, not the artifact. The binding
 to the merged head, to this workflow's path and to each job is what keeps
 another pull request's run from vouching for this merge.
 
@@ -1979,13 +1991,19 @@ jobs:
 - **`!cancelled()` is load-bearing on a root job.** Without a status
   function a job is skipped when a job it needs fails, and the rollup
   reads a skipped check as passing. The action's steps never fail the
-  job, and `continue-on-error` keeps a failure that does happen (a lost
-  runner) out of the run's conclusion; with `!cancelled()` the root job
-  then runs on an empty answer, which is not `true`.
-- **Every tied job records.** The answer needs a record from every job
-  whose `if:` reads `needs.tested-tree.outputs.duplicate`, from one run;
-  a tied job without the record step means the workflow never skips. A
-  matrix job records once per job id, whichever leg uploads last.
+  job. A failure that does happen (a lost runner) still shows as a red
+  `tested-tree` check run, which ceremony's gates grade as red even with
+  `continue-on-error`: `continue-on-error` only keeps it from failing the
+  run. With `!cancelled()` the root job then runs on an empty answer,
+  which is not `true`.
+- **Every job the push would skip records.** That is every job whose text
+  reads `needs.tested-tree.outputs.duplicate` (or
+  `needs['tested-tree']`), and every job that needs one of them, however
+  deep. The answer needs a record from each, from one run; one without
+  the record step means the workflow never skips. A matrix job never
+  skips today. Give its record step `matrix: ${{ toJSON(matrix) }}`
+  anyway: each leg's record then names its values, so no leg's record can
+  stand for another's.
 - **No event- or secret-dependent steps in a tied job.** A step gated on
   the event, a ref or a secret, an event-dependent matrix, or a reusable
   workflow can do on the push what it never did on the pull request. The
