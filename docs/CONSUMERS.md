@@ -1602,7 +1602,11 @@ later and never move the pin back below `0.8.1` with it written.
 The rule covers every workflow whose first line is `# category: test` or
 `# category: guard` ([Workflow categories](#workflow-categories)) and that
 runs on pull requests. Release, build and deploy workflows keep their
-triggers. Each covered workflow takes three edits, shown on a minimal CI:
+triggers. Each covered workflow takes three edits, shown on a minimal CI.
+Its `types:` must name `ready_for_review`: a covered workflow that does not
+(the default types are `opened`, `synchronize` and `reopened`) starts no
+run on a ready moment, so the sweep counts its run at the head whenever it
+ran, as crew does, and warns once per sweep that it should:
 
 ```yaml
 # category: test
@@ -1807,22 +1811,49 @@ it again at the head it answers for:
   request, and after 15 minutes every sweep warns about it: a dropped
   trigger, a `paths:` or `branches:` filter, or a run never created.
   A `paths:`-filtered workflow that legitimately skipped is held too;
-  under-merging is the safe side, and the warning says why.
+  under-merging is the safe side, and the warning says why. Skipped or
+  neutral anywhere outranks it: then the word is not run.
 - Green needs every covered workflow to have passed, and nothing red.
-- A repository whose default branch has no covered workflow and whose
-  head reported nothing is held for a grace of 15 minutes from its newest
-  ready moment, then read as **no CI**, and the state derives as it would
-  without CI: `state:needs-human` and auto-merge are allowed, as crew's
-  engine allows them. Every sweep warns, once for the repository, that it
-  runs `ci=ready` with no PR CI.
+- A repository whose default branch has no covered workflow (or no
+  `.github/workflows` at all) and whose head reported nothing is held for
+  a grace of 15 minutes from its newest ready moment, then read as **no
+  CI**, and the state derives as it would without CI: `state:needs-human`
+  and auto-merge are allowed, as crew's engine allows them. Every sweep
+  warns, once for the repository, that it runs `ci=ready` with no PR CI.
+
+**What is covered.** A workflow file on the default branch is covered when
+its first line is not `# category: housekeeping`, `release`, `build` or
+`deploy`, and its `on:` names `pull_request`, or `pull_request_target` with
+types that run on a pull request's head (none given, or one of `reopened`,
+`synchronize`, `ready_for_review`). The `on:` key is read line by line, not
+by a YAML parser: the trigger names are the inline scalar, the items of an
+inline list, the keys of an inline map, and the keys or `- items` one
+level under a block `on:` (a column-0 list included). A branch, path or
+tag that happens to be named `pull_request` is not a trigger. An alias
+(`on: *x`) or a flow it cannot balance is unknown, and holds until the
+file is written plainly. A `pull_request_target` workflow that is not CI
+(a labeler, an auto-assigner) belongs in `# category: housekeeping`: that
+takes it out of the grade entirely, red and all. A labeler on `types:
+[opened]` alone is not covered anyway, since a ready moment never runs it.
 
 Under `ci=push` the sweep's rollup reading is unchanged. The merge gate
-grades the same rollup at the head with the rulings above: red or pending
-refuses, a check waiting on approval holds, a rollup whose graded checks
-all skipped refuses (nothing ran), and no checks at all waits 15 minutes
-from the pull request's last update, then passes with a warning. **This
-is a change for `ci=push` consumers**: the gate used to pass an
-all-skipped rollup, and no checks at all, at once.
+grades the same rollup at the head with the rulings above. Red or pending
+refuses, and a check waiting on approval holds. What ran is read from the
+newest entry per check, leaving out the housekeeping caller, its guards
+(`refs-not-closing`, `release-label`) and every workflow the default
+branch marks `# category: housekeeping`. A guard's green is a verdict
+about the pull request, not CI. If everything else that reported skipped,
+nothing ran, and the gate refuses. If nothing else reported at all, the
+gate waits 15 minutes from the head's arrival, then passes with a warning.
+The head's arrival is the newest of the opening, the head commit's date
+and a force-push to that head. GitHub dates no ordinary push, so the
+commit's date stands in for it; an author who dates a commit later only
+waits longer. **This is a change for `ci=push` consumers**: the gate used
+to pass an all-skipped rollup, and no checks at all, at once. Under
+`ci=push`, `ci:waived` (below) lifts only the all-skipped refusal: a
+workflow whose every job is conditioned off for this change. It never
+lifts red, pending, a check waiting on approval, or the wait for no checks
+at all.
 
 How the checks themselves read, and why the rollup is not enough:
 
@@ -1842,25 +1873,44 @@ at all, the head reads as no CI after the grace and proceeds with the
 warning. But if any other covered workflow does run, the filtered one is
 **missing**, and missing holds **permanently**: the grace only adds a
 warning, and no sweep, rerun or wait clears it. A person has to act. The
-way out is the `ci:waived` label (create it once in the repository),
-honoured only when a login on the `maintainer=` line of
-`.github/labels.conf` applied it after the pull request's newest ready
-moment. It waives a missing workflow and nothing
-else: red, pending and all-skipped still refuse. It lapses when the pull
-request is marked ready again, so a push (which returns it to draft) needs
-a fresh waiver. With no `maintainer=` line, nothing waives; then drop the
-filter, or make the workflow report on every pull request (a job that
-always runs and exits early when nothing it tests changed).
+way out is the `ci:waived` label (create it once in the repository).
+It is honoured only when all of these hold:
+- it is on the pull request now;
+- its newest application was by a user (never an App, so crew's App
+  cannot apply it) whose login is on the `maintainer=` line of
+  `.github/labels.conf`, compared without case;
+- that application is newer than the head's arrival, the newest ready
+  moment and the first check suite at the head;
+- every other covered workflow that reported is green, at least one of
+  them did, and nothing else is red, pending, skipped or neutral.
 
-**Which suites count.** Red from any Actions workflow since the ready
-moment reddens, whether or not the workflow is covered (only the
-housekeeping caller is never graded); the covered list decides only what
-must be present. Suites from other apps (CircleCI, Buildkite) are graded
-at the head regardless of when they were created: an app that does not
-rerun on ready keeps its word. The ready moment allows a minute of clock
-skew, and a pull request opened ready is bounded by its opening. When one
-workflow has both a push run and a pull request run at the head, red from
-either counts.
+It waives a missing workflow and nothing else. Nothing that ran at all is
+never waived. A new head or a new ready moment makes it lapse, so a push
+(which returns the pull request to draft) needs a fresh waiver. The sweep
+and the gate read the same `maintainer=` line, and both treat a doubled or
+malformed line as an error. With no `maintainer=` line, nothing waives;
+then drop the filter, or make the workflow report on every pull request (a
+job that always runs and exits early when nothing it tests changed).
+
+**Which suites count.** Red or pending from any Actions workflow since
+the ready moment reddens or holds, whether or not the workflow is
+covered. Only `# category: housekeeping` workflows are never graded. A
+`deploy` or `build` workflow that is red or pending therefore blocks the
+merge: rerun it, or, if it is not about the pull request, recategorise it
+`housekeeping`. The covered list decides only what must be present.
+Suites from other apps (CircleCI, Buildkite) are graded at the head
+regardless of when they were created: an app that does not rerun on ready
+keeps its word. The newest suite per app is that app's word. The ready
+moment allows a minute of clock skew, and a pull request opened ready is
+bounded by its opening. When one workflow has both a pull request run
+and a push run at the head, the newest pull request suite is the
+workflow's word. A push suite also speaks when it is at least as new,
+and then the worse of the two wins. So a green pull request rerun clears
+an older red push run, but a newer push run never clears a pull
+request's red. A cancelled suite is dropped when a suite of the same workflow
+file that was not cancelled is as new or newer: the cancel a concurrency
+group makes as the ready run starts, or a run cancelled under a newer run
+of the file. A cancel that is the newest of its file stays red.
 
 **Rerun servicing.** A red run on a ready head returns the pull request to
 draft before any `rerun-owed` servicing. A rerun that then passes leaves a
@@ -2440,12 +2490,14 @@ order:
    judged;
 6. CI at that head is mergeable now, graded by the command itself and not
    read from the label: under `ci=ready` the check-suite grade of
-   [CI on ready](#ci-on-ready) (green, or no CI after the grace), under
-   `ci=push` the check rollup the sweep grades (passing with at least one
-   check that ran, or no checks 15 minutes after the pull request's last
-   update), with the housekeeping caller's own runs dropped and its guards
-   kept. A covered workflow that never reported passes only with a
-   maintainer's `ci:waived`. A
+   [CI on ready](#ci-on-ready) (green, no CI after the grace, or a missing
+   workflow a maintainer's `ci:waived` lets through), under `ci=push` the
+   check rollup the sweep grades. Under `ci=push` it passes when at least
+   one check that is not housekeeping ran and passed, when everything
+   skipped and a maintainer's `ci:waived` came after the head, or when
+   there were no checks at all 15 minutes after the head arrived. The
+   command reads the default branch's workflows and the pull request's
+   label events for this. A
    rerun or a status that went red after the sweep labelled the PR refuses
    here.
 

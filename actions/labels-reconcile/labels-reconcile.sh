@@ -222,6 +222,20 @@ CI_MODE="${CI_MODE:-push}"
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../../lib/ready-ci.sh"
 READY_CI=""
 NOCI_WARNED=""  # the repository-level no-CI warning, once per sweep
+UNBOUNDED_WARNED=""  # the covered-without-ready_for_review warning, once per sweep
+READY_CI_MAINTAINERS="${READY_CI_MAINTAINERS:-}"
+
+# load_ready_ci_conf CONF → CI_MODE, and under ci=ready READY_CI_MAINTAINERS
+# (who may waive a missing workflow). A bad ci= or maintainer= line is an
+# error (rc 2), as it is in the merge gate: never a silent push, never a
+# silent no-waiver.
+load_ready_ci_conf() {
+  CI_MODE="$(conf_ci "$1")" || return 2
+  READY_CI_MAINTAINERS=""
+  if [ "$CI_MODE" = ready ]; then
+    READY_CI_MAINTAINERS="$(ready_ci_waivers "$1")" || return 2
+  fi
+}
 # The PR's GraphQL node id, set per PR by the sweep: the draft conversion's
 # one argument. Initialized for LABELS' reason — set -u in the fixtures.
 PR_NODE_ID=""
@@ -1195,7 +1209,15 @@ reconcile_ready_ci() { # $1 = PR number; sets READY_CI, and may hold or redden C
   if [ "$CI_MODE" = ready ] && [ "$DRAFT" != true ]; then
     if READY_CI_PAYLOAD="$(gh api graphql -f query="$READY_CI_QUERY" \
       -F owner="${REPO%%/*}" -F name="${REPO#*/}" -F number="$n" 2>/dev/null)"; then
-      READY_CI="$(ready_ci_word "$HEAD_SHA" "${NOW_EPOCH:-$(date +%s)}" <<<"$READY_CI_PAYLOAD")"
+      READY_CI="$(READY_CI_MAINTAINERS="$READY_CI_MAINTAINERS" ready_ci_word "$HEAD_SHA" "${NOW_EPOCH:-$(date +%s)}" <<<"$READY_CI_PAYLOAD")"
+      if [ -z "$UNBOUNDED_WARNED" ]; then
+        local unbounded
+        unbounded="$(ready_ci_unbounded <<<"$READY_CI_PAYLOAD" | tr '\n' ' ')"
+        if [ -n "${unbounded// /}" ]; then
+          echo "::warning::labels: $REPO runs ci=ready but ${unbounded% }: pull_request types do not name ready_for_review — a ready moment starts no run there, so its run at the head counts whenever it ran (add ready_for_review; see the guide's CI on ready)" >&2
+          UNBOUNDED_WARNED=yes
+        fi
+      fi
     else
       READY_CI=pending
       log "#$n: ci=ready: the head's check suites are unreadable — held as pending this pass"
@@ -2242,8 +2264,7 @@ main() {
   REPO="${REPO:?set REPO to owner/name}"
   LABELS_CONF="${LABELS_CONF:-.github/labels.conf}"
   load_config "$LABELS_CONF"
-  CI_MODE="$(conf_ci "$LABELS_CONF")"
-  READY_CI_MAINTAINERS="$(ready_ci_waivers "$LABELS_CONF")"
+  load_ready_ci_conf "$LABELS_CONF" || return 2
   NOW="$(date +%s)"
 
   # The caller asks for the bootstrap, and the event that woke the sweep is

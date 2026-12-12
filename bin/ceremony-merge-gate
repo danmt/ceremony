@@ -86,9 +86,8 @@ SENDER="$sender" APPROVED_SHA="$approved"
 # CI at the head the gate answers for, graded now (#645): the sweep's label
 # can be older than a rerun or a status that went red since, and no branch
 # protection stands behind the press. Under ci=ready, lib/ready-ci.sh's
-# suite grade (green, or no CI after the grace); under ci=push, the check
-# rollup lib/checks.sh grades for the sweep (SUCCESS or no checks), with the
-# housekeeping caller's own runs dropped and its guards kept. Read only for
+# suite grade (green, waived, or no CI after the grace); under ci=push, the
+# check rollup lib/checks.sh grades for the sweep, with the rulings below. Read only for
 # an open, non-draft pull request at the judged head; an unread grade is no
 # verdict.
 CI_AT_HEAD=""
@@ -104,38 +103,62 @@ if [ "$PR_STATE" = open ] && [ "$DRAFT" = false ] && [ "$HEAD_SHA" = "$approved"
     if ready_ci_mergeable "$word"; then CI_AT_HEAD=pass; else CI_AT_HEAD="ci=ready grades it $word"; fi
   else
     # ci=push: the check rollup, read as lib/checks.sh reads it for the
-    # sweep, with the same rulings the suite grade applies (#645): a rollup
-    # whose graded entries all skipped ran nothing and refuses; a check
-    # waiting on approval holds; no checks at all waits READY_CI_GRACE_SECONDS
-    # from the pull request's last update, then passes with a warning.
+    # sweep (red or pending refuses), with the rulings the suite grade
+    # applies (#645). What ran is read from the newest entry per check,
+    # leaving out the housekeeping caller, its guards and any workflow the
+    # default branch marks `# category: housekeeping`: a guard's green is a
+    # verdict about the pull request, not CI. Something ran and passed:
+    # mergeable. Everything that reported skipped: nothing ran, which
+    # refuses unless a maintainer's ci:waived, applied after the head
+    # arrived, says so. Nothing reported: wait READY_CI_GRACE_SECONDS from
+    # the head's arrival, then pass with a warning. A check waiting on
+    # approval holds.
     rollup=""
-    guarded_read rollup gh pr view "$pr" -R "$repo" --json statusCheckRollup,updatedAt ||
+    guarded_read rollup gh pr view "$pr" -R "$repo" --json statusCheckRollup ||
       nope "cannot read the checks of #$pr: $(read_failure_reason "$READ_FAILURE_STDERR")"
+    ci_payload=""
+    guarded_read ci_payload gh api graphql -f query="$READY_CI_QUERY" \
+      -F owner="${repo%%/*}" -F name="${repo#*/}" -F number="$pr" ||
+      nope "cannot read the head's arrival and labels of #$pr: $(read_failure_reason "$READ_FAILURE_STDERR")"
+    push_facts="$(READY_CI_MAINTAINERS="${MAINTAINERS[*]-}" ready_ci_push_facts "$HEAD_SHA" <<<"$ci_payload" 2>/dev/null)" ||
+      nope "the head's arrival and labels of #$pr read back unparseable"
     self="${SELF_WORKFLOW:-housekeeping}" graded="${SELF_GRADED-refs-not-closing release-label}"
     state="$(SELF_WORKFLOW="$self" SELF_GRADED="$graded" checks_state <<<"$rollup" 2>/dev/null)" ||
       nope "the checks of #$pr read back unparseable"
-    outcomes="$(jq -r --arg self "$self" --arg graded "$graded" '
-      [ (.statusCheckRollup // [])[]
-        | select((.workflowName // "") != $self
-                 or ((.name // .context // "") as $n | $graded | split(" ") | index($n) != null))
-        | ((.conclusion // .state // "") | ascii_upcase) ] | unique | join(" ")' <<<"$rollup" 2>/dev/null)" ||
+    outcomes="$(jq -r --arg self "$self" --arg graded "$graded" --argjson facts "$push_facts" '
+      ($graded | split(" ") | map(select(. != ""))) as $guards
+      | [ (.statusCheckRollup // [])[]
+          | {wf: (.workflowName // ""), name: (.name // .context // ""),
+             at: (.completedAt // .startedAt // .createdAt // ""),
+             word: ((.conclusion // .state // "") | ascii_upcase)}
+          | select(.wf != $self and (.name as $n | $guards | index($n)) == null
+                   and (.wf as $w | $facts.housekeeping | index($w)) == null) ]
+      | group_by([.wf, .name]) | map(max_by(.at) | .word) | unique | join(" ")' <<<"$rollup" 2>/dev/null)" ||
       nope "the checks of #$pr read back unparseable"
+    waived="$(jq -r '.waived' <<<"$push_facts")"
+    arrival="$(jq -r '.arrival // empty' <<<"$push_facts")"
     case "$state" in
       UNREADABLE) nope "the checks of #$pr read back without a rollup" ;;
-      SUCCESS)
-        if [[ " $outcomes " == *" SUCCESS "* ]]; then CI_AT_HEAD=pass
-        else CI_AT_HEAD="every check at the head skipped: nothing ran"; fi ;;
-      NONE)
-        updated="$(jq -r '.updatedAt // empty | fromdateiso8601' <<<"$rollup" 2>/dev/null || true)"
-        if [ -n "$updated" ] && [ $(( ${NOW_EPOCH:-$(date +%s)} - updated )) -ge "$READY_CI_GRACE_SECONDS" ]; then
+      SUCCESS | NONE)
+        if [[ " $outcomes " == *" SUCCESS "* ]]; then
+          CI_AT_HEAD=pass
+        elif [ -n "$outcomes" ] && [ "$waived" = true ]; then
+          echo "ceremony-merge-gate: warning: #$pr: every check at $HEAD_SHA skipped; a maintainer's ci:waived lets it through" >&2
+          CI_AT_HEAD=pass
+        elif [ -n "$outcomes" ]; then
+          CI_AT_HEAD="every check at the head skipped: nothing ran"
+        elif [ -n "$arrival" ] && [ $(( ${NOW_EPOCH:-$(date +%s)} - arrival )) -ge "$READY_CI_GRACE_SECONDS" ]; then
           echo "ceremony-merge-gate: warning: #$pr has no checks at all at $HEAD_SHA; passing as no CI after ${READY_CI_GRACE_SECONDS}s" >&2
           CI_AT_HEAD=pass
         else
-          CI_AT_HEAD="no checks have reported yet (held ${READY_CI_GRACE_SECONDS}s from the pull request's last update)"
+          CI_AT_HEAD="no checks have reported yet (held ${READY_CI_GRACE_SECONDS}s from the head's arrival)"
         fi ;;
       *)
-        if [[ " $outcomes " == *" ACTION_REQUIRED "* ]]; then CI_AT_HEAD="a check is waiting on approval"
-        else CI_AT_HEAD="its checks are $state"; fi ;;
+        if jq -e '[(.statusCheckRollup // [])[] | (.conclusion // "") | ascii_upcase] | index("ACTION_REQUIRED") != null' <<<"$rollup" >/dev/null 2>&1; then
+          CI_AT_HEAD="a check is waiting on approval"
+        else
+          CI_AT_HEAD="its checks are $state"
+        fi ;;
     esac
   fi
 fi

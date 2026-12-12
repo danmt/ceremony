@@ -70,12 +70,14 @@ READY_CI_QUERY='query($owner: String!, $name: String!, $number: Int!) {
     pullRequest(number: $number) {
       createdAt headRefOid
       labels(first: 100) { nodes { name } }
-      waivers: timelineItems(last: 50, itemTypes: [LABELED_EVENT]) {
-        nodes { ... on LabeledEvent { createdAt actor { login } label { name } } } }
+      waivers: timelineItems(last: 100, itemTypes: [LABELED_EVENT]) {
+        nodes { ... on LabeledEvent { createdAt actor { __typename login } label { name } } } }
+      pushes: timelineItems(last: 20, itemTypes: [HEAD_REF_FORCE_PUSHED_EVENT]) {
+        nodes { ... on HeadRefForcePushedEvent { createdAt afterCommit { oid } } } }
       timelineItems(last: 20, itemTypes: [READY_FOR_REVIEW_EVENT, REOPENED_EVENT]) {
         nodes { ... on ReadyForReviewEvent { createdAt } ... on ReopenedEvent { createdAt } } }
       commits(last: 1) { nodes { commit {
-        oid
+        oid committedDate
         checkSuites(last: 100) { totalCount nodes {
           status conclusion createdAt app { slug }
           workflowRun { event file { path } workflow { name resourcePath } }
@@ -86,8 +88,200 @@ READY_CI_QUERY='query($owner: String!, $name: String!, $number: Int!) {
     }
   } }'
 
-ready_ci_grade() { # $1 = the head graded; payload on stdin → moved|red|pending|missing|notrun|green|none
-  jq -r --arg head "$1" --argjson skew "${READY_CI_SKEW_SECONDS:-60}" '
+# The waiver: the way out of a covered workflow that never reports (a paths
+# or branches filter, a trigger the head's copy dropped). See ready_ci_grade.
+READY_CI_WAIVER_LABEL="ci:waived"
+
+# ready_ci_workflow_facts — one workflow file's text on stdin →
+# "<category>\037<cover>\037<name>\037<bounded>" (a unit separator, so an
+# empty field survives the read): its `# category:` (first
+# non-blank line), whether it runs on pull requests (yes | no | unknown), its
+# `name:`, and whether a pull-request trigger names ready_for_review in its
+# `types:` (yes | no), so a ready moment starts a run of it. Types it cannot
+# read (an inline map) count as naming it.
+# A line-oriented reading of the `on:` key, not a YAML parser: it takes the
+# trigger names only where YAML puts them — the inline scalar, the items of
+# an inline [list] or the keys of an inline {map}, or the keys and `- items`
+# one level under a block `on:` (a column-0 sequence included) — so a branch,
+# path or tag named pull_request is not a trigger. An alias (`on: *x`), a
+# block scalar or an unbalanced flow is unknown, which holds. A
+# pull_request_target trigger covers unless its `types:` name none of
+# reopened, synchronize or ready_for_review (a labeler on `opened` only never
+# runs on a ready moment); types it cannot read cover.
+ready_ci_workflow_facts() {
+  awk '
+    function trim(s) { sub(/^[ \t]+/, "", s); sub(/[ \t\r]+$/, "", s); return s }
+    function unq(s) {
+      s = trim(s)
+      if (s ~ /^".*"$/ || s ~ /^\047.*\047$/) s = substr(s, 2, length(s) - 2)
+      return s
+    }
+    function nocomment(l,    i, c, q, out) {
+      q = ""; out = ""
+      for (i = 1; i <= length(l); i++) {
+        c = substr(l, i, 1)
+        if (q == "") {
+          if (c == "\"" || c == "\047") q = c
+          else if (c == "#" && (i == 1 || substr(l, i - 1, 1) ~ /[ \t]/)) break
+        } else if (c == q) q = ""
+        out = out c
+      }
+      return out
+    }
+    function ind(l) { match(l, /^ */); return RLENGTH }
+    function add(t) { t = unq(t); if (t != "") trig[t] = 1 }
+    function flowitem(x, kind,    k, v) {
+      x = trim(x); if (x == "") return
+      if (kind == "{") {
+        k = x; sub(/[ \t]*:.*$/, "", k); add(k)
+        v = x; sub(/^[^:]*:[ \t]*/, "", v)
+        if (x ~ /:/ && trim(v) != "") unread[unq(k)] = 1
+      } else add(x)
+    }
+    function istype(k, t,    n, j, ts, list) {
+      list = types[k]; gsub(/[,"\047]/, " ", list); n = split(list, ts, /[ \t]+/)
+      for (j = 1; j <= n; j++) if (ts[j] == t) return 1
+      return 0
+    }
+    # Does trigger k run on a ready moment (bounded) / at all on a PR head?
+    function readies(k) { return unread[k] || (typesset[k] && istype(k, "ready_for_review")) }
+    function prtruns(k) {
+      if (unread[k] || !typesset[k]) return 1
+      return istype(k, "ready_for_review") || istype(k, "synchronize") || istype(k, "reopened")
+    }
+    function flow(v,    kind, cl, i, c, d, cur) {
+      v = trim(v); kind = substr(v, 1, 1); cl = (kind == "[") ? "]" : "}"
+      if (substr(v, length(v), 1) != cl) { unknown = 1; return }
+      v = substr(v, 2, length(v) - 2); d = 0; cur = ""
+      for (i = 1; i <= length(v); i++) {
+        c = substr(v, i, 1)
+        if (c == "[" || c == "{") d++
+        else if (c == "]" || c == "}") d--
+        if (c == "," && d == 0) { flowitem(cur, kind); cur = "" } else cur = cur c
+      }
+      if (d != 0) { unknown = 1; return }
+      flowitem(cur, kind)
+    }
+    { raw = $0; sub(/\r$/, "", raw) }
+    !catdone && raw !~ /^[ \t]*$/ {
+      catdone = 1
+      if (raw ~ /^#[ \t]*category:[ \t]*[a-z]+[ \t]*$/) { c = raw; sub(/^#[ \t]*category:[ \t]*/, "", c); category = trim(c) }
+    }
+    { line = nocomment(raw); sub(/[ \t]+$/, "", line) }
+    line ~ /^[ \t]*$/ { next }
+    ind(line) == 0 && line !~ /^-/ {
+      inon = 0
+      if (line ~ /^name[ \t]*:/ && name == "") { name = line; sub(/^name[ \t]*:[ \t]*/, "", name); name = unq(name) }
+      if (line ~ /^(on|"on"|\047on\047|true)[ \t]*:/) {
+        found = 1; v = line; sub(/^[^:]*:[ \t]*/, "", v); v = trim(v)
+        if (v ~ /^&[^ \t]+/) sub(/^&[^ \t]+[ \t]*/, "", v)
+        if (v == "") { inon = 1; child = -1; cur = ""; next }
+        if (v ~ /^[*|>]/) { unknown = 1; next }
+        if (v ~ /^[[{]/) flow(v); else add(v)
+      }
+      next
+    }
+    !inon { next }
+    {
+      i = ind(line); body = trim(line)
+      if (child < 0) child = i
+      if (i < child) { unknown = 1; next }
+      if (i == child) {
+        intypes = 0
+        if (body ~ /^-/) { x = body; sub(/^-[ \t]*/, "", x); if (x ~ /^[[{*]/) unknown = 1; else add(x); cur = ""; next }
+        k = body; sub(/[ \t]*:.*$/, "", k); k = unq(k); add(k); cur = k; typesind = ""
+        v = body; sub(/^[^:]*:[ \t]*/, "", v)
+        if (body ~ /:/ && v != "" && v !~ /^(\{\}|null|~)$/) unread[k] = 1
+        next
+      }
+      if ((cur != "pull_request" && cur != "pull_request_target") || unread[cur]) next
+      if (typesind == "" && body ~ /^types[ \t]*:/) {
+        typesind = i; typesset[cur] = 1; v = body; sub(/^types[ \t]*:[ \t]*/, "", v)
+        if (v ~ /^\[/) { gsub(/[][]/, " ", v); types[cur] = types[cur] " " v }
+        else if (v != "") types[cur] = types[cur] " " v
+        else intypes = 1
+        next
+      }
+      if (intypes && i > typesind && body ~ /^-/) { x = body; sub(/^-[ \t]*/, "", x); types[cur] = types[cur] " " x; next }
+      if (intypes && i <= typesind) intypes = 0
+    }
+    END {
+      cover = "no"; bounded = "no"
+      if ("pull_request" in trig) cover = "yes"
+      if (("pull_request_target" in trig) && prtruns("pull_request_target")) cover = "yes"
+      if ((("pull_request" in trig) && readies("pull_request")) ||
+          (("pull_request_target" in trig) && readies("pull_request_target"))) bounded = "yes"
+      if (unknown) cover = "unknown"
+      gsub(/\037/, " ", name)
+      printf "%s\037%s\037%s\037%s\n", category, cover, name, bounded
+    }'
+}
+
+# _ready_ci_files — payload on stdin → a JSON array of the default branch's
+# workflow files, {path, category, cover, name, bounded}; `[]` when the
+# default branch has no .github/workflows (GraphQL answers null for a path
+# that does not exist: no PR CI), `null` when the tree was not read. A file
+# whose text was not read has cover "unknown".
+_ready_ci_files() {
+  local listing path text facts out="" category cover name bounded
+  listing="$(jq -r '.data.repository | if has("workflows") and .workflows == null then "none"
+      else .workflows.entries
+      | if type != "array" then "null"
+        else .[] | select((.path // "") | test("\\.ya?ml$"))
+             | [.path, (if (.object.text | type) == "string" then (.object.text | @base64) else "-" end)] | @tsv end end')" ||
+    return 1
+  if [ "$listing" = null ]; then echo null; return 0; fi
+  if [ "$listing" = none ]; then echo '[]'; return 0; fi
+  while IFS=$'\t' read -r path text; do
+    [ -n "$path" ] || continue
+    if [ "$text" = - ]; then
+      category="" cover=unknown name="" bounded=yes
+    else
+      facts="$(printf '%s' "$text" | base64 -d | ready_ci_workflow_facts)" || return 1
+      IFS=$'\037' read -r category cover name bounded <<<"$facts"
+    fi
+    out+="$(jq -cn --arg p "$path" --arg c "$category" --arg v "${cover:-unknown}" --arg n "$name" \
+      --arg b "${bounded:-yes}" '{path: $p, category: $c, cover: $v, name: $n, bounded: ($b == "yes")}'),"
+  done <<<"$listing"
+  printf '[%s]\n' "${out%,}"
+}
+
+# jq definitions both readers share: dates, the head's arrival and the waiver.
+# shellcheck disable=SC2016 # jq, not shell
+READY_CI_JQ_DEFS='
+  def epoch: try (sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601) catch null;
+  # The newest ready moment, else the opening.
+  def ready_since($pr):
+    (([$pr.timelineItems.nodes[]?.createdAt // empty] | max) // $pr.createdAt // null)
+    | if . == null then null else epoch end;
+  # When the head arrived, as near as GitHub says: the newest of the
+  # opening, the head commit'"'"'s own date and a force-push to it. A push
+  # leaves no dated event, so the commit date stands in (an author can
+  # date it later, which only waits longer).
+  def arrival($pr; $head):
+    [ $pr.createdAt, ($pr.commits.nodes[0].commit.committedDate // empty),
+      ($pr.pushes.nodes[]? | select((.afterCommit.oid // "") == $head) | .createdAt) ]
+    | map(epoch) | map(select(. != null)) | max;
+  # The waiver: the label is on the pull request now, and its newest
+  # application was by a maintainer (a user, never an App), strictly after
+  # $after.
+  def waiver_applied($pr; $maintainers; $label; $after):
+    ($maintainers | ascii_downcase | split(" ") | map(select(. != ""))) as $m
+    | ([$pr.labels.nodes[]?.name] | any(. == $label)) as $carried
+    | ([$pr.waivers.nodes[]? | select((.label.name // "") == $label)] | sort_by(.createdAt) | last) as $last
+    | ($last.actor.login // "" | ascii_downcase) as $who
+    | if ($carried | not) or $last == null or $after == null then false
+      elif ($last.actor.__typename // "") != "User" then false
+      elif ([$m[] | select(. == $who)] | length) == 0 then false
+      else ((($last.createdAt // "") | epoch) // 0) > $after end;
+'
+
+ready_ci_grade() { # $1 = the head graded; payload on stdin → moved|red|pending|notrun|missing|waived|green|none
+  local payload files
+  payload="$(cat)"
+  files="$(_ready_ci_files <<<"$payload")" || return 1
+  jq -r --arg head "$1" --argjson skew "${READY_CI_SKEW_SECONDS:-60}" --argjson files "$files" \
+    --arg maintainers "${READY_CI_MAINTAINERS:-}" --arg wlabel "$READY_CI_WAIVER_LABEL" "$READY_CI_JQ_DEFS"'
     def red_conclusion: . as $k | ["FAILURE", "STARTUP_FAILURE", "TIMED_OUT", "CANCELLED"] | index($k) != null;
     def hold_conclusion: . as $k | ["ACTION_REQUIRED", "STALE"] | index($k) != null;
     def pass_conclusion: . as $k | ["SUCCESS", "SKIPPED", "NEUTRAL"] | index($k) != null;
@@ -107,46 +301,43 @@ ready_ci_grade() { # $1 = the head graded; payload on stdin → moved|red|pendin
         elif ($runs | index("green")) != null then "green"
         else "notrun" end;
     def rank: {"red": 4, "pending": 3, "notrun": 2, "green": 1}[.];
+    def worse($a; $b): if ($a | rank) >= ($b | rank) then $a else $b end;
+    def newest: if length == 0 then null else max_by([.ep, (.grade | rank)]) end;
     def status_grade:
       (.state // "") as $st
       | if $st == "PENDING" or $st == "EXPECTED" then "pending"
         elif $st == "SUCCESS" then "green"
         else "red" end;
-    def epoch: try (sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601) catch null;
-    def first_line: (split("\n") | map(select(test("^\\s*$") | not)) | first // "");
-    def category: first_line | (capture("^#\\s*category:\\s*(?<c>[a-z]+)\\s*$").c // "");
-    # The trigger names of the `on:` key: its inline value and the lines
-    # indented under it, comments dropped, every word kept. Block, list and
-    # flow forms, quoted or not, all reduce to the same words.
-    def triggers:
-      split("\n") | map(sub("\r$"; ""))
-      | (map(test("^(on|\"on\"|\u0027on\u0027|true)\\s*:")) | index(true)) as $i
-      | if $i == null then []
-        else .[$i:] as $rest
-             | ([$rest[1:][] | test("^[^\\s#]")] | index(true)) as $end
-             | ($rest[0:(if $end == null then ($rest | length) else $end + 1 end)])
-             | map(sub("(^|\\s)#.*$"; "") | sub("^(on|\"on\"|\u0027on\u0027|true)\\s*:"; ""))
-             | join(" ") | [splits("[^A-Za-z0-9_]+")] | map(select(. != ""))
-        end;
-    def pr_trigger: triggers | (index("pull_request") != null or index("pull_request_target") != null);
+    def pr_event: . == "pull_request" or . == "pull_request_target";
+    # One workflow file at the head: its newest pull-request suite is its
+    # word, and a non-PR suite (a push) speaks too only when it is at least
+    # as new, the worse of the two winning. So a green PR rerun clears an
+    # older red push suite, and a newer push suite never clears a PR red.
+    def file_grade:
+      (map(select(.event | pr_event)) | newest) as $p
+      | (map(select(.event | pr_event | not)) | newest) as $o
+      | if $p == null then $o.grade
+        elif $o == null then $p.grade
+        elif $o.ep >= $p.ep then worse($o.grade; $p.grade)
+        else $p.grade end;
     .data.repository as $repo
     | ($repo.pullRequest // {}) as $pr
     | ($pr.commits.nodes[0].commit // {}) as $c
     | if ($pr.headRefOid // "") != $head then "moved"
       elif ($c.oid // "") != $head then "pending"
       else
-        ($repo.workflows.entries | if type == "array" then [.[] | select((.path // "") | test("\\.ya?ml$"))] else null end) as $files
-        # Workflow files whose text was not read: unknown, which holds.
-        | ($files // [] | map(select((.object.text | type) != "string")) | length > 0) as $unread
-        | ($files // [] | map(select((.object.text | type) == "string") | {path, category: (.object.text | category), pr: (.object.text | pr_trigger)})) as $wfs
-        | ($wfs | map(select(.category == "housekeeping") | .path)) as $housekeeping
+        ($files | if . == null then false else any(.cover == "unknown") end) as $unknown
+        | ($files // [] | map(select(.category == "housekeeping") | .path)) as $housekeeping
         # Covered: must report. Release, build, deploy and housekeeping never are.
         | (if $files == null then null else
-             $wfs | map(select(.pr and ((.category as $k | ["housekeeping", "release", "build", "deploy"] | index($k)) == null)) | .path)
+             $files | map(select(.cover == "yes"
+               and ((.category as $k | ["housekeeping", "release", "build", "deploy"] | index($k)) == null)) | .path)
            end) as $covered
-        # The lower bound: the newest ready moment, or the opening, less a skew.
-        | (([$pr.timelineItems.nodes[]?.createdAt // empty] | max) // $pr.createdAt // null) as $since_iso
-        | (if $since_iso == null then null else (($since_iso | epoch) // null) end) as $since
+        | ready_since($pr) as $since
+        # A covered workflow that does not run on ready_for_review gets no run
+        # after the ready moment: its suites at this head count whenever
+        # they were created, as crew counts them.
+        | ($files // [] | map(select(.cover == "yes" and (.bounded | not)) | .path)) as $unbounded
         | ($c.checkSuites // {}) as $cs
         | [ $cs.nodes[]?
             | (.workflowRun.file.path
@@ -155,102 +346,113 @@ ready_ci_grade() { # $1 = the head graded; payload on stdin → moved|red|pendin
             | ((.app.slug // "") == "github-actions") as $actions
             | select($file != null or (.checkRuns.totalCount // 0) > 0)
             | select($file == null or ($housekeeping | index($file)) == null)
+            | ((.createdAt // "" | epoch) // 0) as $ep
             # The ready-moment bound applies to Actions suites only.
-            | select(($actions | not) or ($since != null and ((.createdAt // "" | epoch) // 0) >= $since - $skew))
-            | {file: $file, actions: $actions, app: (.app.slug // "?"), event: (.workflowRun.event // ""),
-               at: (.createdAt // ""), grade: suite_grade} ] as $suites
-        # A workflow file: per event, its newest suite (a same-second tie
-        # takes the worse); red or pending in either event wins, else the
-        # newest word.
+            | select(($actions | not) or ($file != null and ($unbounded | index($file)) != null)
+                     or ($since != null and $ep >= $since - $skew))
+            | {file: $file, app: (.app.slug // "?"), event: (.workflowRun.event // ""), ep: $ep, grade: suite_grade,
+               cancelled: ((.conclusion // "") == "CANCELLED")} ] as $suites
+        # A cancelled suite is superseded by a suite of the same file that
+        # was not cancelled and is as new or newer, as crew rules: the cancel
+        # a concurrency group makes when the ready run starts, or a PR run
+        # cancelled under a newer run of the file. Otherwise it stays red.
         | ($suites | map(select(.file != null)) | group_by(.file)
-           | map({file: .[0].file,
-                  groups: (group_by(.event) | map(max_by([.at, (.grade | rank)])))}
-                 | .grade = ([.groups[].grade] as $g
-                   | if ($g | index("red")) != null then "red"
-                     elif ($g | index("pending")) != null then "pending"
-                     else (.groups | max_by([.at, (.grade | rank)]) | .grade) end))) as $byfile
+           | map(. as $all
+                 | [$all[] | . as $s
+                    | select(($s.cancelled | not)
+                             or ([$all[] | select((.cancelled | not) and .ep >= $s.ep)] | length) == 0)]
+                 | {file: .[0].file, grade: file_grade})) as $byfile
         | ($byfile | map(select(.file as $f | ($covered // []) | index($f) != null))) as $coveredfiles
         | ($byfile | map(select(.file as $f | ($covered // []) | index($f) == null))) as $otherfiles
-        # Other apps: the newest suite per app is its word (red anywhere was taken above).
-        | ($suites | map(select(.file == null)) | group_by(.app) | map(max_by([.at, (.grade | rank)]))) as $apps
+        # Another app: its newest suite at the head is its word.
+        | ($suites | map(select(.file == null)) | group_by(.app) | map(newest | .grade)) as $apps
         | ([($c.status // {}).contexts[]? | status_grade]) as $statuses
-        | (($coveredfiles | map(.grade)) + ($apps | map(.grade)) + $statuses
+        # Every word but a missing workflow: covered files, apps, statuses,
+        # and red or pending from a workflow that is not covered.
+        | (($coveredfiles | map(.grade)) + $apps + $statuses
            + ($otherfiles | map(.grade) | map(select(. == "red" or . == "pending")))) as $g
-        | ($coveredfiles | map(.file)) as $reported
-        | [($covered // [])[] | . as $p | select(($reported | index($p)) == null)] as $missing
+        | [($covered // [])[] | . as $p | select(($coveredfiles | map(.file) | index($p)) == null)] as $missing
         | (($cs.totalCount // 0) > ($cs.nodes // [] | length)) as $truncated
-        # Red from any workflow file, covered or not, in either event, and
-        # from any other app suite at the head, is red.
-        | (($byfile | map(.grade) | index("red")) != null
-           or ($suites | map(select(.file == null and .grade == "red")) | length) > 0) as $anyred
-        | if $anyred or ($g | index("red")) != null then "red"
-          elif $covered == null or $unread or $since == null then "pending"
+        # A waiver counts only after the head arrived and was marked ready,
+        # and after the first suite at this head.
+        | ([ready_since($pr), arrival($pr; $head),
+            ([$cs.nodes[]? | .createdAt // empty | epoch] | map(select(. != null)) | min)]
+           | map(select(. != null)) | max) as $after
+        | if ($g | index("red")) != null then "red"
+          elif $covered == null or $unknown or $since == null then "pending"
           elif ($g | index("pending")) != null then "pending"
-          elif ($missing | length) > 0 then (if $truncated then "pending" else "missing" end)
           elif ($g | index("notrun")) != null then "notrun"
+          elif ($missing | length) > 0 then
+            if $truncated then "pending"
+            elif ($coveredfiles | any(.grade == "green"))
+                 and waiver_applied($pr; $maintainers; $wlabel; $after) then "waived"
+            else "missing" end
           elif ($g | index("green")) != null then "green"
           else "none" end
-      end'
+      end' <<<"$payload"
+}
+
+# ready_ci_unbounded — payload on stdin → the covered workflow files whose
+# pull-request trigger does not name ready_for_review, one per line. The
+# guide asks for it on every covered workflow; the sweep warns once.
+ready_ci_unbounded() {
+  local files
+  files="$(_ready_ci_files)" || return 0
+  jq -r '.[]? | select(.cover == "yes" and (.bounded | not)
+      and ((.category as $k | ["housekeeping", "release", "build", "deploy"] | index($k)) == null)) | .path' <<<"$files"
 }
 
 # ready_ci_since — payload on stdin → epoch of the newest ready moment, else
 # of the pull request's opening; nothing when neither reads.
 ready_ci_since() {
-  jq -r '.data.repository.pullRequest
-      | ([.timelineItems.nodes[]?.createdAt // empty] | max) // .createdAt // empty
-      | if . == null or . == "" then empty else fromdateiso8601 end' 2>/dev/null || true
+  jq -r "$READY_CI_JQ_DEFS"'.data.repository.pullRequest as $pr | ready_since($pr) // empty' 2>/dev/null || true
 }
 
-# The way out of a covered workflow that never reports (a paths or branches
-# filter, a trigger the head's copy dropped): a maintainer labels the pull
-# request ci:waived after its newest ready moment. It waives a missing
-# workflow and nothing else — red, pending and all-skipped still refuse — and
-# it lapses with the ready moment: a push returns the pull request to draft,
-# and marking it ready asks again.
-READY_CI_WAIVER_LABEL="ci:waived"
+# ready_ci_push_facts HEAD — payload on stdin → one JSON line for the merge
+# gate under ci=push: {arrival: the head's arrival (epoch or null), waived:
+# the waiver applied after it, housekeeping: the `name:`s of the default
+# branch's housekeeping workflows}.
+ready_ci_push_facts() {
+  local payload files
+  payload="$(cat)"
+  files="$(_ready_ci_files <<<"$payload")" || return 1
+  jq -c --arg head "$1" --argjson files "$files" --arg maintainers "${READY_CI_MAINTAINERS:-}" \
+    --arg wlabel "$READY_CI_WAIVER_LABEL" "$READY_CI_JQ_DEFS"'
+    (.data.repository.pullRequest // {}) as $pr
+    | arrival($pr; $head) as $arrival
+    | {arrival: $arrival,
+       waived: waiver_applied($pr; $maintainers; $wlabel; $arrival),
+       housekeeping: ($files // [] | map(select(.category == "housekeeping" and .name != "") | .name))}' <<<"$payload"
+}
 
-# ready_ci_waivers CONF → the maintainer= logins, one line; empty when none
-# or the line is unreadable (no waiver is the safe side).
+# ready_ci_waivers CONF → the maintainer= logins, one line; empty when there
+# is no line. A doubled line or a malformed login is an error (rc 2): the
+# sweep and the gate read the same line, and neither guesses.
 ready_ci_waivers() {
-  local line value="" seen=false login out=""
-  [ -f "$1" ] || return 0
+  local line value="" seen=false login
+  local -a row=()
+  [ -f "$1" ] || { echo "settings: missing config: $1" >&2; return 2; }
   while IFS= read -r line || [ -n "$line" ]; do
     case "$line" in
       maintainer=*)
-        [ "$seen" = false ] || return 0
+        [ "$seen" = false ] || { echo "settings: duplicate maintainer= line in $1" >&2; return 2; }
         seen=true value="${line#maintainer=}" ;;
     esac
   done <"$1"
-  for login in $value; do
-    case "$login" in *[!A-Za-z0-9-]*) return 0 ;; esac
-    out+="$login "
+  read -r -a row <<<"$value"
+  for login in ${row[@]+"${row[@]}"}; do
+    case "$login" in
+      *[!A-Za-z0-9-]*) echo "settings: malformed maintainer login '$login' in $1" >&2; return 2 ;;
+    esac
   done
-  printf '%s\n' "${out% }"
-}
-
-# ready_ci_waived MAINTAINERS — payload on stdin → rc 0 when the pull request
-# carries ci:waived and its newest application, by a maintainer, is no older
-# than the newest ready moment.
-ready_ci_waived() {
-  [ -n "$1" ] || return 1
-  jq -e --arg who "$1" --arg label "$READY_CI_WAIVER_LABEL" '
-    .data.repository.pullRequest as $pr
-    | ($who | split(" ") | map(select(. != ""))) as $maintainers
-    | (([$pr.timelineItems.nodes[]?.createdAt // empty] | max) // $pr.createdAt // "") as $since
-    | ([$pr.labels.nodes[]?.name] | any(. == $label)) as $carried
-    | ([$pr.waivers.nodes[]? | select(.label.name == $label)] | sort_by(.createdAt) | last) as $last
-    | $carried and $last != null and $since != ""
-      and ([$maintainers[] | select(. == ($last.actor.login // ""))] | length > 0)
-      and (($last.createdAt // "") >= $since)' >/dev/null 2>&1
+  printf '%s\n' "${row[*]-}"
 }
 
 # ready_ci_word HEAD NOW — payload on stdin → green|red|pending|notrun|missing|
-# missing-late|noci|moved. none becomes pending inside the grace and noci
-# after it; missing becomes missing-late after it (still a hold: the caller
-# warns). A ready moment that cannot be read never starts the grace's clock,
-# so it holds. An unreadable or unparseable payload is pending. A missing
-# workflow a maintainer waived (READY_CI_MAINTAINERS, ready_ci_waived) is
-# waived, which proceeds with a warning.
+# missing-late|waived|noci|moved. none becomes pending inside the grace and
+# noci after it; missing becomes missing-late after it (still a hold: the
+# caller warns). A ready moment that cannot be read never starts the grace's
+# clock, so it holds. An unreadable or unparseable payload is pending.
 ready_ci_word() {
   local payload grade since late=""
   payload="$(cat)"
@@ -263,10 +465,6 @@ ready_ci_word() {
   since="$(ready_ci_since <<<"$payload")"
   if [ -n "$since" ] && [ $(($2 - since)) -ge "$READY_CI_GRACE_SECONDS" ]; then
     late=yes
-  fi
-  if [ "$grade" = missing ] && ready_ci_waived "${READY_CI_MAINTAINERS:-}" <<<"$payload"; then
-    echo waived
-    return 0
   fi
   case "$grade:$late" in
     none:yes) echo noci ;;
