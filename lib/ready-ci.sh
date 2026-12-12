@@ -357,11 +357,14 @@ READY_CI_JQ_DEFS='
     | $at != null and $after != null and $at > $after;
 '
 
+# ready_ci_grade HEAD [MODE] — MODE ready (the default) bounds Actions suites
+# by the ready moment; push (the ci=push merge gate) counts every suite at the
+# head, and there ci:waived lifts notrun as well as missing.
 ready_ci_grade() { # $1 = the head graded; payload on stdin → moved|red|pending|notrun|missing|waived|green|none
   local payload files
   payload="$(cat)"
   files="$(_ready_ci_files <<<"$payload")" || return 1
-  jq -r --arg head "$1" --argjson skew "${READY_CI_SKEW_SECONDS:-60}" --argjson files "$files" \
+  jq -r --arg head "$1" --arg mode "${2:-ready}" --argjson skew "${READY_CI_SKEW_SECONDS:-60}" --argjson files "$files" \
     --arg maintainers "${READY_CI_MAINTAINERS:-}" --arg wlabel "$READY_CI_WAIVER_LABEL" "$READY_CI_JQ_DEFS"'
     def rank: {"red": 4, "pending": 3, "notrun": 2, "green": 1}[.];
     def worse($a; $b): if ($a | rank) >= ($b | rank) then $a else $b end;
@@ -396,6 +399,7 @@ ready_ci_grade() { # $1 = the head graded; payload on stdin → moved|red|pendin
              $files | map(select(.cover == "yes"
                and ((.category as $k | ["housekeeping", "release", "build", "deploy"] | index($k)) == null)) | .path)
            end) as $covered
+        | ($mode == "push") as $push
         | ready_since($pr) as $since
         # A covered workflow that does not run on ready_for_review gets no run
         # after the ready moment: its suites at this head count whenever
@@ -408,8 +412,9 @@ ready_ci_grade() { # $1 = the head graded; payload on stdin → moved|red|pendin
             | select($file != null or (.checkRuns.totalCount // 0) > 0)
             | select($file == null or ($housekeeping | index($file)) == null)
             | ((.createdAt // "" | epoch) // 0) as $ep
-            # The ready-moment bound applies to Actions suites only.
-            | select(($actions | not) or ($file != null and ($unbounded | index($file)) != null)
+            # The ready-moment bound applies to Actions suites only, and
+            # never under ci=push.
+            | select($push or ($actions | not) or ($file != null and ($unbounded | index($file)) != null)
                      or ($since != null and $ep >= $since - $skew))
             | {file: $file, app: (.app.slug // "?"), event: (.workflowRun.event // ""), ep: $ep, grade: suite_grade,
                cancelled: ((.conclusion // "") == "CANCELLED")}
@@ -437,15 +442,17 @@ ready_ci_grade() { # $1 = the head graded; payload on stdin → moved|red|pendin
            + ($otherfiles | map(.grade) | map(select(. == "red" or . == "pending")))) as $g
         | [($covered // [])[] | . as $p | select(($coveredfiles | map(.file) | index($p)) == null)] as $missing
         | (($cs.totalCount // 0) > ($cs.nodes // [] | length)) as $truncated
-        # A waiver counts only after the head arrived and was marked ready,
-        # and after the first suite at this head.
-        | ([ready_since($pr), arrival($pr; $head),
+        # A waiver counts only after the head arrived and was marked ready
+        # (under ci=ready), and after the first suite at this head.
+        | ([(if $push then null else ready_since($pr) end), arrival($pr; $head),
             ([$cs.nodes[]? | .createdAt // empty | epoch] | map(select(. != null)) | min)]
            | map(select(. != null)) | max) as $after
         | if ($g | index("red")) != null then "red"
-          elif $covered == null or $unknown or $since == null then "pending"
+          elif $covered == null or $unknown or ($since == null and ($push | not)) then "pending"
           elif ($g | index("pending")) != null then "pending"
-          elif ($g | index("notrun")) != null then "notrun"
+          elif ($g | index("notrun")) != null then
+            if $push and ($missing | length) == 0 and waiver_applied($pr; $maintainers; $wlabel; $after)
+            then "waived" else "notrun" end
           elif ($missing | length) > 0 then
             if $truncated then "pending"
             elif ($coveredfiles | any(.grade == "green"))
@@ -478,10 +485,6 @@ ready_ci_since() {
 #                 has (then no checks at all is never no CI); null when its
 #                 workflows were not read (only no .github/workflows at all
 #                 is 0)
-#   covered_reported  a covered workflow has a check suite at the head, in
-#                 any state, matched by its file path (the run's file, else
-#                 its workflow's resourcePath), never by `name:`
-#   covered_green a covered workflow's newest suite at the head is green
 #   wait_from     the newest of the head's arrival and the pull request's
 #                 updatedAt: the no-checks grace runs from it (updatedAt only
 #                 ever lengthens the wait)
@@ -499,15 +502,7 @@ ready_ci_push_facts() {
     | arrival($pr; $head) as $arrival
     | ($files // [] | map(select(.cover != "no"
          and ((.category as $k | ["housekeeping", "release", "build", "deploy"] | index($k)) == null)))) as $cov
-    | ($cov | map(.path)) as $paths
-    | ($pr.commits.nodes[0].commit // {}) as $c
-    | [ if ($c.oid // "") == $head then $c.checkSuites.nodes[]? else empty end
-        | suite_file as $f | select($f != null and ($paths | index($f)) != null)
-        | {f: $f, at: (.createdAt // ""), g: suite_grade} ]
-    | (group_by(.f) | map(max_by(.at) | .g)) as $cg
     | {covered: (if $files == null then null else ($cov | length) end),
-       covered_reported: ($cg | length > 0),
-       covered_green: ($cg | index("green") != null),
        arrival: $arrival,
        wait_from: ([$arrival, (($pr.updatedAt // "") | epoch)] | map(select(. != null)) | max),
        waiver_at: waiver_at($pr; $maintainers; $wlabel),

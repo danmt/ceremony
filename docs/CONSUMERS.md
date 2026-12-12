@@ -1843,47 +1843,54 @@ takes it out of the grade entirely, red and all. A labeler on `types:
 [opened]` alone is not covered anyway, since a ready moment never runs it.
 
 Under `ci=push` the sweep's rollup reading is unchanged. The merge gate
-grades the same rollup at the head with the rulings above. Red or pending
-refuses, and a check waiting on approval holds. What ran is read from the
-newest entry per check. It leaves out the housekeeping caller, guards
-included, and every workflow the default branch marks `# category:
-housekeeping`, matched by its `name:` or, when it has none, by its path. A
-guard's green is a verdict about the pull request, not CI; a check that
-merely shares a guard's name in another workflow is a run.
+reads the same rollup at the head first: red or pending refuses, and a
+check waiting on approval holds. The housekeeping caller's own runs are
+left out; its guards are graded.
 
 - If the default branch's workflows could not be read, what must report is
   unknown, and the gate holds. Only a default branch with no
   `.github/workflows` at all has nothing covered.
-- If the default branch has a covered pull-request workflow, at least one
-  of them must have a check suite at the head, in any state. Suites are
-  matched by workflow file path, as under `ci=ready` (the run's file, else
-  its workflow's `resourcePath`), never by `name:`, which a build workflow
-  may share. Otherwise the head is **missing** and the gate holds for as
-  long as that lasts, with no grace. One green check from elsewhere (a DCO
-  app, a push-only lint) is not CI, and neither passes the head: the green
-  must be a covered workflow's newest suite at the head. A covered
-  workflow that skipped every job beside a green from elsewhere is
-  all-skipped (below). A pull request
-  whose every covered workflow filtered it out by `paths:` (a docs-only
-  change under `paths-ignore`) therefore holds under `ci=push` too, until
-  a maintainer merges it by hand; `ci:waived` does not lift missing here.
-- If everything else that reported skipped, or no covered workflow is
-  green, nothing ran, and the gate refuses.
-- Only a repository with no covered workflow gets the grace: the gate
-  waits 15 minutes from the newest of the head's arrival and the pull
-  request's last update, then passes with a warning. The head's arrival is
-  the newest of the opening, the head commit's date and a force-push to
-  that head. GitHub dates no ordinary push and a commit's date can be old,
-  so the last update stands in for the push; it can only lengthen the
-  wait. Any edit, comment or label moves the last update, so activity on
-  the pull request restarts the 15 minutes.
+- If the default branch has a covered pull-request workflow, the gate
+  grades the head's check suites exactly as `ci=ready` does (above),
+  without the ready-moment bound: every suite at the head counts, matched
+  to its workflow by file path (the run's file, else its workflow's
+  `resourcePath`), never by `name:`. The newest suite per file is its word,
+  the worse on a same-second tie, with the same event-family and
+  `CANCELLED` rules. The worst word wins:
+  - **red** refuses, including a covered suite that failed to start and so
+    has no check run in the rollup;
+  - **pending** holds: queued, running, awaiting approval (a fork run), a
+    suite with no runs yet, or runs truncated from the read;
+  - **missing** (a covered workflow with no suite at the head) holds for as
+    long as it lasts, with no grace. One green check from elsewhere (a DCO
+    app, a push-only lint) is not CI. A docs-only change every covered
+    workflow filtered out by `paths:` therefore holds under `ci=push` too;
+  - **notrun** (every covered job skipped) refuses: nothing ran;
+  - **green** merges.
+- With no covered workflow, the rollup alone decides. What ran is read
+  from the newest entry per check, leaving out every workflow the default
+  branch marks `# category: housekeeping` (by `name:`, or by path when it
+  has none): a guard's green is a verdict about the pull request, not CI.
+  Something that ran and passed merges; everything skipped refuses. No
+  checks at all wait 15 minutes from the newest of the head's arrival and
+  the pull request's last update, then pass with a warning. The head's
+  arrival is the newest of the opening, the head commit's date and a
+  force-push to that head. GitHub dates no ordinary push and a commit's
+  date can be old, so the last update stands in for the push; it can only
+  lengthen the wait.
 
 **This is a change for `ci=push` consumers**: the gate used to pass an
 all-skipped rollup, and no checks at all, at once. Under `ci=push`,
-`ci:waived` (below) lifts only the all-skipped refusal: a workflow whose
-every job is conditioned off for this change. It counts only when applied
-after both the head's arrival and the earliest check at the head, so it
-never carries over to a later head. It never lifts red, pending, a check
+`ci:waived` (below), from a maintainer, lifts:
+
+- **notrun**, when no covered workflow is missing (with nothing covered:
+  an all-skipped rollup);
+- **missing**, under the `ci=ready` rules: at least one covered workflow
+  green and nothing red, pending or skipped.
+
+It counts only when applied after both the head's arrival and the earliest
+check suite (or, with nothing covered, the earliest check) at the head, so
+it never carries over to a later head. It never lifts red, pending, a check
 waiting on approval, or no checks at all.
 
 How the checks themselves read, and why the rollup is not enough:
@@ -2526,13 +2533,14 @@ order:
 6. CI at that head is mergeable now, graded by the command itself and not
    read from the label: under `ci=ready` the check-suite grade of
    [CI on ready](#ci-on-ready) (green, no CI after the grace, or a missing
-   workflow a maintainer's `ci:waived` lets through), under `ci=push` the
-   check rollup the sweep grades. Under `ci=push` it passes when at least
-   one check that is not housekeeping ran and passed, when everything
-   skipped and a maintainer's `ci:waived` came after the head and its
-   first check, or when a repository with no covered workflow had no
-   checks at all 15 minutes after the head arrived or the pull request
-   last changed. The
+   workflow a maintainer's `ci:waived` lets through). Under `ci=push`
+   the check rollup the sweep grades must not be red or pending; then,
+   with covered workflows, the same check-suite grade without the
+   ready-moment bound must be green, or all-skipped or missing lifted by
+   a maintainer's `ci:waived`. With nothing covered it passes when one
+   check that is not housekeeping ran and passed, when everything skipped
+   and was waived, or when there were no checks at all 15 minutes after
+   the head arrived or the pull request last changed. The
    command reads the default branch's workflows and the pull request's
    label events for this. A
    rerun or a status that went red after the sweep labelled the PR refuses

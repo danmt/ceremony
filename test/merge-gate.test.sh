@@ -99,17 +99,20 @@ printf '%s\n' "$*" >>"$GH_FIX/calls"
 case "$1 $2" in
   "api graphql")
     if [ -f "$GH_FIX/suites.err" ]; then cat "$GH_FIX/suites.err" >&2; exit 1; fi
-    # A ci=push fixture with no check suites at the head gets them from the
-    # rollup, as GitHub reports them: one suite per workflow, run from the
-    # file whose `name:` the rollup's workflowName is (a path when unnamed).
-    [ -f "$GH_FIX/suites.auto" ] || { cat "$GH_FIX/suites.json"; exit; }
+    # A ci=push fixture (suites.auto) with no check suites at the head gets
+    # them from the rollup, as GitHub reports them: one suite per workflow,
+    # run from the file whose `name:` the rollup's workflowName is (a path
+    # when unnamed). A fixture that gives its own suites keeps them.
+    if [ ! -f "$GH_FIX/suites.auto" ] ||
+       ! jq -e '(.data.repository.pullRequest.commits.nodes[0].commit.checkSuites.nodes // []) == []' "$GH_FIX/suites.json" >/dev/null; then
+      cat "$GH_FIX/suites.json"; exit
+    fi
     jq -c --slurpfile r "$GH_FIX/rollup.json" '
       (.data.repository.workflows.entries // []) as $wf
       | def file_of($w): if ($w | startswith(".github/")) then $w
           else ([$wf[] | select((.object.text // "") | test("(^|\n)name: " + $w + "\n")) | .path] | first)
                // (".github/workflows/" + ($w | ascii_downcase) + ".yml") end;
-      if (.data.repository.pullRequest.commits.nodes[0].commit.checkSuites.nodes // []) != [] then .
-      else .data.repository.pullRequest.commits.nodes[0].commit.checkSuites.nodes =
+      .data.repository.pullRequest.commits.nodes[0].commit.checkSuites.nodes =
         [ ($r[0].statusCheckRollup // []) | map(select((.workflowName // "") != "")) | group_by(.workflowName)[]
           | (map(.) | group_by(.name) | map(max_by(.startedAt))) as $runs
           | {status: (if any($runs[]; (.status // "COMPLETED") != "COMPLETED") then "IN_PROGRESS" else "COMPLETED" end),
@@ -117,7 +120,7 @@ case "$1 $2" in
              workflowRun: {event: "pull_request", file: {path: file_of($runs[0].workflowName)}},
              checkRuns: {totalCount: ($runs | length), nodes: [$runs[]
                | {status: (.status // "COMPLETED"), conclusion: (if (.conclusion // "") == "" then null else .conclusion end)}]}} ]
-      end' "$GH_FIX/suites.json" 2>/dev/null || cat "$GH_FIX/suites.json" ;;
+      ' "$GH_FIX/suites.json" ;;
   "pr view")
     if [ -f "$GH_FIX/rollup.err" ]; then cat "$GH_FIX/rollup.err" >&2; exit 1; fi
     cat "$GH_FIX/rollup.json" ;;
@@ -211,7 +214,7 @@ done
 push_facts '.data.repository.workflows = null'
 check "...but no .github/workflows at all is nothing covered: the grace, then a pass" 0 "merge" at 2026-12-12T10:00:00Z
 push_facts '.data.repository.workflows.entries = [{path: ".github/workflows/ci.yml", object: {text: null}}]'
-check "an unreadable workflow file with no checks holds (M1)" 1 "missing: no covered pull-request workflow" at 2026-12-12T10:00:00Z
+check "an unreadable workflow file with no checks holds (M1): what it covers is unknown" 1 "is pending" at 2026-12-12T10:00:00Z
 push_facts
 rollup '[{"context":"DCO","state":"SUCCESS","startedAt":"2026-12-10T10:00:00Z"},{"workflowName":"Lint","name":"lint","conclusion":"SUCCESS","startedAt":"2026-12-10T10:00:00Z"}]'
 check "one green non-CI check while every covered workflow is missing holds as missing (a paths-ignored docs PR)" 1 \
@@ -221,7 +224,7 @@ check "...and ci:waived does not lift missing under ci=push" 1 "missing: no cove
 push_facts
 rollup '[{"context":"DCO","state":"SUCCESS","startedAt":"2026-12-10T10:00:00Z"},{"workflowName":"CI","name":"test","conclusion":"SUCCESS","startedAt":"2026-12-10T10:00:00Z"}]'
 check "...a covered workflow that reported is enough" 0 "merge" at 2026-12-12T10:00:00Z
-push_facts '.data.repository.workflows.entries[2].object.text = "# category: test\non:\n  pull_request:\n"'
+push_facts '.data.repository.workflows.entries[3].object.text = "# category: test\non:\n  pull_request:\n"'
 rollup '[{"workflowName":".github/workflows/ci.yml","name":"test","conclusion":"SUCCESS","startedAt":"2026-12-10T10:00:00Z"}]'
 check "...or, unnamed, by its path" 0 "merge" at 2026-12-12T10:00:00Z
 push_facts
@@ -253,6 +256,87 @@ check "...and a suite with no file path matches by its workflow's resourcePath" 
 push_facts "$AT_HEAD" --arg p .github/workflows/ci.yml --arg k SKIPPED
 rollup '[{"context":"DCO","state":"SUCCESS","startedAt":"2026-12-10T10:00:00Z"},{"workflowName":"CI","name":"test","conclusion":"SKIPPED","startedAt":"2026-12-10T10:00:00Z"}]'
 check "...and a skipped covered suite there, beside a green DCO, refuses" 1 "nothing ran" at 2026-12-12T10:00:00Z
+
+# The covered suites at the head, given apart from the rollup (#645 round 8):
+# ci=push grades them as ci=ready does, without the ready-moment bound.
+# suite FILE CREATED STATUS CONCLUSION RUN [TOTAL] → one suite; RUN is a
+# check run's conclusion, RUN for one in progress, empty for none.
+suite() {
+  jq -cn --arg f "$1" --arg at "$2" --arg st "$3" --arg k "$4" --arg rk "$5" --argjson n "${6:-1}" '
+    {createdAt: $at, status: $st, conclusion: (if $k == "" then null else $k end), app: {slug: "github-actions"},
+     workflowRun: {event: "pull_request", file: {path: $f}},
+     checkRuns: {totalCount: (if $rk == "" then 0 else $n end), nodes: (if $rk == "" then [] else
+       [{status: (if $rk == "RUN" then "IN_PROGRESS" else "COMPLETED" end), conclusion: (if $rk == "RUN" then null else $rk end)}] end)}}'
+}
+# shellcheck disable=SC2016 # jq filters, not shell
+TWO='.data.repository.workflows.entries += [{path: ".github/workflows/e2e.yml", object: {text: "# category: test\nname: E2E\non:\n  pull_request:\n"}}]'
+# shellcheck disable=SC2016
+SUITES='.data.repository.pullRequest.commits.nodes[0].commit.checkSuites = {totalCount: ($s | length), nodes: $s}'
+suites() { # [jq filter] SUITE... → the fixture with these suites at the head and two covered workflows
+  local f="$TWO | $SUITES"
+  case "${1-}" in '|'*) f="$f $1"; shift ;; esac
+  push_facts "$f" --argjson s "[$(IFS=,; echo "$*")]" --arg at 2026-12-10T10:30:00Z --arg t User --arg who maint-bot
+}
+WAIVED="| $PUSH_WAIVED"
+CI=.github/workflows/ci.yml E2E=.github/workflows/e2e.yml T0=2026-12-10T10:00:00Z
+GCI="$(suite $CI $T0 COMPLETED SUCCESS SUCCESS)" GE2E="$(suite $E2E $T0 COMPLETED SUCCESS SUCCESS)"
+DCO='{"context":"DCO","state":"SUCCESS","startedAt":"2026-12-10T10:00:00Z"}'
+CIOK='{"workflowName":"CI","name":"test","conclusion":"SUCCESS","startedAt":"2026-12-10T10:00:00Z"}'
+rollup "[$CIOK,$DCO]"
+suites "$GCI" "$GE2E"
+check "ci=push suites: every covered workflow green merges" 0 "merge" at 2026-12-12T10:00:00Z
+suites "$GCI" "$(suite $E2E $T0 COMPLETED STARTUP_FAILURE '' 0)"
+check "a covered startup failure (no runs, so not in the rollup) beside a green one refuses (3a, H3)" 1 \
+  "a check suite at the head is red" at 2026-12-12T10:00:00Z
+rollup "[$DCO]"
+suites "$(suite $CI $T0 COMPLETED STARTUP_FAILURE '' 0)" "$GE2E"
+check "a covered startup failure beside a green DCO refuses (3b)" 1 "is red" at 2026-12-12T10:00:00Z
+suites "$WAIVED" "$(suite $CI $T0 COMPLETED STARTUP_FAILURE '' 0)" "$GE2E"
+check "...and ci:waived never lifts red (3b, H2)" 1 "is red" at 2026-12-12T10:00:00Z
+suites "$WAIVED" "$(suite $CI $T0 COMPLETED FAILURE '' 0)" "$GE2E"
+check "...a failed suite with no runs either (H2)" 1 "is red" at 2026-12-12T10:00:00Z
+suites "$WAIVED" "$(suite $CI $T0 COMPLETED ACTION_REQUIRED '' 0)" "$GE2E"
+check "a fork run awaiting approval (no runs) holds, waived or not (3c, H2)" 1 "is pending" at 2026-12-12T10:00:00Z
+rollup '[]'
+suites "$(suite $CI $T0 COMPLETED ACTION_REQUIRED '' 0)"
+check "...and with nothing in the rollup it is pending, never no CI after the grace (3d, H1)" 1 "is pending" at 2026-12-12T10:00:00Z
+suites "$WAIVED" "$(suite $CI $T0 QUEUED '' '' 0)" "$GE2E"
+check "a queued covered suite with no runs holds, and ci:waived does not lift pending (H1, H2)" 1 "is pending" at 2026-12-12T10:00:00Z
+suites "$GCI" "$(suite $E2E $T0 IN_PROGRESS '' RUN)"
+check "a covered suite running outside the rollup holds" 1 "is pending" at 2026-12-12T10:00:00Z
+suites "$GCI" "$(suite $E2E $T0 COMPLETED SUCCESS SUCCESS 2)"
+check "a covered suite whose runs were truncated holds" 1 "is pending" at 2026-12-12T10:00:00Z
+rollup "[$CIOK,$DCO]"
+suites "$GCI"
+check "a covered workflow with no suite at the head holds as missing" 1 "missing: no covered pull-request workflow" at 2026-12-12T10:00:00Z
+suites "$WAIVED" "$GCI"
+check "...which ci:waived lifts, as under ci=ready: one covered green, the rest green" 0 "merge" at 2026-12-12T10:00:00Z
+check "...with a warning" 0 "ci:waived lets it through" at 2026-12-12T10:00:00Z
+suites "$WAIVED" "$(suite $CI $T0 COMPLETED SKIPPED SKIPPED)"
+check "...but not with no covered green: skipped beside missing stays refused" 1 "nothing ran" at 2026-12-12T10:00:00Z
+suites "$WAIVED"' | .data.repository.pullRequest.waivers.nodes[0].createdAt = "2026-12-10T09:59:00Z"' "$GCI"
+check "...nor a waiver from before the head's first suite" 1 "missing: no covered" at 2026-12-12T10:00:00Z
+suites "$(suite $CI $T0 COMPLETED SKIPPED SKIPPED)" "$(suite $E2E $T0 COMPLETED NEUTRAL NEUTRAL)"
+check "every covered workflow skipped refuses: nothing ran" 1 "nothing ran" at 2026-12-12T10:00:00Z
+suites "$WAIVED" "$(suite $CI $T0 COMPLETED SKIPPED SKIPPED)" "$(suite $E2E $T0 COMPLETED NEUTRAL NEUTRAL)"
+check "...which ci:waived lifts" 0 "merge" at 2026-12-12T10:00:00Z
+# M2: the newest suite per file is its word, the worse on a same-second tie.
+suites "$(suite $CI 2026-12-10T09:00:00Z COMPLETED FAILURE FAILURE)" "$GCI" "$GE2E"
+check "the newest suite per file: a green rerun clears an older red" 0 "merge" at 2026-12-12T10:00:00Z
+suites "$GCI" "$(suite $CI 2026-12-10T10:05:00Z COMPLETED SKIPPED SKIPPED)" "$GE2E"
+check "...an older green under a newer skip is skipped" 1 "nothing ran" at 2026-12-12T10:00:00Z
+suites "$GCI" "$(suite $CI $T0 COMPLETED FAILURE FAILURE)" "$GE2E"
+check "...on a same-second tie the worse wins" 1 "is red" at 2026-12-12T10:00:00Z
+suites '| .data.repository.pullRequest.timelineItems.nodes = [{createdAt: "2026-12-10T11:00:00Z"}]
+  | .data.repository.workflows.entries |= map(if .path == ".github/workflows/ci.yml" or .path == ".github/workflows/e2e.yml"
+      then .object.text += "    types: [opened, synchronize, reopened, ready_for_review]\n" else . end)' "$GCI" "$GE2E"
+check "...and suites from before the ready moment count, on workflows ready bounds: no ready bound under ci=push" 0 "merge" \
+  at 2026-12-12T10:00:00Z
+# M6: the suites must be the head's.
+suites '| .data.repository.pullRequest.commits.nodes[0].commit.oid = "H0"' "$GCI" "$GE2E"
+check "suites of another commit than the head hold" 1 "is pending" at 2026-12-12T10:00:00Z
+suites '| .data.repository.pullRequest.headRefOid = "H2"' "$GCI" "$GE2E"
+check "a head that moved under the grade holds" 1 "the head moved" at 2026-12-12T10:00:00Z
 push_facts
 rollup '[]'
 
@@ -335,6 +419,7 @@ printf '{}' >"$TMP/fix/rollup.json"; rm -f "$TMP/fix/rollup.err"
 check "ci=push: a rollup that read back without its key is no verdict" 2 "read back without a rollup" \
   run_gate --repo o/r --pr 3 --sender maint-bot --head H1
 printf 'not json' >"$TMP/fix/rollup.json"
+push_facts "$AT_HEAD" --arg p .github/workflows/ci.yml --arg k SUCCESS
 check "ci=push: an unparseable rollup is no verdict (exit 2)" 2 "read back unparseable" \
   run_gate --repo o/r --pr 3 --sender maint-bot --head H1
 rollup '[]'

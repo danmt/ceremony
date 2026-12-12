@@ -102,25 +102,23 @@ if [ "$PR_STATE" = open ] && [ "$DRAFT" = false ] && [ "$HEAD_SHA" = "$approved"
       echo "ceremony-merge-gate: warning: #$pr: a covered workflow never reported at $HEAD_SHA; a maintainer's ci:waived lets it through" >&2
     if ready_ci_mergeable "$word"; then CI_AT_HEAD=pass; else CI_AT_HEAD="ci=ready grades it $word"; fi
   else
-    # ci=push: the check rollup, read as lib/checks.sh reads it for the
-    # sweep (red or pending refuses), with the rulings the suite grade
-    # applies (#645). What ran is read from the newest entry per check,
-    # leaving out the housekeeping caller (its guards included) and every
-    # workflow the default branch marks `# category: housekeeping`, matched
-    # by `name:` or, unnamed, by path: their green is a verdict about the
-    # pull request, not CI. Something ran and passed: mergeable. Everything
-    # that reported skipped: nothing ran, which refuses unless a
-    # maintainer's ci:waived came after both the head's arrival and the
-    # earliest check at the head. With a covered pull-request workflow on
-    # the default branch, at least one of them must have reported at the
-    # head (any state), or the head holds as missing for as long as that
-    # lasts, and the green that passes it must be a covered workflow's: one
-    # green check from elsewhere (a DCO app, a push-only lint) is not CI, so
-    # covered skips beside it are all-skipped. Workflows the default branch did not let us read hold too.
-    # Nothing reported and nothing covered: wait
+    # ci=push (#645). The check rollup, read as lib/checks.sh reads it for
+    # the sweep, vetoes first: red or pending refuses, a check waiting on
+    # approval holds, the housekeeping caller's own runs aside (its guards
+    # are graded). Then, when the default branch has covered pull-request
+    # workflows, the head's check suites are graded as ci=ready grades them,
+    # without the ready-moment bound: every suite at the head counts, the
+    # newest per workflow file, the worse on a tie. Red refuses; pending
+    # (queued, awaiting approval, no runs, truncated) holds; a covered
+    # workflow with no suite at the head holds as missing; all-skipped
+    # refuses; green merges. A maintainer's ci:waived lifts all-skipped, and
+    # missing under the ci=ready rules (one covered green, the rest green),
+    # never red or pending. Workflows the default branch did not let us read
+    # hold. With nothing covered, the rollup alone: something ran and
+    # passed merges; all-skipped refuses unless waived after both the head's
+    # arrival and the earliest check; no checks at all wait
     # READY_CI_GRACE_SECONDS from the head's arrival or the pull request's
-    # last update, whichever is newer, then pass with a warning. A check
-    # waiting on approval holds.
+    # last update, whichever is newer, then pass with a warning.
     rollup=""
     guarded_read rollup gh pr view "$pr" -R "$repo" --json statusCheckRollup ||
       nope "cannot read the checks of #$pr: $(read_failure_reason "$READ_FAILURE_STDERR")"
@@ -150,21 +148,27 @@ if [ "$PR_STATE" = open ] && [ "$DRAFT" = false ] && [ "$HEAD_SHA" = "$approved"
         else $at > .arrival and $at > ($first | tonumber) end' <<<"$push_facts")"
     wait_from="$(jq -r '.wait_from // empty' <<<"$push_facts")"
     covered="$(jq -r '.covered // "unread"' <<<"$push_facts")"
-    # Did a covered workflow report at the head (any state), and pass? Read
-    # from its check suites by workflow file path, as the ci=ready grade
-    # reads them: never by `name:`, which another file may share.
-    covered_reported="$(jq -r '.covered_reported // false' <<<"$push_facts")"
-    covered_green="$(jq -r '.covered_green // false' <<<"$push_facts")"
     case "$state" in
       UNREADABLE) nope "the checks of #$pr read back without a rollup" ;;
       SUCCESS | NONE)
         if [ "$covered" = unread ]; then
           CI_AT_HEAD="the default branch's workflows were not read, so what CI must report is unknown"
-        elif [ "$covered" -gt 0 ] && [ "$covered_reported" != true ]; then
-          CI_AT_HEAD="missing: no covered pull-request workflow of the default branch has reported at the head"
-        elif [ "$covered" -gt 0 ] && [ "$covered_green" = true ]; then
-          CI_AT_HEAD=pass
-        elif [ "$covered" -eq 0 ] && [[ " $outcomes " == *" SUCCESS "* ]]; then
+        elif [ "$covered" -gt 0 ]; then
+          word="$(READY_CI_MAINTAINERS="${MAINTAINERS[*]-}" ready_ci_grade "$HEAD_SHA" push <<<"$ci_payload" 2>/dev/null)" ||
+            nope "the check suites of #$pr read back unparseable"
+          case "$word" in
+            green) CI_AT_HEAD=pass ;;
+            waived)
+              echo "ceremony-merge-gate: warning: #$pr: CI at $HEAD_SHA skipped or a covered workflow never reported; a maintainer's ci:waived lets it through" >&2
+              CI_AT_HEAD=pass ;;
+            missing) CI_AT_HEAD="missing: no covered pull-request workflow of the default branch has reported at the head" ;;
+            notrun) CI_AT_HEAD="every check at the head skipped: nothing ran" ;;
+            red) CI_AT_HEAD="a check suite at the head is red" ;;
+            pending) CI_AT_HEAD="a check suite at the head is pending (queued, running, awaiting approval, with no runs, or unread)" ;;
+            moved) CI_AT_HEAD="the head moved while it was graded" ;;
+            *) CI_AT_HEAD="ci=push grades it ${word:-ungraded}" ;;
+          esac
+        elif [[ " $outcomes " == *" SUCCESS "* ]]; then
           CI_AT_HEAD=pass
         elif [ -n "$outcomes" ] && [ "$waived" = true ]; then
           echo "ceremony-merge-gate: warning: #$pr: every check at $HEAD_SHA skipped; a maintainer's ci:waived lets it through" >&2
