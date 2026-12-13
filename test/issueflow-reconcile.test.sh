@@ -78,9 +78,9 @@ check "reclaim marker is stable within a claim episode" 0 "claim-reclaimed-96399
 check "a later claim episode receives a new reclaim marker" 0 "claim-reclaimed-99999" \
   claim_reclaim_marker 99999
 check "offsite exempts the claim clock" 0 "EXEMPT" claim_clock_exempt <<<"offsite"
-check "parked exempts the claim clock" 0 "EXEMPT" claim_clock_exempt <<<"parked"
-check "parked beside ready still exempts" 0 "EXEMPT" claim_clock_exempt <<< $'ready\nparked'
-check "a label that only contains parked does not exempt" 0 "SWEEP" claim_clock_exempt <<<"unparked"
+check "set-aside exempts the claim clock" 0 "EXEMPT" claim_clock_exempt <<<"set-aside"
+check "set-aside beside ready still exempts" 0 "EXEMPT" claim_clock_exempt <<< $'ready\nset-aside'
+check "a label that only contains set-aside does not exempt" 0 "SWEEP" claim_clock_exempt <<<"not-set-aside"
 check "needs-ruling still exempts through the shared gate" 0 "EXEMPT" \
   claim_clock_exempt <<<"needs-ruling"
 check "both quiet flags still produce one exemption verdict" 0 "EXEMPT" \
@@ -1293,6 +1293,83 @@ check "an offsite claim with an open PR stays claimed" 1 "" \
 offsite_both="$(issue_probe 28 $'claimed\noffsite\nneeds-ruling')"
 check "offsite plus needs-ruling stays claimed" 1 "" \
   grep -q 'reclaimed' <<<"$offsite_both"
+
+# -- set-aside stops only the reclaim clock and keeps its own (#662) ---------
+set_aside_episode() { # $1 issue, $2 labeled timestamp
+  jq -n --arg at "$2" \
+    '[{"event":"labeled","label":{"name":"set-aside"},"actor":{"login":"engine"},"created_at":$at}]' \
+    >"$(tfix "$1")"
+}
+check "a claimed, assigned set-aside is reminded" 0 "REMIND" set_aside_decision claimed 1
+check "an unassigned claimed set-aside is a leftover" 0 "LEFTOVER" set_aside_decision claimed 0
+check "a set-aside off a claim is a leftover" 0 "LEFTOVER" set_aside_decision ready 1
+check "8 days since set aside reminds" 0 "NUDGE" \
+  set_aside_reminder_decision "$INOW" $((INOW - 8 * 86400)) ""
+check "6 days since set aside holds" 0 "KEEP" \
+  set_aside_reminder_decision "$INOW" $((INOW - 6 * 86400)) ""
+check "a reminder 6 days ago holds an old set-aside" 0 "KEEP" \
+  set_aside_reminder_decision "$INOW" $((INOW - 30 * 86400)) $((INOW - 6 * 86400))
+check "a reminder from before the current set-aside buys nothing" 0 "KEEP" \
+  set_aside_reminder_decision "$INOW" $((INOW - 2 * 86400)) $((INOW - 20 * 86400))
+
+set_aside_edits_before="$(wc -l <"$TMP/issue-edits")"
+set_aside_episode 6621 "$(iso_at $((INOW - 86400)))"
+set_aside="$(issue_probe 6621 $'claimed\nset-aside')"
+check "a 10-day-quiet set-aside claim is not reclaimed" 1 "" \
+  grep -q 'reclaimed' <<<"$set_aside"
+check "...and a day-old set-aside draws no reminder yet" 1 "" test -f "$TMP/posted-6621"
+
+set_aside_episode 6622 "$(iso_at $((INOW - 86400)))"
+set_aside_unassigned="$(issue_probe 6622 $'claimed\nset-aside' 0)"
+check "an unassigned set-aside claim is still flagged" 0 "" \
+  grep -q 'issueflow:claimed-unassigned' "$TMP/posted-6622"
+check "claimed-unassigned owns the only set-aside comment" 0 "1" \
+  grep -c -- '^----$' "$TMP/posted-6622"
+check "the suppressed leftover remains in the log" 0 "1" \
+  grep -cF 'set-aside leftover detected; comment suppressed by claimed-unassigned' \
+  <<<"$set_aside_unassigned"
+
+set_aside_episode 6623 "$(iso_at $((INOW - 8 * 86400)))"
+issue_probe 6623 $'claimed\nset-aside' >/dev/null
+check "an 8-day set-aside claim reminds its assignee" 0 "1" \
+  grep -cF '<!-- issueflow:set-aside-reminder -->' "$TMP/posted-6623"
+check "the reminder names the assignee" 0 "" grep -qF '@owner-bot' "$TMP/posted-6623"
+check "the reminder says the claim is still reserved" 0 "" \
+  grep -qF 'still reserved to you' "$TMP/posted-6623"
+issue_probe 6623 $'claimed\nset-aside' >/dev/null
+PROBE_NOW=$((INOW + 6 * 86400)) issue_probe 6623 $'claimed\nset-aside' >/dev/null
+check "a reminder posts at most once in 7 days" 0 "1" \
+  grep -cF '<!-- issueflow:set-aside-reminder -->' "$TMP/posted-6623"
+PROBE_NOW=$((INOW + 7 * 86400)) issue_probe 6623 $'claimed\nset-aside' >/dev/null
+check "a week after the last reminder it reminds again" 0 "2" \
+  grep -cF '<!-- issueflow:set-aside-reminder -->' "$TMP/posted-6623"
+
+set_aside_episode 6624 "$(iso_at $((INOW - 60)))"
+issue_probe 6624 $'ready\nset-aside' 0 >/dev/null
+issue_probe 6624 $'ready\nset-aside' 0 >/dev/null
+check "a set-aside off a claim is diagnosed once" 0 "1" \
+  grep -cF '<!-- issueflow:set-aside-leftover-' "$TMP/posted-6624"
+jq --arg at "$(iso_at $((INOW - 30)))" \
+  '. + [{"event":"labeled","label":{"name":"set-aside"},"actor":{"login":"engine"},"created_at":$at}]' \
+  "$(tfix 6624)" >"$(tfix 6624).tmp" && mv "$(tfix 6624).tmp" "$(tfix 6624)"
+issue_probe 6624 $'ready\nset-aside' 0 >/dev/null
+check "a re-set leftover is diagnosed again" 0 "2" \
+  grep -cF '<!-- issueflow:set-aside-leftover-' "$TMP/posted-6624"
+
+set_aside_episode 6625 "$(iso_at $((INOW - 60)))"
+issue_probe 6625 $'ready\nset-aside' 1 >/dev/null
+check "an assigned set-aside that is not claimed is a leftover too" 0 "1" \
+  grep -cF '<!-- issueflow:set-aside-leftover-' "$TMP/posted-6625"
+
+printf '[]\n' >"$(tfix 6626)"
+set_aside_blind="$(issue_probe 6626 $'ready\nset-aside' 0)"
+check "a set-aside with no visible labeled event posts nothing" 1 "" \
+  test -f "$TMP/posted-6626"
+check "...and says so in the log" 0 "1" \
+  grep -cF 'set-aside has no visible labeled event' <<<"$set_aside_blind"
+
+check "the set-aside probes perform no issue edits" 0 "$set_aside_edits_before" \
+  line_count "$TMP/issue-edits"
 
 # -- resolved offsite work nudges once and only from complete evidence -------
 jq -n --arg at "$(iso_at $((INOW - 3600)))" \

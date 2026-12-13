@@ -39,7 +39,10 @@ one **without asking anything**. One accountable role keeps builders from guessi
    When you direct a builder to hold a claim, say the claim is **parked**,
    name what it waits on, and set `attention` so the assignee's ack is visible
    on the board — the directive and the builder's doctrine
-   ([BUILDER.md](BUILDER.md#claiming)) must use one word.
+   ([BUILDER.md](BUILDER.md#claiming)) must use one word. That park is a
+   comment and still feeds the reclaim clock; it is not the `set-aside`
+   label, which only the fleet's engine sets or clears, on the operator's
+   order. Triage never sets or clears `set-aside`.
    Immediately before asserting label-borne state in prose — a hold, a
    claim, a queue state, whether in a comment, a body header, or a
    `needs-ruling` ask — re-read that issue's **label events**

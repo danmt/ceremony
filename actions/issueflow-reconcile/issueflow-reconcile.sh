@@ -324,14 +324,33 @@ claim_clock_exempt() { # labels on stdin -> EXEMPT | SWEEP
   labels="$(cat)"
   # Cross-repo work has no local closing PR by construction (#68), so its
   # deliberate silence must share the one claim-clock gate with rulings. A
-  # claim the operator parked is quiet by order, the same way (#662).
+  # claim the operator set aside is quiet by order, the same way, and its
+  # weekly reminder is the clock that watches it instead (#662).
   if grep -qxF offsite <<<"$labels" \
-    || grep -qxF parked <<<"$labels" \
+    || grep -qxF set-aside <<<"$labels" \
     || [ "$(ruling_stale_exempt <<<"$labels")" = EXEMPT ]; then
     echo EXEMPT
   else
     echo SWEEP
   fi
+}
+
+# A set-aside claim's own clock (#662): 7 days, the operator nudge's window.
+SET_ASIDE_REMIND_AFTER=$((7 * 24 * 3600))
+
+set_aside_decision() { # $1 queue state, $2 assignee count → REMIND | LEFTOVER
+  # The flag means "this claim is reserved to its assignee". Anywhere else it
+  # is a leftover the engine forgot to clear, and the machine only says so.
+  if [ "$1" = claimed ] && [ "$2" -gt 0 ]; then echo REMIND; else echo LEFTOVER; fi
+}
+
+set_aside_reminder_decision() { # $1 now, $2 labeled epoch, $3 newest reminder epoch ("" = none)
+  # → NUDGE | KEEP. The window runs from the later of the current `labeled`
+  # event and the last reminder, so a fresh set-aside is never nudged at
+  # once and a reminder from an earlier episode buys the new one nothing.
+  local since="$2"
+  if [ -n "$3" ] && [ "$3" -gt "$since" ]; then since="$3"; fi
+  if [ "$(($1 - since))" -ge "$SET_ASIDE_REMIND_AFTER" ]; then echo NUDGE; else echo KEEP; fi
 }
 
 claim_decision_at() { # $1 assignee count, $2 linked open PR, $3 last activity epoch
@@ -1792,6 +1811,11 @@ judges that prose; the link is the payload.
     log "#$n: operator work nudge (${operator_quiet_days}d quiet — operator owes the wake condition)"
   fi
 
+  if has_issue_label set-aside; then
+    [ -n "${assignees:-}" ] || assignees="$(jq '.assignees | length' <<<"$ISSUE_JSON")"
+    reconcile_set_aside "$n" "$concluded_queue_state" "$assignees" "$attention_suppression"
+  fi
+
   # The flag composes with every build queue state, but requires an assignee.
   # The claimed diagnostic takes precedence so one board bug draws one
   # comment (#232 D5); the shared helper still logs the suppression.
@@ -1827,6 +1851,49 @@ judges that prose; the link is the payload.
     # would date the item by the operator nudge and the board flags above.
     reconcile_ruling "$n" "$ruling_age" "$NOW" issue
   fi
+}
+
+reconcile_set_aside() { # $1 issue, $2 queue state, $3 assignees, $4 suppression
+  # Comment-only (#662): the fleet's engine owns the label, so the sweep never
+  # sets, clears or retargets it, and never touches the claim on its account.
+  local n="$1" verdict events labeled_at labeled_epoch reminders newest=""
+  local marker='<!-- issueflow:set-aside-reminder -->'
+  verdict="$(set_aside_decision "$2" "$3")"
+  if [ "$verdict" = LEFTOVER ] && [ -n "$4" ]; then
+    log "#$n: set-aside leftover detected; comment suppressed by $4 precedence"
+    return 0
+  fi
+  guarded_read events gh api --paginate "repos/$REPO/issues/$n/timeline" \
+    --jq '.[] | select(.event == "labeled" and .label.name == "set-aside") | .created_at' \
+    || skip_issue "$n" "could not read its set-aside history: $(read_failure_reason "$READ_FAILURE_STDERR")"
+  if [ -z "$events" ]; then
+    log "#$n: set-aside has no visible labeled event — no verdict invented this pass"
+    return 0
+  fi
+  labeled_at="$(sort <<<"$events" | tail -n1)"
+  labeled_epoch="$(date -d "$labeled_at" +%s)"
+
+  if [ "$verdict" = LEFTOVER ]; then
+    # Once per `labeled` event: a re-set flag that is again a leftover is a
+    # new board bug, and the same one is never repeated on a 15-minute cron.
+    ensure_comment "$n" "set-aside-leftover-$labeled_epoch" \
+      'This issue carries `set-aside`, but it is not a `claimed` issue with an assignee, so there is no reserved claim for the flag to hold. The fleet engine that set it should clear it. The sweep never removes this label or changes the claim; it says so once.'
+    log "#$n: set-aside leftover — commented; no label or assignee changed"
+    return 0
+  fi
+
+  guarded_read reminders gh api --paginate "repos/$REPO/issues/$n/comments" \
+    --jq ".[] | select((.body // \"\") | contains(\"$marker\")) | .created_at" \
+    || skip_issue "$n" "could not read its comments: $(read_failure_reason "$READ_FAILURE_STDERR")"
+  [ -z "$reminders" ] || newest="$(date -d "$(sort <<<"$reminders" | tail -n1)" +%s)"
+  [ "$(set_aside_reminder_decision "$NOW" "$labeled_epoch" "$newest")" = NUDGE ] || return 0
+  local days=$(((NOW - labeled_epoch) / 86400)) assignee
+  assignee="$(jq -r '.assignees[0].login' <<<"$ISSUE_JSON")"
+  run gh issue comment "$n" -R "$REPO" --body "$marker
+@$assignee — this claim has carried \`set-aside\` for ${days} days: the operator set it aside, and it is still reserved to you. The claim clock stays paused until the operator resumes or cancels it; if it should no longer be reserved, say so here.
+
+*Comment-only: the sweep never clears \`set-aside\` or changes the claim. It reminds at most once every 7 days.*" >/dev/null
+  log "#$n: set-aside reminder (${days}d since set aside — still reserved to @$assignee)"
 }
 
 reconcile_opened_issue() {

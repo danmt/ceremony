@@ -118,6 +118,9 @@ not to guess.
   unparks. A parked claim with **no open PR** still feeds the 48-hour
   reclaim clock, so refresh the declaration before it closes; that is a
   park's only repeat.
+- **`set-aside` is not your park.** Only the fleet's engine sets or clears
+  that label, on the operator's order. Never set or clear it yourself; your
+  own park stays a comment, and it still feeds the reclaim clock.
 - **Pick up `attention` before anything else**: post a short pickup comment
   and remove the label, which is the ack. A demand on a parked claim is
   usually its unpark, so take the slot back — unless the demand *is* the
