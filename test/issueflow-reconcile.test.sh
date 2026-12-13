@@ -78,6 +78,9 @@ check "reclaim marker is stable within a claim episode" 0 "claim-reclaimed-96399
 check "a later claim episode receives a new reclaim marker" 0 "claim-reclaimed-99999" \
   claim_reclaim_marker 99999
 check "offsite exempts the claim clock" 0 "EXEMPT" claim_clock_exempt <<<"offsite"
+check "parked exempts the claim clock" 0 "EXEMPT" claim_clock_exempt <<<"parked"
+check "parked beside ready still exempts" 0 "EXEMPT" claim_clock_exempt <<< $'ready\nparked'
+check "a label that only contains parked does not exempt" 0 "SWEEP" claim_clock_exempt <<<"unparked"
 check "needs-ruling still exempts through the shared gate" 0 "EXEMPT" \
   claim_clock_exempt <<<"needs-ruling"
 check "both quiet flags still produce one exemption verdict" 0 "EXEMPT" \

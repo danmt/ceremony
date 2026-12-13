@@ -323,8 +323,10 @@ claim_clock_exempt() { # labels on stdin -> EXEMPT | SWEEP
   local labels
   labels="$(cat)"
   # Cross-repo work has no local closing PR by construction (#68), so its
-  # deliberate silence must share the one claim-clock gate with rulings.
+  # deliberate silence must share the one claim-clock gate with rulings. A
+  # claim the operator parked is quiet by order, the same way (#662).
   if grep -qxF offsite <<<"$labels" \
+    || grep -qxF parked <<<"$labels" \
     || [ "$(ruling_stale_exempt <<<"$labels")" = EXEMPT ]; then
     echo EXEMPT
   else

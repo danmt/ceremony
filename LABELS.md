@@ -81,7 +81,7 @@ comments, unassigns the stale owner, and restores `ready`.
 When the sweep finds a recently updated closed issue carrying a queue label,
 it removes that label, clears every assignee and any `attention`, and comments
 once that the claim is released. It does not reopen the issue or derive a new
-queue state; `epic`, `needs-triage`, `operator`, `offsite`, `release`, and
+queue state; `epic`, `needs-triage`, `operator`, `offsite`, `parked`, `release`, and
 `scope:*` labels are outside this close-out repair (#547).
 
 `operator` has a legitimate-quiet shape and a seven-day clock. After 7
@@ -104,6 +104,7 @@ complement as `builder`. It adds `builder` to queue-labelled issues without
 | `stale` | `#B60205` | no activity for 48h — sweep-managed, never hand-applied |
 | `blocked` | `#6A737D` | (see above — same label serves PRs waiting on another PR/issue; legitimately quiet, the staleness sweep skips it). The reconciler refuses `state:needs-human` while `blocked` stands — the PR falls to `state:addressing` (#180) |
 | `offsite` | `#CFD3D7` | issue deliverable is a PR in another repository; set by the builder with the draft link and cleared by the builder at handoff |
+| `parked` | `#BFD4F2` | issue-only: the operator set this claim aside; it stays reserved to its assignee while the member takes other work. Set and cleared by the fleet's engine; it pauses the claim clock |
 | `needs-ruling` | `#D4C5F9` | a human-owned decision is required; use BUILDER.md's ruling template and ladder. Set by triage or the builder; a state, not a signal — it clears on agreement, not on a reply |
 | `operator` | `#A371F7` | issue-only: an operator owns the work; the body names its evidence surface, command or observation, and wake condition |
 | `builder` | `#BFDADC` | Builder-owned; the complement of `operator` — derived by the sweep, never hand-set |
@@ -228,6 +229,14 @@ still flagged, queue-label conflicts and missing queue state are still
 repaired, and epic-completion and PR-side stale behavior are unchanged. The
 sweep tells the assignee once when every visible cross-referenced PR has
 closed; it only tells, and never clears the flag or changes the claim.
+
+`parked` is issue-only and records that the operator set a claimed issue
+aside: it stays claimed and assigned, reserved to its member, while that
+member takes other work (heavy-duty/crew#1013). The fleet's engine sets it on
+park and clears it on unpark or cancel; the machine reads it and never writes
+it. Like `offsite`, it stops only the claim-reclaim clock — every other repair
+of a claimed issue is unchanged. The fleet raises a claim parked for more than
+three days to its operator, so the quiet is never invisible (#662).
 
 `rerun-owed` is PR-only and says the head is red on a run **no agent may
 restart**: a fork PR's checks live in the base repository, restarting them is a
