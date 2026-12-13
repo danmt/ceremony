@@ -1856,44 +1856,72 @@ judges that prose; the link is the payload.
 reconcile_set_aside() { # $1 issue, $2 queue state, $3 assignees, $4 suppression
   # Comment-only (#662): the fleet's engine owns the label, so the sweep never
   # sets, clears or retargets it, and never touches the claim on its account.
-  local n="$1" verdict events labeled_at labeled_epoch reminders newest=""
-  local marker='<!-- issueflow:set-aside-reminder -->'
+  #
+  # Fails soft, like ruling_flag_row and offsite_timeline: an unreadable read
+  # skips only this decision, never the issue's whole pass — a reminder is not
+  # worth dropping a reclaim or a repair staged above it.
+  #
+  # The claim clock's reads (issue_activity_at) are not reused: that one body
+  # serves three clocks and returns an epoch from inside guarded_read's
+  # command substitution, so its payloads never reach this scope. Two reads,
+  # on set-aside issues only.
+  local n="$1" verdict events newest_event labeled_at labeled_epoch comments marker
+  local newest="" reminders
+  local reminder_marker='<!-- issueflow:set-aside-reminder -->'
   verdict="$(set_aside_decision "$2" "$3")"
   if [ "$verdict" = LEFTOVER ] && [ -n "$4" ]; then
     log "#$n: set-aside leftover detected; comment suppressed by $4 precedence"
     return 0
   fi
-  guarded_read events gh api --paginate "repos/$REPO/issues/$n/timeline" \
-    --jq '.[] | select(.event == "labeled" and .label.name == "set-aside") | .created_at' \
-    || skip_issue "$n" "could not read its set-aside history: $(read_failure_reason "$READ_FAILURE_STDERR")"
+  if ! guarded_read events gh api --paginate "repos/$REPO/issues/$n/timeline?per_page=100" \
+    --jq '.[] | select((.event == "labeled" or .event == "unlabeled") and .label.name == "set-aside")
+          | [.created_at, .event] | @tsv'; then
+    log "#$n: set-aside timeline unreadable — no verdict invented this pass: $(read_failure_reason "$READ_FAILURE_STDERR")"
+    return 0
+  fi
   if [ -z "$events" ]; then
     log "#$n: set-aside has no visible labeled event — no verdict invented this pass"
     return 0
   fi
-  labeled_at="$(sort <<<"$events" | tail -n1)"
+  newest_event="$(sort <<<"$events" | tail -n1)"
+  if [ "$(cut -f2 <<<"$newest_event")" != labeled ]; then
+    # The label came off between the issue read and this one.
+    log "#$n: set-aside was removed after this pass read the issue — nothing posted"
+    return 0
+  fi
+  labeled_at="$(cut -f1 <<<"$newest_event")"
   labeled_epoch="$(date -d "$labeled_at" +%s)"
+  if ! guarded_read comments gh api --paginate "repos/$REPO/issues/$n/comments?per_page=100" \
+    --jq '.[] | [.created_at, ((.body // "") | gsub("\n"; " "))] | @tsv'; then
+    log "#$n: set-aside comments unreadable — no verdict invented this pass: $(read_failure_reason "$READ_FAILURE_STDERR")"
+    return 0
+  fi
 
   if [ "$verdict" = LEFTOVER ]; then
     # Once per `labeled` event: a re-set flag that is again a leftover is a
     # new board bug, and the same one is never repeated on a 15-minute cron.
-    ensure_comment "$n" "set-aside-leftover-$labeled_epoch" \
-      'This issue carries `set-aside`, but it is not a `claimed` issue with an assignee, so there is no reserved claim for the flag to hold. The fleet engine that set it should clear it. The sweep never removes this label or changes the claim; it says so once.'
+    marker="<!-- issueflow:set-aside-leftover-$labeled_epoch -->"
+    grep -qF "$marker" <<<"$comments" && return 0
+    run gh issue comment "$n" -R "$REPO" --body "$marker
+This issue carries \`set-aside\`, but it is not a \`claimed\` issue with an assignee, so there is no reserved claim for the flag to hold. The fleet engine that set it should clear it. The sweep never removes this label or changes the claim; it says so once." >/dev/null
     log "#$n: set-aside leftover — commented; no label or assignee changed"
     return 0
   fi
 
-  guarded_read reminders gh api --paginate "repos/$REPO/issues/$n/comments" \
-    --jq ".[] | select((.body // \"\") | contains(\"$marker\")) | .created_at" \
-    || skip_issue "$n" "could not read its comments: $(read_failure_reason "$READ_FAILURE_STDERR")"
+  reminders="$(grep -F "$reminder_marker" <<<"$comments" | cut -f1)" || true
   [ -z "$reminders" ] || newest="$(date -d "$(sort <<<"$reminders" | tail -n1)" +%s)"
   [ "$(set_aside_reminder_decision "$NOW" "$labeled_epoch" "$newest")" = NUDGE ] || return 0
   local days=$(((NOW - labeled_epoch) / 86400)) assignee
   assignee="$(jq -r '.assignees[0].login' <<<"$ISSUE_JSON")"
-  run gh issue comment "$n" -R "$REPO" --body "$marker
-@$assignee — this claim has carried \`set-aside\` for ${days} days: the operator set it aside, and it is still reserved to you. The claim clock stays paused until the operator resumes or cancels it; if it should no longer be reserved, say so here.
+  # The operator is addressed, not the assignee: only the operator can resume
+  # or cancel a set-aside claim. The assignee is named without a mention.
+  run gh issue comment "$n" -R "$REPO" --body "$reminder_marker
+@$OPERATOR — this claim has carried \`set-aside\` for ${days} days: https://github.com/$REPO/issues/$n
+
+It is still reserved to its assignee, \`$assignee\`, and its claim clock stays paused. Resume it or cancel it when it should move; leave it set aside if it should wait.
 
 *Comment-only: the sweep never clears \`set-aside\` or changes the claim. It reminds at most once every 7 days.*" >/dev/null
-  log "#$n: set-aside reminder (${days}d since set aside — still reserved to @$assignee)"
+  log "#$n: set-aside reminder (${days}d since set aside — still reserved to $assignee)"
 }
 
 reconcile_opened_issue() {

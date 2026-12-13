@@ -241,9 +241,12 @@ machine reads it and never writes it. Like `offsite`, it stops only the
 claim-reclaim clock — every other repair of a claimed issue is unchanged.
 
 Its silence is watched, not merely allowed. On a claimed, assigned issue the
-sweep reminds the assignee at most once every 7 days, counted from the
-current `labeled` event or its own last reminder, that the claim is set aside
-and still reserved. The reminder is comment-only. On an issue that is not
+sweep reminds the operator weekly — at most once every 7 days, counted from
+the current `labeled` event or its own last reminder — that the claim is set
+aside and still reserved to its named assignee, because only the operator
+can resume or cancel it. The reminder is comment-only. It is a comment like
+any other, so it also counts as activity on the ruling and operator clocks
+of an issue that carries `needs-ruling` or `operator` too. On an issue that is not
 `claimed`, or has no assignee, the flag is a leftover: the sweep says so once
 per `labeled` event and leaves the label alone. A claimed issue with no
 assignee draws `claimed-unassigned` instead, so one board bug draws one
@@ -313,7 +316,7 @@ other. The rule that decides it, written here so the next label does not have
 to re-derive it: **a flag is exempt from the 48-hour clock when it carries an
 escalation clock of its own.** `needs-ruling` has the ladder and the 7-day
 nudge; `blocked` has the sweep that flips it the moment its named dependency
-lands; on the issue side, `set-aside` has its 7-day reminder to the assignee.
+lands; on the issue side, `set-aside` has its 7-day reminder to the operator.
 Their silence is not merely legitimate, it is already watched.
 `rerun-owed` has neither. `actions/ci-rerun` answers it within seconds of the
 label event, so a flag still standing hours later is one that service

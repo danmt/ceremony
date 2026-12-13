@@ -405,7 +405,10 @@ issue_stub_gh() {
       esac
       shift
     done
-    file="$TMP/$(printf '%s' "$endpoint" | tr '/' '_').json"
+    # A page-size query names the same resource: one fixture answers both
+    # spellings, so a read that asks for `?per_page=100` sees what the
+    # comment stub below appended (#662). The call log keeps the full form.
+    file="$TMP/$(printf '%s' "${endpoint%%\?per_page=*}" | tr '/' '_').json"
     printf '%s\n' "$endpoint" >>"$TMP/api-calls"
     # A `.http-error` sentinel is the real 5xx (#247): `gh api` prints the
     # response body — GitHub's JSON error object — to STDOUT, says why on
@@ -1333,9 +1336,11 @@ set_aside_episode 6623 "$(iso_at $((INOW - 8 * 86400)))"
 issue_probe 6623 $'claimed\nset-aside' >/dev/null
 check "an 8-day set-aside claim reminds its assignee" 0 "1" \
   grep -cF '<!-- issueflow:set-aside-reminder -->' "$TMP/posted-6623"
-check "the reminder names the assignee" 0 "" grep -qF '@owner-bot' "$TMP/posted-6623"
-check "the reminder says the claim is still reserved" 0 "" \
-  grep -qF 'still reserved to you' "$TMP/posted-6623"
+check "the reminder addresses the operator" 0 "" \
+  grep -qF "@$OPERATOR — this claim has carried" "$TMP/posted-6623"
+check "...names the assignee without mentioning them" 0 "" \
+  grep -qF "reserved to its assignee, \`owner-bot\`" "$TMP/posted-6623"
+check "...and never @-mentions the assignee" 1 "" grep -qF '@owner-bot' "$TMP/posted-6623"
 issue_probe 6623 $'claimed\nset-aside' >/dev/null
 PROBE_NOW=$((INOW + 6 * 86400)) issue_probe 6623 $'claimed\nset-aside' >/dev/null
 check "a reminder posts at most once in 7 days" 0 "1" \
@@ -1367,6 +1372,33 @@ check "a set-aside with no visible labeled event posts nothing" 1 "" \
   test -f "$TMP/posted-6626"
 check "...and says so in the log" 0 "1" \
   grep -cF 'set-aside has no visible labeled event' <<<"$set_aside_blind"
+
+# Fail soft (round 2): an unreadable read drops this decision, not the pass.
+: >"$(tfix 6627).error"
+set_aside_unreadable="$(issue_probe 6627 $'ready\nset-aside' 0)"
+check "an unreadable set-aside timeline posts nothing" 1 "" test -f "$TMP/posted-6627"
+check "...says so in the log" 0 "1" \
+  grep -cF 'set-aside timeline unreadable' <<<"$set_aside_unreadable"
+check "...and does not skip the issue's pass" 1 "" \
+  grep -qF 'skipped this pass' <<<"$set_aside_unreadable"
+
+set_aside_episode 6628 "$(iso_at $((INOW - 8 * 86400)))"
+: >"$(cfix 6628).error"
+set_aside_blind_comments="$(issue_probe 6628 $'ready\nset-aside' 0)"
+check "unreadable comments post no leftover diagnosis" 1 "" test -f "$TMP/posted-6628"
+check "...say so in the log" 0 "1" \
+  grep -cF 'set-aside comments unreadable' <<<"$set_aside_blind_comments"
+
+# The label came off after the issue was read: the newest event wins.
+set_aside_episode 6629 "$(iso_at $((INOW - 8 * 86400)))"
+jq --arg at "$(iso_at $((INOW - 60)))" \
+  '. + [{"event":"unlabeled","label":{"name":"set-aside"},"actor":{"login":"engine"},"created_at":$at}]' \
+  "$(tfix 6629)" >"$(tfix 6629).tmp" && mv "$(tfix 6629).tmp" "$(tfix 6629)"
+set_aside_gone="$(issue_probe 6629 $'claimed\nset-aside')"
+check "a set-aside removed since the issue read posts nothing" 1 "" \
+  test -f "$TMP/posted-6629"
+check "...and the log says why" 0 "1" \
+  grep -cF 'set-aside was removed after this pass read the issue' <<<"$set_aside_gone"
 
 check "the set-aside probes perform no issue edits" 0 "$set_aside_edits_before" \
   line_count "$TMP/issue-edits"
