@@ -81,8 +81,8 @@ comments, unassigns the stale owner, and restores `ready`.
 When the sweep finds a recently updated closed issue carrying a queue label,
 it removes that label, clears every assignee and any `attention`, and comments
 once that the claim is released. It does not reopen the issue or derive a new
-queue state; `epic`, `needs-triage`, `operator`, `offsite`, `release`, and
-`scope:*` labels are outside this close-out repair (#547).
+queue state; `epic`, `needs-triage`, `operator`, `offsite`, `set-aside`,
+`release`, and `scope:*` labels are outside this close-out repair (#547).
 
 `operator` has a legitimate-quiet shape and a seven-day clock. After 7
 days with no comment on an issue carrying it, the sweep posts one nudge naming
@@ -104,6 +104,7 @@ complement as `builder`. It adds `builder` to queue-labelled issues without
 | `stale` | `#B60205` | no activity for 48h — sweep-managed, never hand-applied |
 | `blocked` | `#6A737D` | (see above — same label serves PRs waiting on another PR/issue; legitimately quiet, the staleness sweep skips it). The reconciler refuses `state:needs-human` while `blocked` stands — the PR falls to `state:addressing` (#180) |
 | `offsite` | `#CFD3D7` | issue deliverable is a PR in another repository; set by the builder with the draft link and cleared by the builder at handoff |
+| `set-aside` | `#BFD4F2` | issue-only: the operator set this claim aside; it stays reserved to its assignee while the member takes other work. Set and cleared only by the fleet's engine, on the operator's order; it pauses the claim clock and draws a weekly reminder instead |
 | `needs-ruling` | `#D4C5F9` | a human-owned decision is required; use BUILDER.md's ruling template and ladder. Set by triage or the builder; a state, not a signal — it clears on agreement, not on a reply |
 | `operator` | `#A371F7` | issue-only: an operator owns the work; the body names its evidence surface, command or observation, and wake condition |
 | `builder` | `#BFDADC` | Builder-owned; the complement of `operator` — derived by the sweep, never hand-set |
@@ -229,6 +230,34 @@ repaired, and epic-completion and PR-side stale behavior are unchanged. The
 sweep tells the assignee once when every visible cross-referenced PR has
 closed; it only tells, and never clears the flag or changes the claim.
 
+`set-aside` is issue-only and records that the operator set a claimed issue
+aside: it stays claimed and assigned, reserved to its member, while that
+member takes other work (heavy-duty/crew#1013). It is not a builder's park —
+that is a comment, and it still feeds the reclaim clock (BUILDER.md). Only
+the fleet's engine writes this label, on the operator's order: it sets it
+when the operator sets the claim aside and clears it when the operator
+resumes or cancels it. Builders and triage never set or clear it, and the
+machine reads it and never writes it. Like `offsite`, it stops only the
+claim-reclaim clock — every other repair of a claimed issue is unchanged.
+
+Its silence is watched, not merely allowed. On a claimed, assigned issue the
+sweep reminds the operator weekly — at most once every 7 days, counted from
+the current `labeled` event or its own last reminder — that the claim is set
+aside and still reserved to its named assignee, because only the operator
+can resume or cancel it. The reminder is comment-only. It is a comment like
+any other, so it also counts as activity on the ruling and operator clocks
+of an issue that carries `needs-ruling` or `operator` too. On an issue that is not
+`claimed`, or has no assignee, the flag is a leftover: the sweep says so once
+per `labeled` event and leaves the label alone. A claimed issue with no
+assignee draws `claimed-unassigned` instead, so one board bug draws one
+comment (#662).
+
+Clearing it is not activity. The claim clock reads comments and
+assignments, never label events, so a resumed claim whose last comment is
+days old would be reclaimed on the next sweep. Whoever clears `set-aside`
+must post a fresh comment on the issue in the same step — the comment first,
+then the label off, so no sweep can land between them (#662).
+
 `rerun-owed` is PR-only and says the head is red on a run **no agent may
 restart**: a fork PR's checks live in the base repository, restarting them is a
 base-repo write right, and no fleet identity holds one. It asserts that the
@@ -287,7 +316,8 @@ other. The rule that decides it, written here so the next label does not have
 to re-derive it: **a flag is exempt from the 48-hour clock when it carries an
 escalation clock of its own.** `needs-ruling` has the ladder and the 7-day
 nudge; `blocked` has the sweep that flips it the moment its named dependency
-lands. Their silence is not merely legitimate, it is already watched.
+lands; on the issue side, `set-aside` has its 7-day reminder to the operator.
+Their silence is not merely legitimate, it is already watched.
 `rerun-owed` has neither. `actions/ci-rerun` answers it within seconds of the
 label event, so a flag still standing hours later is one that service
 **refused** — and a refusal is exactly the state nothing else watches, since
@@ -323,10 +353,10 @@ is auditable evidence on the board.
 
 The flag is additive: it composes with `ready`, `claimed`, or `blocked` and
 with `needs-ruling`, and never substitutes for queue state. It pauses no
-clock. Unlike `offsite` and `needs-ruling`, which make silence legitimate,
-unanswered `attention` is exactly the silence the 48-hour reclaim should
-take. It is hand-set: the machine never sets `attention`, never assigns
-anyone to receive one, and never decides that one has been answered — the
+clock. Unlike `offsite`, `set-aside` and `needs-ruling`, which make silence
+legitimate, unanswered `attention` is exactly the silence the 48-hour
+reclaim should take. It is hand-set: the machine never sets `attention`,
+never assigns anyone to receive one, and never decides that one has been answered — the
 assignee's removal is the only ack. It writes the label in exactly one
 place, the closed-issue claim-release repair, and nowhere else; where it
 reads the flag it reads it to diagnose. The PR sweep comments

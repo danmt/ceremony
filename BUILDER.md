@@ -41,7 +41,9 @@ not to guess.
   the work landing. Those are the only two exits, and judging a deliverable
   finished is not among them. The rule counts work in flight, not claims — a **parked**
   claim, whose next move is someone else's, does not hold the slot, and
-  parks are unlimited: hold any number, in any repository. Six shapes park:
+  parks are unlimited: hold any number, in any repository. A claim carrying
+  `set-aside` does not hold the slot either: the operator set it aside, so
+  its next move is the operator's, and it needs no shape. Six shapes park:
   1. `needs-ruling` is set, the escalation names a decider, and its
      `Blocked:` line stops the rest;
   2. a **live** review round holds it, every outstanding verdict someone
@@ -91,7 +93,8 @@ not to guess.
   Assign yourself, swap `ready` → `claimed`, and comment that you are
   starting. **That comment asserts the slot**: you hold no unparked claim in
   **any** repository, and it names the parked claims you do hold, each with
-  its shape and where it lives. One clause, not a form — and it is the whole
+  its shape and where it lives. A `set-aside` claim is named as "set aside",
+  with no shape. One clause, not a form — and it is the whole
   of the enforcement, no board being able to see another's (#430). The claim
   promises a draft PR soon: a claim with no PR and no activity is what the
   staleness sweep reclaims, unless `offsite` records that its PR lives in
@@ -118,6 +121,11 @@ not to guess.
   unparks. A parked claim with **no open PR** still feeds the 48-hour
   reclaim clock, so refresh the declaration before it closes; that is a
   park's only repeat.
+- **`set-aside` is not your park.** Only the fleet's engine sets or clears
+  that label, on the operator's order. Never set or clear it yourself; your
+  own park stays a comment, and it still feeds the reclaim clock. A
+  `set-aside` claim frees your slot until the operator resumes it; resuming
+  it is an unpark, and takes the slot like any other.
 - **Pick up `attention` before anything else**: post a short pickup comment
   and remove the label, which is the ack. A demand on a parked claim is
   usually its unpark, so take the slot back — unless the demand *is* the

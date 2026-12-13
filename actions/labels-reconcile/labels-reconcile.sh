@@ -1266,6 +1266,7 @@ merge-next|0E8A16|Head of the merge queue — merge this one next (set by hand/a
 stale|B60205|No activity for 48h — needs a poke (sweep-managed)
 blocked|6A737D|Waiting on another PR or issue to land first
 offsite|CFD3D7|Issue deliverable is a PR in another repository — claim clock paused
+set-aside|BFD4F2|Claim set aside by the operator — reserved to its assignee; claim clock paused
 needs-ruling|D4C5F9|A human decision is pending — question, options and a recommendation are in the comment
 operator|A371F7|Operator-owned; the body names its evidence surface, command or observation, and wake condition
 builder|BFDADC|Builder-owned; the complement of `operator` — derived by the sweep, never hand-set
